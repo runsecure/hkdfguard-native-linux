@@ -94,6 +94,7 @@ jobs:
       # run (a cache entry is never overwritten) and restored from the
       # newest one for this target.
       - name: Restore the corpus
+        if: github.event_name == 'pull_request'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: fuzz/corpus/${{ matrix.target }}
