@@ -24,6 +24,11 @@ ignore = []
 [bans]
 multiple-versions = "deny"
 wildcards = "deny"
+# fuzz/ has no deny.toml of its own, so `cargo deny` run there uses this
+# file. Its `hkdfguard = { path = ".." }` is a wildcard by cargo-deny's
+# rules; this exempts path dependencies of `publish = false` crates only.
+# Registry wildcards, and path wildcards in the published library, still fail.
+allow-wildcard-paths = true
 skip = [
     # Proc-macro only: compile-time code, nothing linked into the library.
     { crate = "syn@2.0.119", reason = "proc-macro deps of tss-esapi (enumflags2, num-derive) and zeroize_derive are on syn 2" },
