@@ -9,6 +9,11 @@
 #   major version comes on its own, since it may change an API the crypto
 #   or provider code relies on.
 #
+# Every update targets `develop`, like any other change; it reaches `main`
+# with the next merge from `develop`. (Dependabot *security* updates, if
+# enabled in the repository settings, ignore target-branch and always open
+# against the default branch.)
+#
 # Not here: the Docker base images, pinned by digest. Their comments ask
 # for a deliberate re-resolve, with docker/Dockerfile.swtpm and the
 # packaging Dockerfiles kept in step, which per-file pull requests would
@@ -17,6 +22,7 @@ version: 2
 updates:
   - package-ecosystem: github-actions
     directory: /
+    target-branch: develop
     schedule:
       interval: weekly
     groups:
@@ -25,6 +31,7 @@ updates:
 
   - package-ecosystem: cargo
     directory: /
+    target-branch: develop
     schedule:
       interval: weekly
     groups:
@@ -33,6 +40,7 @@ updates:
 
   - package-ecosystem: cargo
     directory: /fuzz
+    target-branch: develop
     schedule:
       interval: weekly
     groups:
