@@ -21,7 +21,7 @@
 %global linked_licenses Apache-2.0 AND BSD-3-Clause AND ISC AND MIT AND (Apache-2.0 OR MIT) AND (MIT OR Unlicense)
 
 Name:           hkdfguard
-Version:        0.9.2
+Version:        0.10.0
 Release:        1%{?dist}
 Summary:        DEK wrapping under a TPM2, PKCS#11 or external-secret KEK (CLI)
 License:        MPL-2.0 AND %{linked_licenses}
@@ -231,6 +231,17 @@ fi
 %{_libdir}/libhkdfguard.a
 
 %changelog
+* Mon Dec 14 2026 runsecure <torin@torinblair.com> - 0.10.0-1
+- Encrypt and decrypt: hkdfguard_encrypt and hkdfguard_decrypt encrypt
+  caller data with a key file's DEK, as AES-256-GCM (the .NET, Go, Java,
+  Node and Python ports' format, bare base64) or ChaCha20-Poly1305 under a
+  subkey of the DEK. The first call for a (service, key file) reveals the
+  DEK into locked, dump-excluded, fork-wiped memory; later calls reuse it,
+  refreshed in the background. The new [session] policy table sets the
+  refresh interval, failures tolerated, idle timeout, session limit and
+  memory requirements. Audit events 1008-1012 and 2009-2011; status codes
+  -112 to -118. The CLI's new `decrypt` command decrypts one value.
+
 * Tue Nov 17 2026 runsecure <torin@torinblair.com> - 0.9.2-1
 - Secrets: hkdfguard_wrap_secret, hkdfguard_unwrap_secret and
   hkdfguard_open_secret_file wrap a password (1 to 256 bytes) bound to a

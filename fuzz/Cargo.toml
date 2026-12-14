@@ -111,3 +111,24 @@ path = "fuzz_targets/api_threads.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "decrypt"
+path = "fuzz_targets/decrypt.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "encrypt_round_trip"
+path = "fuzz_targets/encrypt_round_trip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "aead_threads"
+path = "fuzz_targets/aead_threads.rs"
+test = false
+doc = false
+bench = false

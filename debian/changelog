@@ -1,3 +1,23 @@
+hkdfguard (0.10.0-1) trixie; urgency=medium
+
+  * Encrypt and decrypt: hkdfguard_encrypt and hkdfguard_decrypt encrypt
+    caller data with a key file's DEK, as AES-256-GCM (the .NET, Go, Java,
+    Node and Python ports' format, bare base64 without the enc::v<n>::
+    prefix) or ChaCha20-Poly1305 under a subkey of the DEK. The first call
+    for a (service, key file) reveals the DEK into locked, dump-excluded,
+    fork-wiped memory; later calls reuse it. A background thread refreshes
+    it from the key file and KEK; the new policy table [session] sets the
+    refresh interval, failures tolerated, idle timeout, session limit and
+    memory requirements. Audit events 1008-1012 and 2009-2011.
+  * New status codes -112 to -118 (SESSION_SUSPENDED, SESSION_LIMIT_REACHED,
+    ENCRYPTION_LIMIT_REACHED, ALGORITHM_UNSUPPORTED, CIPHERTEXT_MALFORMED,
+    CIPHERTEXT_AUTH_FAILED, MEMORY_PROTECTION_FAILED).
+  * The CLI's new `decrypt` command decrypts one value and prints the
+    plaintext as text, raw bytes or base64; it refuses to print terminal
+    control characters to a terminal.
+
+ -- runsecure <torin@torinblair.com>  Mon, 14 Dec 2026 12:00:00 +0000
+
 hkdfguard (0.9.2-1) trixie; urgency=medium
 
   * Secrets: hkdfguard_wrap_secret, hkdfguard_unwrap_secret and

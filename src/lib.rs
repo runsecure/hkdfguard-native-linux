@@ -8,6 +8,7 @@
 //! unwind across it -- see [`hkdfguard_wrap_dek`], [`hkdfguard_unwrap_dek`],
 //! and [`hkdfguard_generate_and_wrap_dek`].
 
+mod aead; // hkdfguard_encrypt / hkdfguard_decrypt: implicit key-file sessions (ADR-0003)
 mod audit; // the audit trail: syslog (authpriv) records, the Windows build's Event Log events
 mod crypto; // KEK PRF -> AES-GCM protocol
 mod error; // internal error type + public status codes
@@ -15,7 +16,9 @@ mod key_file; // reading and checking a wrapped-DEK key file (hkdfguard_open_fil
 mod payload; // wrapped-payload wire format
 mod policy; // administrative key-selection policy (/etc/hkdfguard/policy.toml)
 mod provider; // provider trait + selection chain
+mod reveal_probe; // test builds: where a reveal put each key (docs/specs/aead-sessions-v1.md §11.3)
 mod secure_file; // hardened, check-then-read-safe file access + self-wiping SecretBuffer
+mod secure_pages; // locked, dump- and fork-excluded pages for keys that outlive a call
 mod security_model; // production/developer: who may create and retire KEKs, and whose key files are trusted
 #[cfg(test)]
 mod test_tmp; // where tests make temp dirs: a private root, not the sticky /tmp nothing this crate reads may live under
@@ -494,7 +497,7 @@ fn declared_capacity(out_len: *const c_int) -> c_int {
 // Zeroes the caller's whole declared `out` buffer, for every unwrap
 // failure path. A no-op when there is no buffer or no positive capacity
 // (a NULL `out_len` gives 0), since then nothing can be safely written.
-fn zero_caller_buffer(out: *mut u8, capacity: c_int) {
+pub(crate) fn zero_caller_buffer(out: *mut u8, capacity: c_int) {
     if !out.is_null() && capacity > 0 {
         // SAFETY: out is non-null and, per caller contract, writable for
         // the `capacity` bytes the caller declared on entry.
@@ -823,6 +826,15 @@ fn generate_and_wrap_impl(
 // resolve to the exact same KEK, on both the wrap and unwrap side, since
 // both go through this same function.
 fn cstr_to_service(ptr: *const c_char) -> Result<String, c_int> {
+    let bytes = cstr_service_bytes(ptr)?;
+    // Valid UTF-8 (pure ASCII, in fact): `cstr_service_bytes` checked it.
+    Ok(normalize_service(std::str::from_utf8(bytes).map_err(|_| status::INVALID_SERVICE_NAME)?))
+}
+
+/// The caller's service string, validated as [`cstr_to_service`] validates
+/// it but neither copied nor normalized: what the encrypt and decrypt hot
+/// path reads, so that finding an open session allocates nothing.
+pub(crate) fn cstr_service_bytes<'a>(ptr: *const c_char) -> Result<&'a [u8], c_int> {
     if ptr.is_null() {
         return Err(status::INVALID_SERVICE_NAME); // no service string supplied at all
     }
@@ -853,13 +865,13 @@ fn cstr_to_service(ptr: *const c_char) -> Result<String, c_int> {
         return Err(status::INVALID_SERVICE_NAME); // a service string was supplied, but it's empty
     }
     // SAFETY: the loop above established that `len` bytes starting at `ptr`
-    // are readable and non-NUL.
+    // are readable and non-NUL. The caller's string outlives the call.
     let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) };
     let s = std::str::from_utf8(bytes).map_err(|_| status::INVALID_SERVICE_NAME)?; // reject non-UTF-8 byte sequences
     if service_name_problem(s).is_some() {
         return Err(status::INVALID_SERVICE_NAME);
     }
-    Ok(normalize_service(s))
+    Ok(bytes)
 }
 
 // What is wrong with `s` as a service name, if anything: the one rule, for
@@ -1591,15 +1603,90 @@ pub extern "C" fn hkdfguard_open_secret_file(path: *const c_char, out: *mut u8, 
     }
 }
 
+/// Encrypts `plaintext` with the DEK in the key file at `key_file_path`,
+/// writing the value -- standard padded base64 of `nonce || ciphertext ||
+/// tag` -- and a NUL into `out`. The first call for a (service, key file)
+/// pair reads the file and reveals its DEK into protected memory, as that
+/// pair's session; later calls reuse it. See `include/hkdfguard.h` and
+/// docs/specs/aead-sessions-v1.md for the full contract.
+///
+/// # Safety
+/// `service` and `key_file_path` must be readable C strings; `aad` and
+/// `plaintext` readable for their lengths unless NULL with length 0;
+/// `out_len` a valid, readable and writable `int`; `out` writable for
+/// `*out_len` bytes unless NULL with `*out_len == 0`.
+#[no_mangle]
+pub extern "C" fn hkdfguard_encrypt(
+    service: *const c_char,
+    key_file_path: *const c_char,
+    algorithm: c_int,
+    aad: *const u8,
+    aad_len: c_int,
+    plaintext: *const u8,
+    plaintext_len: c_int,
+    out: *mut c_char,
+    out_len: *mut c_int,
+) -> c_int {
+    let capacity = declared_capacity(out_len);
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        aead::encrypt_impl(service, key_file_path, algorithm, aad, aad_len, plaintext, plaintext_len, out, out_len, capacity)
+    })) {
+        Ok(code) => code,
+        Err(_) => {
+            zero_caller_buffer(out.cast(), capacity); // first: the reporting below runs host code
+            report_caught_panic("hkdfguard_encrypt", Some((audit::Op::Encrypt, service)));
+            status::INTERNAL_ERROR
+        }
+    }
+}
+
+/// Decrypts a value `hkdfguard_encrypt` (or a .NET/Go/Java/Node/Python
+/// port, without its `enc::v<n>::` prefix) wrote, with the DEK in the key
+/// file at `key_file_path`. `value` is `value_len` characters of strict,
+/// padded, standard base64; no NUL is needed. See `include/hkdfguard.h`.
+///
+/// # Safety
+/// As for [`hkdfguard_encrypt`], with `value` readable for `value_len`
+/// bytes and `out` writable for `*out_len` bytes.
+#[no_mangle]
+pub extern "C" fn hkdfguard_decrypt(
+    service: *const c_char,
+    key_file_path: *const c_char,
+    algorithm: c_int,
+    aad: *const u8,
+    aad_len: c_int,
+    value: *const c_char,
+    value_len: c_int,
+    out: *mut u8,
+    out_len: *mut c_int,
+) -> c_int {
+    let capacity = declared_capacity(out_len);
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        aead::decrypt_impl(service, key_file_path, algorithm, aad, aad_len, value, value_len, out, out_len, capacity)
+    })) {
+        Ok(code) => code,
+        Err(_) => {
+            zero_caller_buffer(out, capacity); // first: the reporting below runs host code
+            report_caught_panic("hkdfguard_decrypt", Some((audit::Op::Decrypt, service)));
+            status::INTERNAL_ERROR
+        }
+    }
+}
+
 // Longest `path` hkdfguard_open_file accepts, terminator included: Linux's
 // PATH_MAX, which no path the kernel would open can exceed.
-const MAX_PATH_BYTES: usize = libc::PATH_MAX as usize;
+pub(crate) const MAX_PATH_BYTES: usize = libc::PATH_MAX as usize;
 
 // Reads a NUL-terminated path from `ptr`, scanning at most MAX_PATH_BYTES
 // bytes for the terminator -- the same bounded scan as `cstr_to_service`,
 // so an unterminated buffer is refused instead of over-read.
 fn cstr_to_path(ptr: *const c_char) -> Result<std::path::PathBuf, c_int> {
     use std::os::unix::ffi::OsStrExt;
+    Ok(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(cstr_path_bytes(ptr)?)))
+}
+
+/// The caller's path, bounded as [`cstr_to_path`] bounds it, without a copy.
+pub(crate) fn cstr_path_bytes<'a>(ptr: *const c_char) -> Result<&'a [u8], c_int> {
     if ptr.is_null() {
         return Err(status::INVALID_ARGUMENT);
     }
@@ -1619,9 +1706,9 @@ fn cstr_to_path(ptr: *const c_char) -> Result<std::path::PathBuf, c_int> {
     if len == 0 {
         return Err(status::INVALID_ARGUMENT);
     }
-    // SAFETY: the loop above established that `len` bytes at `ptr` are readable.
-    let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) };
-    Ok(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
+    // SAFETY: the loop above established that `len` bytes at `ptr` are
+    // readable; the caller's string outlives the call.
+    Ok(unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) })
 }
 
 // The actual logic behind `hkdfguard_open_file`, running inside the
@@ -1705,7 +1792,7 @@ fn open_file_impl(kind: key_file::Kind, path: *const c_char, out: *mut u8, out_l
             // Audited: a possible key exposure (event 2006), and a file
             // that could have been replaced or isn't a payload (2003).
             if code == status::FILE_PLAINTEXT_KEY {
-                audit::plaintext_key_file(&path);
+                audit::plaintext_key_file(op, &path);
             } else {
                 audit::key_file_refused(op, &path, code);
             }

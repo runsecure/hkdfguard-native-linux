@@ -1,6 +1,8 @@
 libhkdfguard.so.1 libhkdfguard1 #MINVER#
 * Build-Depends-Package: libhkdfguard-dev
  hkdfguard_create_kek@Base 0.9.1
+ hkdfguard_decrypt@Base 0.10.0
+ hkdfguard_encrypt@Base 0.10.0
  hkdfguard_generate_and_wrap_dek@Base 0.9.1
  hkdfguard_harden_process@Base 0.9.1
  hkdfguard_harden_process_with_flags@Base 0.9.1

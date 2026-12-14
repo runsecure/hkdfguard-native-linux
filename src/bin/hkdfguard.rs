@@ -162,7 +162,7 @@ use zeroize::Zeroize;
 use hkdfguard::admin::{DEPLOYERS_GROUP, OVER_BROAD_GROUPS};
 use hkdfguard::{
     admin, harden_flags, hkdfguard_create_kek, hkdfguard_harden_process_with_flags, hkdfguard_kek_exists,
-    hkdfguard_kek_fingerprint, hkdfguard_security_model, hkdfguard_wrap_dek, hkdfguard_wrap_secret,
+    hkdfguard_decrypt, hkdfguard_kek_fingerprint, hkdfguard_security_model, hkdfguard_wrap_dek, hkdfguard_wrap_secret,
     status,
 };
 
@@ -270,6 +270,7 @@ enum Command {
         // by `provision`. Nothing is deleted unless the KEK matches it.
         fingerprint: [u8; FINGERPRINT_LEN],
     },
+    Decrypt(DecryptArgs),
     Protect {
         service_name: String,
         // --secret-name: bound into the wrapping key's label; needed again
@@ -282,6 +283,49 @@ enum Command {
         expected_fingerprint: Option<[u8; FINGERPRINT_LEN]>,
     },
 }
+
+// `decrypt` (docs/specs/aead-sessions-v1.md §15): one value, decrypted
+// through hkdfguard_decrypt with a key file's DEK.
+#[derive(Debug, PartialEq, Eq)]
+struct DecryptArgs {
+    key_file_path: String,
+    service_name: String,
+    algorithm: c_int,
+    value: ValueSource,
+    aad: DecryptAad,
+    output: OutputMode,
+}
+
+// Where the encrypted value comes from. Unlike a DEK, it may be an
+// argument: it is ciphertext.
+#[derive(Debug, PartialEq, Eq)]
+enum ValueSource {
+    Arg(String),
+    Stdin,
+    File(String),
+}
+
+// The AAD, as the ports bind it (§15.3), or given outright.
+#[derive(Debug, PartialEq, Eq)]
+enum DecryptAad {
+    Purpose { prefix: &'static str, secret_name: String },
+    Empty,
+    Hex(Vec<u8>),
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum OutputMode {
+    Text,
+    Raw,
+    Base64,
+}
+
+// The CLI's own failure categories (§15.6): stable stems tests match on
+// every platform.
+const VALUE_MALFORMED: &str = "value is not a valid encrypted value";
+const PLAINTEXT_NOT_TEXT: &str = "plaintext is not printable text; use --raw or --base64";
+// Most text a value may be, from stdin or a file.
+const MAX_VALUE_INPUT_LEN: usize = 1 << 20;
 
 // Where `protect` puts the wrapped secret: exactly one, always explicit.
 #[derive(Debug, PartialEq, Eq)]
@@ -315,6 +359,10 @@ fn print_usage() {
          \x20      (--secret-stdin | --secret-file <path>) [--base64] [--fingerprint|-fp <64 hex chars>]\n\
          \x20      (--key-file-path|-kf <path> [--group|-g <name>] [--force|-f] | --stdout)\n\
          \x20 {PROGRAM_NAME} retire --service-name|-sn <name> --fingerprint|-fp <64 hex chars>\n\
+         \x20 {PROGRAM_NAME} decrypt --key-file-path|-kf <path> --service-name|-sn <name> --algorithm|-alg <aesgcm256|chachapoly>\n\
+         \x20      (--value|-v <base64> | --value-stdin | --value-file <path>)\n\
+         \x20      (--secret-name|-sid <name> [--purpose configuration|cache] | --purpose none | --aad-hex <hex>)\n\
+         \x20      [--raw | --base64]\n\
          \n\
          provision  ensures a KEK exists for the service, and prints its fingerprint: record\n\
          \x20          it. Run once, at deployment time; with retire, the only commands that\n\
@@ -334,6 +382,14 @@ fn print_usage() {
          retire     permanently deletes the service's KEK, only if its fingerprint is the\n\
          \x20          one given; every DEK wrapped under it becomes unrecoverable. TPM2 and\n\
          \x20          PKCS#11 only.\n\
+         decrypt    decrypts one value written by hkdfguard_encrypt or by a .NET, Go, Java,\n\
+         \x20          Node or Python port, and prints the plaintext (then a newline; --raw:\n\
+         \x20          the exact bytes; --base64: base64 of them). The value is bare base64:\n\
+         \x20          strip an enc::v<n>:: prefix first. The AAD is the ports' own:\n\
+         \x20          \"HkdfGuard.EncryptedConfiguration:\" (--purpose configuration, the\n\
+         \x20          default) or \"HkdfGuard.Cache:\" (--purpose cache) plus the secret name,\n\
+         \x20          ASCII letters upper-cased. Needs only what the application needs: to\n\
+         \x20          read the key file and reach the provider.\n\
          \n\
          Under the production security model (the default), provision and retire need\n\
          root, and wrap and protect --key-file-path need root or a member of\n\
@@ -349,7 +405,9 @@ fn print_usage() {
          \x20 printf '%s' \"$DEK_B64\" | {PROGRAM_NAME} wrap -kf key.bin -sn svc --dek-stdin\n\
          \x20 {PROGRAM_NAME} wrap -kf key.bin -sn svc --dek-file \"$CREDENTIALS_DIRECTORY/dek\"\n\
          \x20 printf '%s' \"$PASS\" | {PROGRAM_NAME} protect -sn svc -sid ssl.certificate --secret-stdin -kf cert.pass\n\
-         \x20 {PROGRAM_NAME} protect -sn svc -sid vault.password --secret-file /run/secrets/vault --stdout"
+         \x20 {PROGRAM_NAME} protect -sn svc -sid vault.password --secret-file /run/secrets/vault --stdout\n\
+         \x20 {PROGRAM_NAME} decrypt -kf key.bin -sn svc -alg aesgcm256 -sid ConnectionStrings:Db -v \"${{VALUE#enc::v*::}}\"\n\
+         \x20 printf '%s' \"$VALUE\" | {PROGRAM_NAME} decrypt -kf key.bin -sn svc -alg chachapoly --purpose none --value-stdin --raw"
     );
 }
 
@@ -404,7 +462,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<ParseOutcome, String
     let mut args = args.skip(1); // skip argv[0]
 
     let subcommand = match args.next() {
-        None => return Err("missing subcommand: expected `provision`, `wrap`, `protect` or `retire`".to_string()),
+        None => return Err("missing subcommand: expected `provision`, `wrap`, `protect`, `retire` or `decrypt`".to_string()),
         Some(s) if s == "--help" || s == "-h" || s == "help" => return Ok(ParseOutcome::Help),
         Some(s) => s,
     };
@@ -414,7 +472,8 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<ParseOutcome, String
         "wrap" => parse_wrap(&mut args),
         "retire" => parse_retire(&mut args),
         "protect" => parse_protect(&mut args),
-        other => Err(format!("unknown subcommand {other:?}: expected `provision`, `wrap`, `protect` or `retire`")),
+        "decrypt" => parse_decrypt(&mut args),
+        other => Err(format!("unknown subcommand {other:?}: expected `provision`, `wrap`, `protect`, `retire` or `decrypt`")),
     }
 }
 
@@ -635,6 +694,122 @@ fn parse_protect(args: &mut impl Iterator<Item = String>) -> Result<ParseOutcome
         }
     };
     Ok(ParseOutcome::Run(Command::Protect { service_name, secret_name, source, base64, output, expected_fingerprint }))
+}
+
+fn parse_decrypt(args: &mut impl Iterator<Item = String>) -> Result<ParseOutcome, String> {
+    let mut key_file_path: Option<String> = None;
+    let mut service_name: Option<String> = None;
+    let mut secret_name: Option<String> = None;
+    let mut algorithm: Option<c_int> = None;
+    let mut value: Option<ValueSource> = None;
+    let mut purpose: Option<String> = None;
+    let mut aad_hex: Option<Vec<u8>> = None;
+    let mut output: Option<OutputMode> = None;
+
+    fn set_value(slot: &mut Option<ValueSource>, source: ValueSource) -> Result<(), String> {
+        if slot.is_some() {
+            return Err("give exactly one of --value, --value-stdin or --value-file".to_string());
+        }
+        *slot = Some(source);
+        Ok(())
+    }
+    fn set_output(slot: &mut Option<OutputMode>, mode: OutputMode) -> Result<(), String> {
+        if slot.is_some() {
+            return Err("give at most one of --raw or --base64".to_string());
+        }
+        *slot = Some(mode);
+        Ok(())
+    }
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--help" | "-h" => return Ok(ParseOutcome::Help),
+            "--service-name" | "-sn" => set_once(&mut service_name, "--service-name", take_service_name(&arg, args)?)?,
+            "--key-file-path" | "-kf" => {
+                let v = take_value(&arg, "--key-file-path", args)?;
+                set_once(&mut key_file_path, "--key-file-path", v)?;
+            }
+            "--secret-name" | "-sid" => {
+                let v = take_value(&arg, "--secret-name", args)?;
+                set_once(&mut secret_name, "--secret-name", v)?;
+            }
+            "--algorithm" | "-alg" => {
+                let v = take_value(&arg, "--algorithm", args)?;
+                let alg = match v.as_str() {
+                    "aesgcm256" => 1,
+                    "chachapoly" => 2,
+                    other => return Err(format!("--algorithm must be aesgcm256 or chachapoly, not {other:?}")),
+                };
+                set_once(&mut algorithm, "--algorithm", alg)?;
+            }
+            "--value" | "-v" => {
+                let v = take_value(&arg, "--value", args)?;
+                set_value(&mut value, ValueSource::Arg(v))?;
+            }
+            "--value-stdin" => set_value(&mut value, ValueSource::Stdin)?,
+            "--value-file" => {
+                let v = take_value(&arg, "--value-file", args)?;
+                set_value(&mut value, ValueSource::File(v))?;
+            }
+            "--purpose" => {
+                let v = take_value(&arg, "--purpose", args)?;
+                if !matches!(v.as_str(), "configuration" | "cache" | "none") {
+                    return Err(format!("--purpose must be configuration, cache or none, not {v:?}"));
+                }
+                set_once(&mut purpose, "--purpose", v)?;
+            }
+            "--aad-hex" => {
+                // May be empty (--aad-hex ""), unlike other values.
+                let v = args.next().ok_or("--aad-hex requires a value (\"\" for none)")?;
+                if v.starts_with('-') {
+                    return Err(format!("--aad-hex requires a value, but the next argument is {v:?}"));
+                }
+                set_once(&mut aad_hex, "--aad-hex", parse_hex(&v).ok_or("--aad-hex must be an even number of hex digits")?)?;
+            }
+            "--raw" => set_output(&mut output, OutputMode::Raw)?,
+            "--base64" => set_output(&mut output, OutputMode::Base64)?,
+            "--dek-stdin" | "--dek-file" | "--secret-stdin" | "--secret-file" | "--stdout" | "--force" | "-f" | "--group" | "-g"
+            | "--fingerprint" | "-fp" => return Err(format!("{arg} is not valid for `decrypt`")),
+            other => return Err(format!("unrecognized argument for `decrypt`: {other}")),
+        }
+    }
+
+    let key_file_path = key_file_path.ok_or("decrypt: missing required --key-file-path|-kf")?;
+    let service_name = service_name.ok_or("decrypt: missing required --service-name|-sn")?;
+    let algorithm = algorithm.ok_or("decrypt: missing required --algorithm|-alg <aesgcm256|chachapoly>")?;
+    let value = value.ok_or("decrypt: missing required --value, --value-stdin or --value-file <path>")?;
+    let aad = match (aad_hex, purpose.as_deref(), secret_name) {
+        (Some(_), Some(_), _) | (Some(_), _, Some(_)) => {
+            return Err("decrypt: --aad-hex can't be combined with --secret-name or --purpose".to_string())
+        }
+        (Some(hex), None, None) => DecryptAad::Hex(hex),
+        (None, Some("none"), Some(_)) => return Err("decrypt: --purpose none takes no --secret-name".to_string()),
+        (None, Some("none"), None) => DecryptAad::Empty,
+        (None, _, None) => {
+            return Err("decrypt: missing required --secret-name|-sid (or --purpose none, or --aad-hex)".to_string())
+        }
+        (None, p, Some(secret_name)) => DecryptAad::Purpose {
+            prefix: if p == Some("cache") { "HkdfGuard.Cache:" } else { "HkdfGuard.EncryptedConfiguration:" },
+            secret_name,
+        },
+    };
+    Ok(ParseOutcome::Run(Command::Decrypt(DecryptArgs {
+        key_file_path,
+        service_name,
+        algorithm,
+        value,
+        aad,
+        output: output.unwrap_or(OutputMode::Text),
+    })))
+}
+
+// Even-length hex, either case, or None.
+fn parse_hex(text: &str) -> Option<Vec<u8>> {
+    // Digits only: from_str_radix would also take a sign ("+1").
+    if !text.len().is_multiple_of(2) || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    (0..text.len()).step_by(2).map(|i| text.get(i..i + 2).and_then(|b| u8::from_str_radix(b, 16).ok())).collect()
 }
 
 // Reads at most `MAX_DEK_INPUT_LEN` bytes from `src` into a single
@@ -1024,6 +1199,25 @@ fn describe_status(code: c_int) -> String {
         status::FILE_UNTRUSTED => {
             "the key file, or a directory in its path, is owned by someone the security model doesn't trust, or \
              writable by someone else (sticky /tmp-style directories included)"
+                .to_string()
+        }
+        status::SESSION_SUSPENDED => {
+            "the key file's session is suspended: its DEK could not be revealed again from the key file and KEK \
+             (see the audit log); retry later"
+                .to_string()
+        }
+        status::SESSION_LIMIT_REACHED => "this process already holds the policy's maximum number of key files".to_string(),
+        status::ENCRYPTION_LIMIT_REACHED => "this key has reached its encryption limit in this process; rotate the DEK".to_string(),
+        status::ALGORITHM_UNSUPPORTED => "the algorithm is not one this library supports".to_string(),
+        status::CIPHERTEXT_MALFORMED => VALUE_MALFORMED.to_string(),
+        status::CIPHERTEXT_AUTH_FAILED => {
+            "the value failed authentication: wrong key file, service, secret name, purpose or algorithm, or the value \
+             was altered"
+                .to_string()
+        }
+        status::MEMORY_PROTECTION_FAILED => {
+            "the session's key memory could not be locked or isolated as the policy requires (raise RLIMIT_MEMLOCK, \
+             or see session.require_locked_memory)"
                 .to_string()
         }
         status::LINUX_GROUP_INVALID => format!(
@@ -2160,7 +2354,166 @@ fn run(command: Command) -> Result<(), String> {
             output,
             expected_fingerprint,
         } => run_protect(service_name, secret_name, source, base64, output, expected_fingerprint),
+        Command::Decrypt(args) => run_decrypt(args),
     }
+}
+
+// The name of a status code, as the header spells it after HKDFGUARD_ERR_.
+fn status_name(code: c_int) -> &'static str {
+    match code {
+        status::SESSION_SUSPENDED => "SESSION_SUSPENDED",
+        status::SESSION_LIMIT_REACHED => "SESSION_LIMIT_REACHED",
+        status::ENCRYPTION_LIMIT_REACHED => "ENCRYPTION_LIMIT_REACHED",
+        status::ALGORITHM_UNSUPPORTED => "ALGORITHM_UNSUPPORTED",
+        status::CIPHERTEXT_MALFORMED => "CIPHERTEXT_MALFORMED",
+        status::CIPHERTEXT_AUTH_FAILED => "CIPHERTEXT_AUTH_FAILED",
+        status::MEMORY_PROTECTION_FAILED => "MEMORY_PROTECTION_FAILED",
+        status::POLICY_INVALID => "POLICY_INVALID",
+        status::KEK_NOT_FOUND => "KEK_NOT_FOUND",
+        status::KEK_FINGERPRINT_MISMATCH => "KEK_FINGERPRINT_MISMATCH",
+        status::PAYLOAD_AUTH_FAILED => "PAYLOAD_AUTH_FAILED",
+        status::FILE_NOT_FOUND => "FILE_NOT_FOUND",
+        status::FILE_ACCESS_DENIED => "FILE_ACCESS_DENIED",
+        status::FILE_UNTRUSTED => "FILE_UNTRUSTED",
+        status::FILE_PLAINTEXT_KEY => "FILE_PLAINTEXT_KEY",
+        status::FILE_MALFORMED => "FILE_MALFORMED",
+        status::FILE_TOO_SHORT => "FILE_TOO_SHORT",
+        status::FILE_TOO_LONG => "FILE_TOO_LONG",
+        status::FILE_IO => "FILE_IO",
+        status::PROVIDER_UNAVAILABLE => "PROVIDER_UNAVAILABLE",
+        status::PROVIDER_ERROR => "PROVIDER_ERROR",
+        status::INVALID_SERVICE_NAME => "INVALID_SERVICE_NAME",
+        status::INVALID_ARGUMENT => "INVALID_ARGUMENT",
+        _ => "ERROR",
+    }
+}
+
+// Reads the value from stdin or a file into `buf` (MAX_VALUE_INPUT_LEN + 1
+// bytes, allocated once), stripping one trailing LF or CRLF. Empty or
+// oversized input is VALUE_MALFORMED.
+fn read_value(source: &ValueSource, buf: &mut zeroize::Zeroizing<Vec<u8>>) -> Result<usize, String> {
+    let mut len = match source {
+        ValueSource::Arg(v) => {
+            if v.len() > MAX_VALUE_INPUT_LEN {
+                return Err(VALUE_MALFORMED.to_string());
+            }
+            buf[..v.len()].copy_from_slice(v.as_bytes());
+            return Ok(v.len()); // an argument is taken exactly as given
+        }
+        ValueSource::Stdin => read_bounded_into(&mut std::io::stdin().lock(), "the value", buf, "expected one base64 value")
+            .map_err(|_| VALUE_MALFORMED.to_string())?,
+        ValueSource::File(path) => {
+            // Ciphertext: no owner or mode rule (§15.2), but never through
+            // a final symlink, only a regular file, and a bounded read.
+            let mut file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(path)
+                .map_err(|e| format!("--value-file {path}: {e}"))?;
+            let meta = file.metadata().map_err(|e| format!("--value-file {path}: {e}"))?;
+            if !meta.file_type().is_file() {
+                return Err(format!("--value-file {path}: not a regular file"));
+            }
+            read_bounded_into(&mut file, "the value", buf, "expected one base64 value").map_err(|_| VALUE_MALFORMED.to_string())?
+        }
+    };
+    if buf[..len].ends_with(b"\r\n") {
+        len -= 2;
+    } else if buf[..len].ends_with(b"\n") {
+        len -= 1;
+    }
+    Ok(len)
+}
+
+// The plaintext capacity a value needs: its decoded length less the
+// nonce and tag, or 0 for text too malformed to size (the library then
+// refuses it as CIPHERTEXT_MALFORMED before anything else).
+fn plaintext_capacity(value: &[u8]) -> usize {
+    if value.is_empty() || !value.len().is_multiple_of(4) {
+        return 0;
+    }
+    let padding = value.iter().rev().take(2).take_while(|&&c| c == b'=').count();
+    (value.len() / 4 * 3 - padding).saturating_sub(28)
+}
+
+// Whether `text` holds a character that could rewrite a terminal: a C0
+// control other than TAB or LF, DEL, or a C1 control.
+fn has_terminal_controls(text: &str) -> bool {
+    text.chars().any(|c| (c < ' ' && c != '\t' && c != '\n') || c == '\u{7f}' || ('\u{80}'..='\u{9f}').contains(&c))
+}
+
+fn run_decrypt(args: DecryptArgs) -> Result<(), String> {
+    let DecryptArgs { key_file_path, mut service_name, algorithm, value, aad, output } = args;
+    let service = prepare_service(&mut service_name)?;
+    let path = CString::new(key_file_path.as_bytes()).map_err(|_| "--key-file-path must not contain a NUL byte".to_string())?;
+
+    let mut text = zeroize::Zeroizing::new(vec![0u8; MAX_VALUE_INPUT_LEN + 1]);
+    let text_len = read_value(&value, &mut text)?;
+    if text_len == 0 {
+        return Err(VALUE_MALFORMED.to_string());
+    }
+    let text = &text[..text_len];
+
+    let aad: zeroize::Zeroizing<Vec<u8>> = zeroize::Zeroizing::new(match aad {
+        DecryptAad::Empty => Vec::new(),
+        DecryptAad::Hex(bytes) => bytes,
+        // ASCII a-z upper-cased, every other character unchanged, as the
+        // ports' invariant upper-casing does for the names they use.
+        DecryptAad::Purpose { prefix, secret_name } => format!("{prefix}{}", secret_name.to_ascii_uppercase()).into_bytes(),
+    });
+
+    let capacity = plaintext_capacity(text);
+    let mut plaintext = zeroize::Zeroizing::new(vec![0u8; capacity.max(1)]);
+    let mut out_len = capacity as c_int;
+    let rc = hkdfguard_decrypt(
+        service.as_ptr(),
+        path.as_ptr(),
+        algorithm,
+        aad.as_ptr(),
+        aad.len() as c_int,
+        text.as_ptr().cast(),
+        text.len() as c_int,
+        if capacity == 0 { std::ptr::null_mut() } else { plaintext.as_mut_ptr() },
+        &mut out_len,
+    );
+    match rc {
+        status::OK => {}
+        status::CIPHERTEXT_MALFORMED => return Err(VALUE_MALFORMED.to_string()),
+        status::BUFFER_TOO_SMALL => return Err(VALUE_MALFORMED.to_string()), // only a value the sizing above misread
+        code => return Err(format!("HKDFGUARD_ERR_{}: {}", status_name(code), describe_status(code))),
+    }
+    let plaintext = &plaintext[..out_len as usize];
+
+    // Sized once, exactly: a Vec that grew would leave the plaintext in
+    // the allocation it moved out of, which nothing wipes.
+    let rendered_len = match output {
+        OutputMode::Raw => plaintext.len(),
+        OutputMode::Base64 => Base64::encoded_len(plaintext) + 1,
+        OutputMode::Text => plaintext.len() + 1,
+    };
+    let mut rendered = zeroize::Zeroizing::new(Vec::with_capacity(rendered_len));
+    match output {
+        OutputMode::Raw => rendered.extend_from_slice(plaintext),
+        OutputMode::Base64 => {
+            // Straight into the self-wiping buffer: base64 of the plaintext
+            // is the plaintext, and gets no copy of its own.
+            rendered.resize(Base64::encoded_len(plaintext), 0);
+            let n = Base64::encode(plaintext, &mut rendered).map_err(|_| "could not encode the plaintext".to_string())?.len();
+            rendered.truncate(n);
+            rendered.push(b'\n');
+        }
+        OutputMode::Text => {
+            let text = std::str::from_utf8(plaintext).map_err(|_| PLAINTEXT_NOT_TEXT.to_string())?;
+            // SAFETY: isatty takes a descriptor and reads nothing else.
+            if unsafe { libc::isatty(libc::STDOUT_FILENO) } == 1 && has_terminal_controls(text) {
+                return Err(PLAINTEXT_NOT_TEXT.to_string());
+            }
+            rendered.extend_from_slice(plaintext);
+            rendered.push(b'\n');
+        }
+    }
+    let mut out = std::io::stdout().lock();
+    out.write_all(&rendered).and_then(|()| out.flush()).map_err(|e| format!("could not write the plaintext to stdout: {e}"))
 }
 
 // `CAP_IPC_LOCK`'s bit in the capability sets of /proc/self/status.
@@ -3349,7 +3702,7 @@ mod tests {
         }
         let bad = format!("{}zz", "ab".repeat(31));
         assert!(expect_parse_err(argv(&["prog", "retire", "-sn", "svc", "-fp", &bad])).contains("only hex characters"));
-        assert!(expect_parse_err(argv(&["prog", "frobnicate"])).contains("expected `provision`, `wrap`, `protect` or `retire`"));
+        assert!(expect_parse_err(argv(&["prog", "frobnicate"])).contains("expected `provision`, `wrap`, `protect`, `retire` or `decrypt`"));
     }
 
     #[test]
@@ -3833,5 +4186,73 @@ mod tests {
             .and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
             .unwrap();
         assert!(vm_lck_kb > 0, "the kernel reports no locked memory while the scratch buffer is held");
+    }
+
+    fn parse_decrypt_ok(args: &[&str]) -> DecryptArgs {
+        let mut full = vec!["prog", "decrypt", "-kf", "k", "-sn", "svc", "-alg", "chachapoly", "-v", "AAAA"];
+        full.extend_from_slice(args);
+        match parse_args(argv(&full)) {
+            Ok(ParseOutcome::Run(Command::Decrypt(d))) => d,
+            Ok(_) => panic!("{full:?}: not decrypt"),
+            Err(e) => panic!("{full:?}: {e}"),
+        }
+    }
+
+    #[test]
+    fn parse_decrypt_builds_the_ports_aad() {
+        let d = parse_decrypt_ok(&["-sid", "Db"]);
+        assert_eq!(d.algorithm, 2);
+        assert_eq!(d.value, ValueSource::Arg("AAAA".to_string()));
+        assert_eq!(d.output, OutputMode::Text);
+        assert_eq!(d.aad, DecryptAad::Purpose { prefix: "HkdfGuard.EncryptedConfiguration:", secret_name: "Db".to_string() });
+        let d = parse_decrypt_ok(&["-sid", "Db", "--purpose", "cache", "--raw"]);
+        assert_eq!(d.aad, DecryptAad::Purpose { prefix: "HkdfGuard.Cache:", secret_name: "Db".to_string() });
+        assert_eq!(d.output, OutputMode::Raw);
+        assert_eq!(parse_decrypt_ok(&["--purpose", "none", "--base64"]).aad, DecryptAad::Empty);
+        assert_eq!(parse_decrypt_ok(&["--aad-hex", ""]).aad, DecryptAad::Hex(Vec::new()));
+        assert_eq!(parse_decrypt_ok(&["--aad-hex", "0aFf"]).aad, DecryptAad::Hex(vec![0x0a, 0xff]));
+    }
+
+    #[test]
+    fn parse_decrypt_refuses_ambiguity_and_other_commands_flags() {
+        for extra in [
+            &["-sid", "a", "-sid", "b"][..],
+            &["--aad-hex", "00", "-sid", "a"],
+            &["--aad-hex", "00", "--purpose", "none"],
+            &["--aad-hex", "zz"],
+            &["--aad-hex", "abc"],
+            &["--purpose", "none", "-sid", "a"],
+            &["--purpose", "other", "-sid", "a"],
+            &["-sid", "a", "--raw", "--base64"],
+            &["-sid", "a", "--value-stdin"],
+            &["-sid", "a", "--dek-stdin"],
+            &["-sid", "a", "--stdout"],
+            &["-sid", "a", "-alg", "aesgcm256"],
+            &[],
+        ] {
+            let mut full = vec!["prog", "decrypt", "-kf", "k", "-sn", "svc", "-alg", "chachapoly", "-v", "AAAA"];
+            full.extend_from_slice(extra);
+            assert!(parse_args(argv(&full)).is_err(), "{full:?}");
+        }
+        let err = expect_parse_err(argv(&["prog", "decrypt", "--group", "g"]));
+        assert!(err.contains("`decrypt`"), "{err}");
+        let err = expect_parse_err(argv(&["prog", "decrypt", "-kf", "k", "-sn", "svc", "-alg", "aes-256-gcm"]));
+        assert!(err.contains("aesgcm256 or chachapoly"), "{err}");
+    }
+
+    #[test]
+    fn decrypt_sizes_and_screens_without_echoing() {
+        assert_eq!(plaintext_capacity(b""), 0);
+        assert_eq!(plaintext_capacity(b"AAA"), 0);
+        assert_eq!(plaintext_capacity(&[b'A'; 40]), 2); // 30 bytes decoded
+        assert_eq!(plaintext_capacity(b"gIGCg4SFhoeIiYqLC4hfKXKjWwpwe8oRAVIoMnuYtQUo"), 5);
+        assert_eq!(plaintext_capacity(b"kJGSk5SVlpeYmZqbgqWeYFn7nQFWOvyUIZZnrGgE6QgVmok="), 7);
+        assert!(has_terminal_controls("a\x1b[2J"));
+        assert!(has_terminal_controls("\u{7f}"));
+        assert!(has_terminal_controls("\u{9b}"));
+        assert!(has_terminal_controls("a\rb"));
+        assert!(!has_terminal_controls("tab\tand\nnewline caf\u{e9} \u{a0}"));
+        assert_eq!(parse_hex("0A"), Some(vec![10]));
+        assert_eq!(parse_hex("+1"), None);
     }
 }

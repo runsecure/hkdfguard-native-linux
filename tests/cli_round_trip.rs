@@ -1120,3 +1120,397 @@ fn cli_protect_refuses_bad_input_a_wrong_fingerprint_and_an_unwritable_folder() 
         }
     });
 }
+
+// ---- decrypt (docs/specs/aead-sessions-v1.md §15) ----
+
+// The `cli` vectors of docs/specs/aead-sessions-v1-vectors.json, copied
+// as they are there (dek, then each valid case's id, algorithm, purpose,
+// secret name, value, plaintext as hex, plaintext_is_text). Keep in step.
+const VECTOR_DEK_HEX: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+
+struct CliCase {
+    id: &'static str,
+    algorithm: &'static str,
+    purpose: &'static str,
+    secret_name: &'static str,
+    value: &'static str,
+    plaintext_hex: &'static str,
+    is_text: bool,
+}
+
+const CLI_VALID: &[CliCase] = &[
+    CliCase {
+        id: "aesgcm256-configuration",
+        algorithm: "aesgcm256",
+        purpose: "configuration",
+        secret_name: "ConnectionStrings:Db",
+        value: "cHFyc3R1dnd4eXp7ROLIUda7oVAmBF+8pSXDucxb/t1l6D/NyvxdeSfYZEwKdQ7xo7dETfTBER5G9o2bgd3DP59sa9I+wmG+SdqDDbZ6PcDkDcVa",
+        plaintext_hex: "5365727665723d64622e696e7465726e616c3b50617373776f72643d636f727265637420686f727365206261747465727920737461706c65",
+        is_text: true,
+    },
+    CliCase {
+        id: "aesgcm256-short",
+        algorithm: "aesgcm256",
+        purpose: "configuration",
+        secret_name: "Api:Key",
+        value: "gIGCg4SFhoeIiYqLC4hfKXKjWwpwe8oRAVIoMnuYtQUo",
+        plaintext_hex: "6b2d313233",
+        is_text: true,
+    },
+    CliCase {
+        id: "aesgcm256-cache",
+        algorithm: "aesgcm256",
+        purpose: "cache",
+        secret_name: "session-token",
+        value: "kJGSk5SVlpeYmZqbgqWeYFn7nQFWOvyUIZZnrGgE6QgVmok=",
+        plaintext_hex: "746f6b5f616263",
+        is_text: true,
+    },
+    CliCase {
+        id: "chachapoly-configuration",
+        algorithm: "chachapoly",
+        purpose: "configuration",
+        secret_name: "ConnectionStrings:Db",
+        value: "oKGio6SlpqeoqaqriZrIPSLNsso830rJyf1nPPjlNRJob7oVBS6AH3Bb0zoc1Row+GSwGgUd2Se9hAc+xqLCEYPGCMHwn31P0O6x7ImW2pXPnYHz",
+        plaintext_hex: "5365727665723d64622e696e7465726e616c3b50617373776f72643d636f727265637420686f727365206261747465727920737461706c65",
+        is_text: true,
+    },
+    CliCase {
+        id: "aesgcm256-non-ascii-name",
+        algorithm: "aesgcm256",
+        purpose: "configuration",
+        secret_name: "Caf\u{e9}",
+        value: "sLGys7S1tre4ubq7+ieZA4GoGI9idCja3T+Esolg2vE7rg==",
+        plaintext_hex: "6372c3a86d65",
+        is_text: true,
+    },
+    CliCase {
+        id: "aesgcm256-binary-plaintext",
+        algorithm: "aesgcm256",
+        purpose: "configuration",
+        secret_name: "Blob",
+        value: "wMHCw8TFxsfIycrLALc8PEUyFo9pLaqRM4pLoqcqd3sPXqI=",
+        plaintext_hex: "00ff1b5b324a80",
+        is_text: false,
+    },
+];
+
+fn from_hex(hex: &str) -> Vec<u8> {
+    (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect()
+}
+
+fn case(id: &str) -> &'static CliCase {
+    CLI_VALID.iter().find(|c| c.id == id).unwrap()
+}
+
+const DECRYPT_SERVICE: &str = "com.example.decrypt";
+
+// Runs `f` with a key file holding the vectors' DEK, wrapped by the CLI's
+// own `wrap` for DECRYPT_SERVICE under external-secret. Session memory
+// locking is not required: whether RLIMIT_MEMLOCK allows it depends on
+// where the tests run, and the library's tests cover it.
+fn with_vector_key_file<F: FnOnce(&Path)>(f: F) {
+    let kek_dir = tempdir().unwrap();
+    let mut kek = [0u8; 32];
+    getrandom::fill(&mut kek).unwrap();
+    let kek_path = kek_dir.path().join(DECRYPT_SERVICE);
+    fs::write(&kek_path, kek).unwrap();
+    fs::set_permissions(&kek_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let doc = format!("{}[session]\nrequire_locked_memory = false\n", external_secret_policy(kek_dir.path()));
+    with_policy(&doc, || {
+        let dir = tempdir().unwrap();
+        let key_path = fs::canonicalize(dir.path()).unwrap().join("vectors.key");
+        let dek: [u8; 32] = from_hex(VECTOR_DEK_HEX).try_into().unwrap();
+        let wrapped = run_wrap_stdin(&key_path, DECRYPT_SERVICE, &dek, &[]);
+        assert!(wrapped.status.success(), "wrap failed: {}", stderr_of(&wrapped));
+        f(&key_path);
+    });
+}
+
+enum Source<'a> {
+    Arg,
+    Stdin(&'a [u8]),
+    File(&'a Path),
+}
+
+// `hkdfguard decrypt -kf <key> -sn DECRYPT_SERVICE <args>`, with the value
+// from `source`.
+fn run_decrypt(key_path: &Path, value: &str, source: Source, args: &[&str]) -> Output {
+    let mut cmd = cli();
+    cmd.arg("decrypt").args(["-kf", key_path.to_str().unwrap(), "-sn", DECRYPT_SERVICE]).args(args);
+    match source {
+        Source::Arg => {
+            cmd.args(["--value", value]);
+        }
+        Source::Stdin(_) => {
+            cmd.arg("--value-stdin");
+        }
+        Source::File(path) => {
+            cmd.args(["--value-file", path.to_str().unwrap()]);
+        }
+    }
+    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let input: &[u8] = match source {
+        Source::Stdin(bytes) => bytes,
+        _ => b"",
+    };
+    match child.stdin.as_mut().unwrap().write_all(input) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+        Err(e) => panic!("{e}"),
+    }
+    drop(child.stdin.take());
+    child.wait_with_output().unwrap()
+}
+
+fn case_args(c: &CliCase) -> Vec<&str> {
+    vec!["-alg", c.algorithm, "--purpose", c.purpose, "-sid", c.secret_name]
+}
+
+// The plaintext never shows on stderr (as bytes or hex), whatever happened.
+fn assert_stderr_clean(o: &Output, plaintext: &[u8]) {
+    let stderr = stderr_of(o);
+    if plaintext.len() >= 3 {
+        assert!(!o.stderr.windows(plaintext.len()).any(|w| w == plaintext), "plaintext on stderr: {stderr}");
+    }
+    assert!(!stderr.contains(&STANDARD.encode(plaintext)) || plaintext.is_empty(), "plaintext base64 on stderr: {stderr}");
+}
+
+#[test]
+#[serial]
+#[cfg_attr(not(hkdfguard_test_paths), ignore = "needs a library that reads its own policy: RUSTFLAGS=\"--cfg hkdfguard_test_paths\" (the test scripts set it)")]
+fn cli_decrypt_vectors_from_every_source_in_every_mode() {
+    with_vector_key_file(|key_path| {
+        let dir = tempdir().unwrap();
+        for c in CLI_VALID {
+            let plaintext = from_hex(c.plaintext_hex);
+            let file = dir.path().join(format!("{}.value", c.id));
+            fs::write(&file, format!("{}\n", c.value)).unwrap();
+            let stdin_crlf = format!("{}\r\n", c.value);
+            let sources = [Source::Arg, Source::Stdin(c.value.as_bytes()), Source::Stdin(stdin_crlf.as_bytes()), Source::File(&file)];
+            for source in sources {
+                let label = match &source {
+                    Source::Arg => "argument",
+                    Source::Stdin(b) if b.ends_with(b"\r\n") => "stdin (CRLF)",
+                    Source::Stdin(_) => "stdin",
+                    Source::File(_) => "file",
+                };
+                // Text mode.
+                let mut args = case_args(c);
+                let text = run_decrypt(key_path, c.value, source_again(&source), &args);
+                if c.is_text {
+                    assert!(text.status.success(), "{} {label}: {}", c.id, stderr_of(&text));
+                    let mut expected = plaintext.clone();
+                    expected.push(b'\n');
+                    assert_eq!(text.stdout, expected, "{} {label}: text", c.id);
+                } else {
+                    assert_eq!(text.status.code(), Some(1), "{} {label}: binary plaintext refused in text mode", c.id);
+                    assert!(text.stdout.is_empty(), "{} {label}: nothing written", c.id);
+                    assert!(stderr_of(&text).contains("plaintext is not printable text; use --raw or --base64"), "{}", stderr_of(&text));
+                }
+                assert_stderr_clean(&text, &plaintext);
+
+                args.push("--raw");
+                let raw = run_decrypt(key_path, c.value, source_again(&source), &args);
+                assert!(raw.status.success(), "{} {label}: {}", c.id, stderr_of(&raw));
+                assert_eq!(raw.stdout, plaintext, "{} {label}: --raw is the exact bytes", c.id);
+
+                args.pop();
+                args.push("--base64");
+                let b64 = run_decrypt(key_path, c.value, source, &args);
+                assert!(b64.status.success(), "{} {label}: {}", c.id, stderr_of(&b64));
+                assert_eq!(b64.stdout, format!("{}\n", STANDARD.encode(&plaintext)).into_bytes(), "{} {label}: --base64", c.id);
+            }
+        }
+
+        // cli.equivalent_names: only ASCII a-z is upper-cased.
+        let c = case("aesgcm256-configuration");
+        let o = run_decrypt(key_path, c.value, Source::Arg, &["-alg", "aesgcm256", "-sid", "connectionstrings:db"]);
+        assert!(o.status.success(), "ascii-case-folds: {}", stderr_of(&o));
+        assert_eq!(o.stdout, [from_hex(c.plaintext_hex), b"\n".to_vec()].concat());
+
+        // The AAD given outright, and none.
+        let aad_hex: String = format!("HkdfGuard.Cache:{}", "SESSION-TOKEN").bytes().map(|b| format!("{b:02x}")).collect();
+        let c = case("aesgcm256-cache");
+        let o = run_decrypt(key_path, c.value, Source::Arg, &["-alg", "aesgcm256", "--aad-hex", &aad_hex]);
+        assert!(o.status.success(), "--aad-hex: {}", stderr_of(&o));
+        let o = run_decrypt(key_path, c.value, Source::Arg, &["-alg", "aesgcm256", "--aad-hex", ""]);
+        assert_eq!(o.status.code(), Some(1), "empty AAD is a different AAD");
+        assert!(stderr_of(&o).contains("HKDFGUARD_ERR_CIPHERTEXT_AUTH_FAILED"), "{}", stderr_of(&o));
+    });
+}
+
+// A Source can't be Clone with a borrowed path in an enum literal above
+// without noise; this re-borrows it.
+fn source_again<'a>(s: &Source<'a>) -> Source<'a> {
+    match s {
+        Source::Arg => Source::Arg,
+        Source::Stdin(b) => Source::Stdin(b),
+        Source::File(p) => Source::File(p),
+    }
+}
+
+#[test]
+#[serial]
+#[cfg_attr(not(hkdfguard_test_paths), ignore = "needs a library that reads its own policy: RUSTFLAGS=\"--cfg hkdfguard_test_paths\" (the test scripts set it)")]
+fn cli_decrypt_invalid_vectors_exit_1_with_their_category_and_empty_stdout() {
+    with_vector_key_file(|key_path| {
+        let auth = "HKDFGUARD_ERR_CIPHERTEXT_AUTH_FAILED";
+        let malformed = "value is not a valid encrypted value";
+        let cfg = case("aesgcm256-configuration");
+        let cases: Vec<(&str, String, Vec<&str>, &str)> = vec![
+            ("wrong-secret-name", cfg.value.to_string(), vec!["-alg", "aesgcm256", "-sid", "ConnectionStrings:Other"], auth),
+            (
+                "non-ascii-case-differs",
+                case("aesgcm256-non-ascii-name").value.to_string(),
+                vec!["-alg", "aesgcm256", "-sid", "CAF\u{c9}"],
+                auth,
+            ),
+            (
+                "wrong-purpose",
+                case("aesgcm256-cache").value.to_string(),
+                vec!["-alg", "aesgcm256", "--purpose", "configuration", "-sid", "session-token"],
+                auth,
+            ),
+            (
+                "wrong-algorithm",
+                case("chachapoly-configuration").value.to_string(),
+                vec!["-alg", "aesgcm256", "-sid", "ConnectionStrings:Db"],
+                auth,
+            ),
+            ("enc-prefix", format!("enc::v3::{}", cfg.value), vec!["-alg", "aesgcm256", "-sid", "ConnectionStrings:Db"], malformed),
+            ("bad-base64", "not*base64".to_string(), vec!["-alg", "aesgcm256", "-sid", "ConnectionStrings:Db"], malformed),
+        ];
+        for (id, value, args, expect) in &cases {
+            let o = run_decrypt(key_path, value, Source::Arg, args);
+            assert_eq!(o.status.code(), Some(1), "{id}: {}", stderr_of(&o));
+            assert!(o.stdout.is_empty(), "{id}: stdout must be empty");
+            let stderr = stderr_of(&o);
+            assert!(stderr.lines().any(|l| l.starts_with("error: ") && l.contains(expect)), "{id}: {stderr}");
+            assert!(!stderr.contains(value.as_str()), "{id}: the value is never echoed: {stderr}");
+        }
+        let o = run_decrypt(key_path, "", Source::Stdin(b"\n"), &["-alg", "aesgcm256", "-sid", "X"]);
+        assert_eq!(o.status.code(), Some(1));
+        assert!(stderr_of(&o).contains(malformed), "empty input: {}", stderr_of(&o));
+        let big = vec![b'A'; (1 << 20) + 4];
+        let o = run_decrypt(key_path, "", Source::Stdin(&big), &["-alg", "aesgcm256", "-sid", "X"]);
+        assert_eq!(o.status.code(), Some(1));
+        assert!(stderr_of(&o).contains(malformed), "oversized input: {}", stderr_of(&o));
+        let o = run_decrypt(key_path, "", Source::Stdin(format!("{}\n\n", cfg.value).as_bytes()), &["-alg", "aesgcm256", "-sid", "ConnectionStrings:Db"]);
+        assert!(stderr_of(&o).contains(malformed), "only one trailing newline is stripped: {}", stderr_of(&o));
+
+        // A symlinked --value-file is refused; so is a directory.
+        let dir = tempdir().unwrap();
+        let real = dir.path().join("real");
+        fs::write(&real, cfg.value).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        for path in [link.as_path(), dir.path()] {
+            let o = run_decrypt(key_path, "", Source::File(path), &["-alg", "aesgcm256", "-sid", "ConnectionStrings:Db"]);
+            assert_eq!(o.status.code(), Some(1), "{}: {}", path.display(), stderr_of(&o));
+            assert!(o.stdout.is_empty());
+        }
+    });
+}
+
+#[test]
+#[serial]
+#[cfg_attr(not(hkdfguard_test_paths), ignore = "needs a library that reads its own policy: RUSTFLAGS=\"--cfg hkdfguard_test_paths\" (the test scripts set it)")]
+fn cli_decrypt_usage_errors_exit_2() {
+    let v = case("aesgcm256-short").value;
+    let usage: &[&[&str]] = &[
+        &["-sn", "s", "-alg", "aesgcm256", "-sid", "x", "-v", v],
+        &["-kf", "/k", "-alg", "aesgcm256", "-sid", "x", "-v", v],
+        &["-kf", "/k", "-sn", "s", "-sid", "x", "-v", v],
+        &["-kf", "/k", "-sn", "s", "-alg", "aesgcm256", "-v", v],
+        &["-kf", "/k", "-sn", "s", "-alg", "aesgcm256", "-sid", "x"],
+        &["-kf", "/k", "-sn", "s", "-alg", "aesgcm256", "-sid", "x", "-v", v, "--value-stdin"],
+        &["-kf", "/k", "-sn", "s", "-alg", "aesgcm256", "-sid", "x", "-v", v, "--raw", "--base64"],
+        &["-kf", "/k", "-sn", "s", "-alg", "aesgcm256", "-sid", "x", "--aad-hex", "00", "-v", v],
+        &["-kf", "/k", "-sn", "s", "-alg", "aesgcm256", "--purpose", "cache", "--aad-hex", "00", "-v", v],
+        &["-kf", "/k", "-sn", "s", "-alg", "aesgcm256", "--aad-hex", "0", "-v", v],
+        &["-kf", "/k", "-sn", "s", "-alg", "aesgcm256", "--purpose", "none", "-sid", "x", "-v", v],
+        &["-kf", "/k", "-sn", "s", "-alg", "aes-256-gcm", "-sid", "x", "-v", v],
+        &["-kf", "/k", "-sn", "s", "-alg", "aes-256-gcm-legacy", "-sid", "x", "-v", v],
+        &["-kf", "/k", "-sn", "s", "-alg", "aesgcm256", "--purpose", "secrets", "-sid", "x", "-v", v],
+        &["-kf", "/k", "-sn", "s", "-alg", "aesgcm256", "-alg", "aesgcm256", "-sid", "x", "-v", v],
+        &["-kf", "/k", "-sn", "s", "-alg", "aesgcm256", "-sid", "x", "-v", v, "--dek-stdin"],
+        &["-kf", "/k", "-sn", "s", "-alg", "aesgcm256", "-sid", "x", "-v", v, "--force"],
+    ];
+    for args in usage {
+        let o = cli().arg("decrypt").args(*args).output().unwrap();
+        assert_eq!(o.status.code(), Some(2), "{args:?}: {}", stderr_of(&o));
+        assert!(o.stdout.is_empty(), "{args:?}");
+    }
+    let o = cli().args(["decrypt", "-kf", "/k", "-sn", "s", "-alg", "aesgcm256", "-sid", "x", "-v", v, "--group", "g"]).output().unwrap();
+    assert!(stderr_of(&o).contains("`decrypt`"), "another command's flag names decrypt: {}", stderr_of(&o));
+}
+
+#[test]
+#[serial]
+#[cfg_attr(not(hkdfguard_test_paths), ignore = "needs a library that reads its own policy: RUSTFLAGS=\"--cfg hkdfguard_test_paths\" (the test scripts set it)")]
+fn cli_decrypt_refuses_terminal_controls_on_a_terminal_but_not_through_a_pipe() {
+    // The binary vector's plaintext holds ESC [ 2 J (and is not UTF-8);
+    // this one is valid UTF-8 with only the escape sequence in it.
+    use std::io::Read;
+    use std::os::fd::FromRawFd;
+    with_vector_key_file(|key_path| {
+        let value = encrypt_for_cli(key_path, b"clear\x1b[2Jme", b"HkdfGuard.EncryptedConfiguration:ESC");
+        let args = ["-alg", "aesgcm256", "-sid", "esc"];
+
+        let piped = run_decrypt(key_path, &value, Source::Arg, &args);
+        assert!(piped.status.success(), "through a pipe: {}", stderr_of(&piped));
+        assert_eq!(piped.stdout, b"clear\x1b[2Jme\n");
+
+        let (mut controller, mut device) = (-1, -1);
+        // SAFETY: openpty writes two descriptors into the given ints; the rest are optional (NULL).
+        let rc = unsafe { libc::openpty(&mut controller, &mut device, std::ptr::null_mut(), std::ptr::null(), std::ptr::null()) };
+        if rc != 0 {
+            eprintln!("skipping the terminal half: no pseudo-terminal available ({})", std::io::Error::last_os_error());
+            return;
+        }
+        // SAFETY: both descriptors were just returned by openpty and are owned here.
+        let (mut controller, device) = unsafe { (fs::File::from_raw_fd(controller), fs::File::from_raw_fd(device)) };
+        let o = cli()
+            .arg("decrypt")
+            .args(["-kf", key_path.to_str().unwrap(), "-sn", DECRYPT_SERVICE, "-v", &value])
+            .args(args)
+            .stdout(Stdio::from(device))
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        assert_eq!(o.status.code(), Some(1), "on a terminal: {}", stderr_of(&o));
+        assert!(stderr_of(&o).contains("plaintext is not printable text; use --raw or --base64"), "{}", stderr_of(&o));
+        // Nothing reached the terminal: the controller side has no data.
+        // SAFETY: fcntl on a descriptor this function owns.
+        unsafe { libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(&controller), libc::F_SETFL, libc::O_NONBLOCK) };
+        let mut buf = [0u8; 64];
+        match controller.read(&mut buf) {
+            Ok(n) => assert_eq!(n, 0, "nothing written to the terminal: {:?}", &buf[..n]),
+            Err(e) => assert!(matches!(e.kind(), std::io::ErrorKind::WouldBlock) || e.raw_os_error() == Some(libc::EIO), "{e}"),
+        }
+    });
+}
+
+// Seals `plaintext` under the key file's DEK through the library, as an
+// application would, for a value the vectors don't hold.
+fn encrypt_for_cli(key_path: &Path, plaintext: &[u8], aad: &[u8]) -> String {
+    let service = CString::new(DECRYPT_SERVICE).unwrap();
+    let path = CString::new(key_path.to_str().unwrap()).unwrap();
+    let mut out = vec![0u8; 4 * (plaintext.len() + 28).div_ceil(3) + 1]; // and the NUL
+    let mut out_len = out.len() as c_int;
+    let rc = hkdfguard::hkdfguard_encrypt(
+        service.as_ptr(),
+        path.as_ptr(),
+        1,
+        aad.as_ptr(),
+        aad.len() as c_int,
+        plaintext.as_ptr(),
+        plaintext.len() as c_int,
+        out.as_mut_ptr().cast(),
+        &mut out_len,
+    );
+    assert_eq!(rc, status::OK);
+    out.truncate(out_len as usize);
+    String::from_utf8(out).unwrap()
+}

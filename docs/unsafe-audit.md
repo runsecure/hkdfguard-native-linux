@@ -1,11 +1,15 @@
 # Audit of `unsafe` code
 
-**Date:** 2026-11-19 · **Version:** 0.9.2 · **Scope:** every `unsafe` block in `src/` and `src/bin/`
+**Date:** 2026-12-14 · **Version:** 0.10.0 · **Scope:** every `unsafe` block in `src/` and `src/bin/`
 
 First done for 0.9.1 (2026-10-29). Re-reviewed for 0.9.2: the secret ABI
 functions, the ephemeral provider's fork handling, the TPM key directory
 lock and the POSIX ACL calls are new; the rest was re-checked against
-the same invariants.
+the same invariants. Re-reviewed for 0.10.0: `hkdfguard_encrypt` and
+`hkdfguard_decrypt`, their session cache and key slab (`src/aead/`), and
+`src/secure_pages.rs`, the protected-page mapping they share with the
+ephemeral provider, whose own page code moved onto it, are new; so is
+the CLI's `isatty` check for `decrypt`. See "Encrypt and decrypt (0.10.0)".
 
 This records what each kind of `unsafe` code relies on, how that was
 checked, and what the checks could not reach. Re-run it after any change
@@ -28,7 +32,8 @@ comments and its own accommodations.
 ## Method
 
 1. **Inventory.** Every `unsafe` block, `unsafe impl` and `unsafe fn` in
-   the crate. There are no `unsafe fn`s and one `unsafe impl`.
+   the crate. At 0.10.0: 176 blocks (129 at 0.9.2), five `unsafe fn`s and
+   two `unsafe impl`s, all in the 0.10.0 code and listed below.
 2. **Documentation.** `cargo clippy -- -W clippy::undocumented_unsafe_blocks`
    reports no block without a safety comment.
 3. **Review.** Each comment's claim checked against the surrounding code:
@@ -159,6 +164,118 @@ The one `unsafe impl` and the only raw-pointer arithmetic.
   `SA_SIGINFO` means. The test forks, and its child calls only `raise`
   and `_exit`.
 
+### Encrypt and decrypt (0.10.0)
+
+**The entry points** (`hkdfguard_encrypt`, `hkdfguard_decrypt` in
+`src/lib.rs`, their bodies in `src/aead/mod.rs`) follow the other
+functions' pattern, with these additions:
+
+| Invariant | Where it is established |
+|---|---|
+| An input is read only through a slice of its declared length, and NULL only with length 0 | `aead::input` (an `unsafe fn` whose contract is the header's): NULL with length 0 is the empty slice, NULL with any other length or a negative length is `None`, refused as `INVALID_ARGUMENT` before anything else |
+| `out` never overlaps an input | `aead::overlaps` compares the address ranges as integers, forming no reference, before any slice of `out` exists; an overlap returns with nothing written. So the `&mut` slice of `out` never aliases the shared slices of `aad`, `plaintext` or `value` |
+| `BUFFER_TOO_SMALL` writes only `*out_len` | The capacity check precedes the creation of the `out` slice |
+| Every other failure zeroes `out` exactly over its declared capacity | `zero_caller_buffer`, as for unwrap |
+| The C strings are bounded | `cstr_service_bytes` and `cstr_path_bytes`, the scans `cstr_to_service` and `cstr_to_path` use, borrowed rather than copied |
+
+**`src/secure_pages.rs`** maps the pages that hold keys: the session
+slab, and (moved here from `provider/ephemeral.rs`) the ephemeral KEKs.
+
+- **The reservation.** One anonymous private `mmap`, checked against
+  `MAP_FAILED`. With guard pages it is two pages longer and starts
+  `PROT_NONE`; `mprotect` opens exactly the usable middle, computed from
+  the same page size. Any later failure unmaps the reservation, which
+  nothing refers to yet.
+- **`memfd_secret`.** A `syscall` with one flags argument; the descriptor
+  is `ftruncate`d to the usable length and mapped `MAP_FIXED` over exactly
+  the usable range of the reservation this call made, then closed on every
+  path (the mapping keeps the file alive).
+- **`madvise`, `mlock`** take the usable range of the object's own
+  mapping. `locked` is set only after `mlock` succeeds; `munlock` in
+  `Drop` runs only if it is set.
+- **`Drop`** zeroes the usable range through a slice of exactly its
+  length, then unlocks and unmaps the whole reservation. Nothing refers to
+  the range afterwards: every user's pointers derive from the
+  `SecurePages`, and it is dropped last.
+- **`unsafe fn abandon_in_forked_child`.** Contract: called only in a
+  forked child, on an object the child then leaks and never uses. A
+  private range was replaced with zeroes by the kernel
+  (`MADV_WIPEONFORK`), so writing and unmapping it touches only the
+  child's copy; a secretmem range (`MADV_DONTFORK`) is not mapped in the
+  child at all, so only its two guard pages, which were inherited, are
+  unmapped, and the hole is never touched (the child may have reused it).
+  Its callers (`Slab::abandon_in_forked_child`,
+  `Cache::abandon_in_forked_child`) are `unsafe fn`s with the same
+  contract, reached only from `cache()` after it has seen a new fork
+  generation, and the cache they abandon is leaked.
+- **`unsafe impl Send` and `Sync for SecurePages`.** It owns its mapping
+  outright; the raw pointers are addresses, not borrows. A shared
+  reference exposes only the addresses and the recorded protections; the
+  bytes are read and written through the raw pointer, under the user's own
+  lock (the ephemeral store's mutex, a session's key lock). This replaces
+  0.9.2's `unsafe impl Send for KeyPage`.
+
+**`src/aead/slab.rs`** lays the keys out in one `SecurePages`: 128 blocks
+of 192 bytes, block 0 a header, each other block one session's slot.
+
+- **The header** (a marker, `process_key`, `budget_key`) is written once,
+  in `Slab::new`, before the slab is shared; afterwards it is only read,
+  so `&` references to the keys are sound.
+- **Slot addresses** are `base + index × 192` with `1 ≤ index ≤ 127`,
+  inside the mapping. Fields are reached by `addr_of_mut!` projections,
+  which form no reference to the whole slot.
+- **Who may touch a region.** A slot has two key regions and a PRF
+  scratch area. The active region is read only under the session's key
+  `RwLock` held for reading (`Session::key`, an `unsafe fn` whose
+  contract is exactly that, with `active` read under the same guard); the
+  staging region and the scratch are written only by the one reveal in
+  flight for the session (the first open, before the session is
+  published, or a refresh attempt, at most one at a time per session as
+  `in_flight` in the schedule mutex guarantees); regions swap, and the old
+  one is wiped, only under the key lock held for writing. `Slot`'s `Drop`
+  zeroes its whole block when the session's last reference goes, and
+  returns the index to the free list.
+
+**`src/aead/cache.rs`.**
+
+- **`pthread_atfork`** registers a child handler that only increments an
+  atomic counter. It runs in the child before any other code, with no
+  lock taken.
+- **The cache pointer.** Each cache is `Box::into_raw`ed and published
+  with a compare-exchange; it is never freed. The loser of a race drops
+  its unpublished box, which nothing has seen. `&*current` is therefore
+  valid for `'static`, which is also what `Cache::slab` relies on to hand
+  out `&'static Slab`.
+- **After `fork()`** `cache()` sees a new generation, calls
+  `abandon_in_forked_child` on the parent's cache (taking no lock: a
+  parent thread may have held any of them at the fork), and publishes a
+  fresh one. The ordinary slab's header marker, zeroed by
+  `MADV_WIPEONFORK`, is a second check: it catches a child made with a
+  raw `clone` syscall, which runs no atfork handler, and covers a failed
+  `pthread_atfork` registration. A secretmem slab's marker can't serve,
+  since the child has nothing mapped there. So a process whose only slab
+  is secretmem (`use_secretmem = true`), cloned by a raw `clone` syscall
+  without `CLONE_VM` (not `fork()`, not `posix_spawn`), would fault on its
+  first encrypt or decrypt: a crash, not a disclosure, because the keys
+  were never mapped in it. Recorded as a known limit.
+- **Reveal and DEK check.** `reveal_into` takes `&mut` to the scratch
+  and the staging region (see the slab rules above for why nothing else
+  holds a reference to them); the refresher's comparison of the fresh DEK
+  with the active one reads both under the key lock held for writing.
+
+**Elsewhere.** `clock_gettime` (`src/aead/clock.rs`) writes one local
+`timespec`. The CLI's `decrypt` calls `isatty(STDOUT_FILENO)`, which
+takes only a descriptor number. `reveal_probe` (tests only) records
+addresses and lengths as integers and never dereferences them. The
+providers' new `prf_into` and `crypto::unwrap_into` contain no `unsafe`
+code: they write into `&mut` slices that point into the slab.
+
+**Tests only.** The fork tests (`tests/aead_fork.rs`, `aead::tests`) call
+`fork`, `waitpid` and `_exit`, and `clone(CLONE_VM | CLONE_VFORK)` with
+a stack the parent allocates and keeps alive until the child has exited;
+each runs serially, and the child reports through `_exit`. The smaps
+tests read `/proc/self/smaps` with ordinary file I/O.
+
 ### Calls with no preconditions
 
 `geteuid`, `getuid`, `getegid`, `getpid` and `sysconf` take no pointers
@@ -179,12 +296,17 @@ harness.
 
 ## Miri results
 
-For 0.9.2 (2026-11-19, nightly `rustc 1.102.0-nightly (65ce8611f
+For 0.10.0 (2026-12-14), the modules whose `unsafe` code is new or moved
+were run; for 0.9.2 (2026-11-19, nightly `rustc 1.102.0-nightly (65ce8611f
 2026-11-18)`), the modules whose `unsafe` code changed or which exercise
-it were run again; the others are as 0.9.1 left them.
+it were run again; the others are as 0.9.1 left them. Miri found nothing
+in 0.10.0.
 
 | Module | Under Miri | Notes |
 |---|---|---|
+| `secure_pages` | 1 passed (0.10.0) | 2026-12-14, nightly `cargo 1.102.0-nightly (f93c676e3 2026-11-15)`. The mapping, its zeroed start and `contains`; the 2 tests of advice, guard pages and locking need system calls Miri lacks and aren't built under it |
+| `provider::ephemeral` | 13 passed (0.10.0) | Again after its pages moved onto `secure_pages`: the mapping, `block()` and `slot()`, the marker check, and the forked-child store's `discard` |
+| `aead::keys` | 2 passed (0.10.0) | The budget counter and registry. `aead::format` has no `unsafe` code; the session tests (`aead::tests`) need `mlock`, `pthread_atfork`, `clock_gettime(CLOCK_BOOTTIME)`, threads and real key files, which Miri can't run: for `aead::cache` and `aead::slab` the review above is the check, with the fork, smaps and soak tests under the ordinary build |
 | C ABI (`ffi_tests`) | 65 passed (0.9.2) | 4 ignored under Miri: 3 assert wall-clock speed, 1 needs the passwd database. About 20 minutes. Includes the secret functions and their in-place unwrap |
 | `provider::ephemeral` | 13 passed (after 0.9.2) | Run again on 2026-11-20 (nightly `6905905bb 2026-11-19`) after the page marker and `block()` were added. Includes the `mmap` pages, `block()` and `slot()`, the marker check, and the forked-child store's `discard` |
 | `key_file` | 46 passed (0.9.2) | 3 ignored: 2 need the passwd database, 1 makes a FIFO. About 80 minutes |
@@ -206,7 +328,8 @@ under it like the other passwd-dependent tests.
 
 **What Miri can't reach.** It interprets Rust, so calls into C are
 outside it: the NSS lookups, `statvfs`, `fstatfs`, the xattr calls, `flock`,
-`prctl`, `setrlimit`, `madvise`, `mlock`, `mkfifo`, `fork`, Unix
+`prctl`, `setrlimit`, `madvise`, `mlock`, `mprotect`, `memfd_secret`,
+`pthread_atfork`, `mkfifo`, `fork`, Unix
 sockets, and the TPM and PKCS#11 libraries. For
 those, the review above is the check. Beyond what is listed above (the
 key directory lock, `getpid`, the fork test), the TPM and PKCS#11
@@ -242,7 +365,7 @@ require (see `src/test_tmp.rs`):
 rustup component add miri --toolchain nightly
 export HKDFGUARD_TEST_TMPDIR=$HOME/.cache/hkdfguard-test-tmp   # 0700, private chain
 export MIRIFLAGS=-Zmiri-disable-isolation
-for m in ffi_tests payload:: crypto:: provider::ephemeral provider::tpm_key_file key_file:: secure_file:: security_model:: audit::; do
+for m in ffi_tests payload:: crypto:: provider::ephemeral provider::tpm_key_file key_file:: secure_file:: security_model:: audit:: secure_pages:: aead::keys::; do
     cargo +nightly miri test --lib "$m" -- --test-threads=1
 done
 ```

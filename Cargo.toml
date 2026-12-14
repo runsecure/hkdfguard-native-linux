@@ -1,6 +1,6 @@
 [package]
 name = "hkdfguard"
-version = "0.9.2"
+version = "0.10.0"
 edition = "2021"
 license = "MPL-2.0"
 description = "Linux implementation of HKDFGuard: HMAC-SHA-256 KDF (SP 800-108) -> AES-256-GCM DEK wrapping with a pluggable, priority-ordered KEK provider chain (TPM2, PKCS#11, external secret, ephemeral)."
@@ -24,6 +24,16 @@ sha2 = { version = "0.11", features = ["zeroize"] }
 # zeroize: the cipher wipes its expanded AES round keys and GHASH key when
 # dropped, so the per-payload wrapping key doesn't outlive its own wipe.
 aes-gcm = { version = "0.11", features = ["zeroize"] }
+# hkdfguard_encrypt/decrypt's second algorithm, `chachapoly`
+# (HKDFGUARD_AEAD_CHACHA20_POLY1305; docs/specs/aead-sessions-v1.md §3.2).
+# 0.11 implements the same `aead` 0.6 traits as aes-gcm 0.11, so one
+# in-place, detached-tag code path drives both ciphers. zeroize: the
+# per-call cipher wipes its ChaCha20 key on drop, as aes-gcm's does. No
+# default features: nothing here uses the crate's own buffers or RNG.
+# Decrypt opens in place in the caller's `out`; encrypt seals in a
+# self-wiping scratch buffer before base64-encoding into it; nonces come
+# from getrandom.
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["zeroize"] }
 # The OS CSPRNG, getrandom(2): salts, nonces and generated DEKs.
 getrandom = "0.4"
 zeroize = { version = "1", features = ["derive"] }

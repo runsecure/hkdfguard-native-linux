@@ -1,8 +1,9 @@
 .\" Keep in step with print_usage() and the header comment in
 .\" src/bin/hkdfguard.rs.
-.TH HKDFGUARD 1 2026-11-17 "hkdfguard 0.9.2" "User Commands"
+.TH HKDFGUARD 1 2026-12-14 "hkdfguard 0.10.0" "User Commands"
 .SH NAME
-hkdfguard \- provision a service's HKDFGuard KEK, and wrap DEKs and secrets under it
+hkdfguard \- provision a service's HKDFGuard KEK, wrap DEKs and secrets
+under it, and decrypt values
 .SH SYNOPSIS
 .B hkdfguard provision
 .BR \-\-service\-name | \-sn
@@ -42,6 +43,24 @@ hkdfguard \- provision a service's HKDFGuard KEK, and wrap DEKs and secrets unde
 .I name
 .BR \-\-fingerprint | \-fp
 .I hex
+.PP
+.B hkdfguard decrypt
+.BR \-\-key\-file\-path | \-kf
+.I path
+.BR \-\-service\-name | \-sn
+.I name
+.BR \-\-algorithm | \-alg
+.RB ( aesgcm256 " | " chachapoly )
+.RB ( \-\-value | \-v
+.I base64
+.RB "| " \-\-value\-stdin " | " \-\-value\-file
+.IR path )
+.RB ( \-\-secret\-name | \-sid
+.I name
+.RB [ \-\-purpose
+.BR configuration | cache "] | " "\-\-purpose none" " | " \-\-aad\-hex
+.IR hex )
+.RB [ \-\-raw " | " \-\-base64 ]
 .SH DESCRIPTION
 .B hkdfguard
 sets up and uses the persistent, per-service Key Encryption Key (KEK) of
@@ -101,6 +120,46 @@ mounts it, and an ephemeral KEK ends with its process. For a TPM KEK it
 deletes the service's key file and authValue file; a backup of both would
 still load on the same TPM. Under the production security model it needs
 root.
+.TP
+.B decrypt
+Decrypts one value, as
+.BR hkdfguard_encrypt ()
+or the .NET, Go, Java, Node and Python ports write it, with the DEK in
+.I \-\-key\-file\-path
+for
+.IR \-\-service\-name ,
+and prints the plaintext followed by a newline. The value is bare base64:
+strip a port's
+.B enc::v\fIn\fB::
+prefix first. It calls the library like any application, so it needs only
+what the application needs: to read the key file and reach the provider.
+Its audit trail is the library's own (event 1008, 2011 on an
+authentication failure).
+.IP
+The associated data is what the ports bind:
+.B HkdfGuard.EncryptedConfiguration:
+.RB ( "\-\-purpose configuration" ,
+the default) or
+.B HkdfGuard.Cache:
+.RB ( "\-\-purpose cache" )
+followed by the secret name with ASCII letters upper-cased;
+.B "\-\-purpose none"
+binds nothing, and
+.B \-\-aad\-hex
+gives it outright.
+.IP
+By default the plaintext must be UTF-8 and, when standard output is a
+terminal, free of control characters other than tab and newline: such
+bytes could rewrite the terminal.
+.B \-\-raw
+writes the exact bytes, with nothing added, and
+.B \-\-base64
+their base64 and a newline. Capturing the plaintext in a shell variable,
+and above all exporting it, hands it to every child process and to
+.IR /proc/<pid>/environ :
+prefer piping
+.B \-\-raw
+straight into the program that needs it.
 .SH SECURITY MODEL
 The policy's top-level
 .B security_model
@@ -260,6 +319,37 @@ the existing file is left as it was. For
 .BR retire ,
 required: nothing is deleted unless it matches.
 .TP
+.BR \-\-algorithm ", " \-alg " \fIname\fR"
+.BR decrypt :
+.B aesgcm256
+(the ports' format) or
+.BR chachapoly .
+Nothing in a value records which; the wrong one fails authentication.
+.TP
+.BR \-\-value ", " \-v " \fIbase64\fR, " \-\-value\-stdin ", " \-\-value\-file " \fIpath\fR"
+.BR decrypt :
+where the value comes from; exactly one. It is ciphertext, so an argument
+is acceptable. From stdin or a file, one trailing newline is ignored;
+input is at most 1 MiB. A
+.B \-\-value\-file
+must be a regular file, and is not opened through a symbolic link.
+.TP
+.BR \-\-purpose " configuration|cache|none, " \-\-aad\-hex " \fIhex\fR"
+.BR decrypt :
+the associated data (see
+.BR decrypt );
+.B \-\-aad\-hex
+takes an even number of hex digits, or
+.B \(dq\(dq
+for none, and excludes
+.B \-\-secret\-name
+and
+.BR \-\-purpose .
+.TP
+.BR \-\-raw ", " \-\-base64
+.BR decrypt :
+the output mode, instead of text.
+.TP
 .BR \-\-help ", " \-h
 Print usage and exit.
 .PP
@@ -285,8 +375,12 @@ as
 Success.
 .TP
 .B 1
-The operation failed, or the process could not be hardened (core dumps,
-ptrace, memory locking) and refused to handle key material.
+The operation failed (for
+.BR decrypt :
+the key file, provider, policy, value or authentication, or the
+plaintext could not be written, or was not text in text mode), or the
+process could not be hardened (core dumps, ptrace, memory locking) and refused
+to handle key material.
 .TP
 .B 2
 Invalid command line.
@@ -349,6 +443,10 @@ printf '%s' "$PASS" | sudo hkdfguard protect \-sn com.company.orders \e
 hkdfguard protect \-sn com.company.orders \-sid vault.password \e
     \-\-secret\-file /run/secrets/vault \-\-stdout
 hkdfguard retire \-sn com.company.orders \-fp <fingerprint from provision>
+hkdfguard decrypt \-kf /var/lib/app/key.bin \-sn com.company.orders \e
+    \-alg aesgcm256 \-sid ConnectionStrings:Db \-v "${VALUE#enc::v*::}"
+printf '%s' "$VALUE" | hkdfguard decrypt \-kf /var/lib/app/key.bin \e
+    \-sn com.company.orders \-alg chachapoly \-\-purpose none \-\-value\-stdin \-\-raw | consumer
 .fi
 .PP
 .B printf

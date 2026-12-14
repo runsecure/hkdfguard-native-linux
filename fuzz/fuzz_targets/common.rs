@@ -18,7 +18,8 @@ use std::ptr;
 use std::sync::OnceLock;
 
 use hkdfguard::{
-    hkdfguard_create_kek, hkdfguard_unwrap_dek, hkdfguard_unwrap_secret, hkdfguard_wrap_dek, hkdfguard_wrap_secret, status,
+    hkdfguard_create_kek, hkdfguard_decrypt, hkdfguard_encrypt, hkdfguard_unwrap_dek, hkdfguard_unwrap_secret, hkdfguard_wrap_dek,
+    hkdfguard_wrap_secret, status,
 };
 
 /// The service whose ephemeral KEK the harness creates at startup.
@@ -48,7 +49,8 @@ pub fn policy_path() -> PathBuf {
 
 pub const FUZZ_POLICY: &str = "security_model = \"developer\"\n\
     [selection]\nmode = \"require\"\nprovider = \"ephemeral\"\n\
-    [startup_behavior]\nsetup_min_delay_ms = 0\n";
+    [startup_behavior]\nsetup_min_delay_ms = 0\n\
+    [session]\nrequire_locked_memory = false\n";
 
 pub fn write_policy(doc: &str) {
     let path = policy_path();
@@ -359,5 +361,196 @@ impl Drop for Guarded {
     fn drop(&mut self) {
         // SAFETY: the mapping `new` made, unmapped once.
         unsafe { libc::munmap(self.base.cast(), self.map_len) };
+    }
+}
+
+// ---- encrypt and decrypt (hkdfguard_encrypt / hkdfguard_decrypt) ----
+
+/// The AAD the genuine values are bound to, as a port binds a secret name.
+pub const AEAD_AAD: &[u8] = b"HkdfGuard.EncryptedConfiguration:FUZZ";
+pub const AES: c_int = 1;
+pub const CHACHA: c_int = 2;
+pub const AEAD_OVERHEAD: usize = 28;
+
+pub fn aead_plaintext() -> &'static [u8] {
+    b"Server=db.internal;Password=correct horse\0\xff"
+}
+
+/// HKDFGUARD_AEAD_VALUE_LEN(n): characters in the value, without the NUL.
+pub fn value_len(n: usize) -> usize {
+    4 * (n + AEAD_OVERHEAD).div_ceil(3)
+}
+
+/// A key file holding [`genuine_payload`] (so [`known_dek`]), written once.
+pub fn aead_key_file() -> &'static CString {
+    static FILE: OnceLock<CString> = OnceLock::new();
+    FILE.get_or_init(|| {
+        use std::os::unix::ffi::OsStrExt;
+        let path = dir().join(format!("aead-key-{}.bin", std::process::id()));
+        let _ = fs::remove_file(&path);
+        fs::write(&path, genuine_payload()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        CString::new(path.as_os_str().as_bytes()).unwrap()
+    })
+}
+
+/// Which key file path a call names.
+#[derive(Arbitrary, Debug, Clone)]
+pub enum KeyPath {
+    Genuine,
+    /// The same file through `/./`: another spelling, so another session.
+    Spelled,
+    Missing,
+    Null,
+}
+
+impl KeyPath {
+    pub fn cstring(&self) -> Option<CString> {
+        let genuine = aead_key_file().to_bytes();
+        match self {
+            KeyPath::Genuine => Some(aead_key_file().clone()),
+            KeyPath::Spelled => {
+                let cut = genuine.iter().rposition(|&b| b == b'/').unwrap();
+                let mut spelled = genuine[..cut].to_vec();
+                spelled.extend_from_slice(b"/.");
+                spelled.extend_from_slice(&genuine[cut..]);
+                Some(CString::new(spelled).unwrap())
+            }
+            KeyPath::Missing => {
+                let mut missing = genuine.to_vec();
+                missing.extend_from_slice(b".missing");
+                Some(CString::new(missing).unwrap())
+            }
+            KeyPath::Null => None,
+        }
+    }
+    pub fn opens(&self) -> bool {
+        matches!(self, KeyPath::Genuine | KeyPath::Spelled)
+    }
+}
+
+/// The algorithm argument.
+#[derive(Arbitrary, Debug, Clone, Copy)]
+pub enum Alg {
+    Aes,
+    Chacha,
+    Raw(i32),
+}
+
+impl Alg {
+    pub fn c(self) -> c_int {
+        match self {
+            Alg::Aes => AES,
+            Alg::Chacha => CHACHA,
+            Alg::Raw(n) => n,
+        }
+    }
+    pub fn valid(self) -> bool {
+        matches!(self.c(), AES | CHACHA)
+    }
+}
+
+/// The AAD argument: bytes, or NULL with a length.
+#[derive(Arbitrary, Debug, Clone)]
+pub enum Aad {
+    Genuine,
+    Empty,
+    Raw(Vec<u8>),
+    /// NULL, with this length: valid only when 0.
+    Null(u8),
+}
+
+impl Aad {
+    pub fn bytes(&self) -> Option<Vec<u8>> {
+        match self {
+            Aad::Genuine => Some(AEAD_AAD.to_vec()),
+            Aad::Empty => Some(Vec::new()),
+            Aad::Raw(b) => Some(b.clone()),
+            Aad::Null(_) => None,
+        }
+    }
+    /// (pointer, length) as passed.
+    pub fn arg(&self, held: &Option<Vec<u8>>) -> (*const u8, c_int) {
+        match (self, held) {
+            (Aad::Null(n), _) => (ptr::null(), *n as c_int),
+            (_, Some(b)) => (if b.is_empty() { ptr::null() } else { b.as_ptr() }, b.len() as c_int),
+            (_, None) => (ptr::null(), 0),
+        }
+    }
+    pub fn well_formed(&self) -> bool {
+        !matches!(self, Aad::Null(n) if *n != 0)
+    }
+    /// The AAD as bytes the cipher sees, when well formed.
+    pub fn effective(&self) -> Option<Vec<u8>> {
+        match self {
+            Aad::Null(0) => Some(Vec::new()),
+            Aad::Null(_) => None,
+            _ => self.bytes(),
+        }
+    }
+}
+
+/// `plaintext_null`: pass NULL with the plaintext's length.
+pub fn encrypt_with(service: &Service, path: &KeyPath, alg: c_int, aad: &Aad, plaintext: &[u8], plaintext_null: bool, call: &Call) -> Ret {
+    let svc = service.cstring();
+    let svc_ptr = svc.as_ref().map_or(ptr::null(), |c| c.as_ptr());
+    let path = path.cstring();
+    let path_ptr = path.as_ref().map_or(ptr::null(), |c| c.as_ptr());
+    let held = aad.bytes();
+    let (aad_ptr, aad_len) = aad.arg(&held);
+    let pt_ptr = if plaintext_null { ptr::null() } else { plaintext.as_ptr() };
+    let pt_len = plaintext.len() as c_int;
+    with_buffer(call, |out, out_len| hkdfguard_encrypt(svc_ptr, path_ptr, alg, aad_ptr, aad_len, pt_ptr, pt_len, out.cast(), out_len))
+}
+
+pub fn encrypt(service: &Service, path: &KeyPath, alg: c_int, aad: &Aad, plaintext: Option<&[u8]>, call: &Call) -> Ret {
+    let svc = service.cstring();
+    let svc_ptr = svc.as_ref().map_or(ptr::null(), |c| c.as_ptr());
+    let path = path.cstring();
+    let path_ptr = path.as_ref().map_or(ptr::null(), |c| c.as_ptr());
+    let held = aad.bytes();
+    let (aad_ptr, aad_len) = aad.arg(&held);
+    let (pt_ptr, pt_len) = plaintext.map_or((ptr::null(), 0), |p| (p.as_ptr(), p.len() as c_int));
+    with_buffer(call, |out, out_len| hkdfguard_encrypt(svc_ptr, path_ptr, alg, aad_ptr, aad_len, pt_ptr, pt_len, out.cast(), out_len))
+}
+
+pub fn decrypt(service: &Service, path: &KeyPath, alg: c_int, aad: &Aad, value: Option<&[u8]>, call: &Call) -> Ret {
+    let svc = service.cstring();
+    let svc_ptr = svc.as_ref().map_or(ptr::null(), |c| c.as_ptr());
+    let path = path.cstring();
+    let path_ptr = path.as_ref().map_or(ptr::null(), |c| c.as_ptr());
+    let held = aad.bytes();
+    let (aad_ptr, aad_len) = aad.arg(&held);
+    let (v_ptr, v_len) = value.map_or((ptr::null(), 0), |v| (v.as_ptr(), v.len() as c_int));
+    with_buffer(call, |out, out_len| hkdfguard_decrypt(svc_ptr, path_ptr, alg, aad_ptr, aad_len, v_ptr.cast(), v_len, out, out_len))
+}
+
+/// A buffer with room for anything these harnesses encrypt or decrypt.
+pub const AEAD_FULL: Call = Call { cap: i16::MAX, out_null: false, out_len_null: false };
+
+/// Genuine values of [`aead_plaintext`] under [`AEAD_AAD`]: AES, then ChaCha.
+pub fn genuine_values() -> &'static [Vec<u8>; 2] {
+    static VALUES: OnceLock<[Vec<u8>; 2]> = OnceLock::new();
+    VALUES.get_or_init(|| {
+        setup();
+        [AES, CHACHA].map(|alg| {
+            let ret = encrypt(&Service::Fuzz, &KeyPath::Genuine, alg, &Aad::Genuine, Some(aead_plaintext()), &AEAD_FULL);
+            assert_eq!(ret.rc, status::OK, "fuzz setup: hkdfguard_encrypt");
+            ret.written().to_vec()
+        })
+    })
+}
+
+/// What every encrypt and decrypt call must satisfy, whatever it returned:
+/// BUFFER_TOO_SMALL writes nothing; every other failure zeroes the
+/// declared capacity (when both pointers are there and it isn't negative).
+pub fn check_aead_contract(ret: &Ret, call: &Call) {
+    check_contract(ret, call, false);
+    if ret.rc == status::BUFFER_TOO_SMALL {
+        assert!(ret.untouched(), "BUFFER_TOO_SMALL wrote to the buffer");
+        let n = ret.out_len.expect("BUFFER_TOO_SMALL without out_len");
+        assert!(n > call.cap(), "BUFFER_TOO_SMALL asks for {n}, not above the capacity {}", call.cap());
+    } else if ret.rc != status::OK && call.well_formed() {
+        assert!(ret.zeroed(), "failure (rc {}) left bytes in the caller's buffer", ret.rc);
     }
 }

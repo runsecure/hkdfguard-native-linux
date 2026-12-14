@@ -207,3 +207,30 @@ mode = "prefer"
 # key is refused and a missing one is an error, not "no key here". Quote
 # the service names.
 #"com.company.orders" = "<64 hex chars>"
+
+[session]
+# hkdfguard_encrypt and hkdfguard_decrypt keep each key file's DEK in
+# locked memory between calls (a session). These settings govern them;
+# each is read when a session opens and again by every refresh. A value
+# out of range makes the whole policy invalid.
+#
+# Seconds between refreshes, which re-read the key file and reveal the DEK
+# again through the provider: how long a revoked KEK can go unnoticed.
+# 1 to 300.
+#refresh_seconds = 60
+# Refreshes that may fail in a row before the keys are wiped and calls
+# return HKDFGUARD_ERR_SESSION_SUSPENDED. 0 to 100; 0 keeps the keys
+# however many fail (fail-open), and needs allow_fail_open = true too.
+#max_refresh_failures = 3
+#allow_fail_open = false
+# Seconds a session may go unused before it is wiped. 1 to 86400.
+#idle_seconds = 900
+# Most key files with a session in one process. 1 to 64.
+#max_sessions = 8
+# Refuse to open a session whose keys can't be locked in RAM
+# (RLIMIT_MEMLOCK: give the service LimitMEMLOCK= of at least 1M).
+#require_locked_memory = true
+# Keep session keys in memfd_secret(2) memory, out of the kernel's direct
+# map, or refuse to open a session. Prevents hibernation while mapped;
+# kernels before 6.5 need the secretmem.enable boot parameter.
+#use_secretmem = false

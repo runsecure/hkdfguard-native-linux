@@ -204,6 +204,89 @@ struct PolicyFile {
     pkcs11: Pkcs11Policy,
     #[serde(default)]
     audit: AuditPolicy,
+    #[serde(default)]
+    session: RawSessionPolicy,
+}
+
+/// Encrypt and decrypt sessions (`[session]`): how each key file's cached
+/// DEK is refreshed, suspended and dropped, and the memory it is kept in
+/// (docs/specs/aead-sessions-v1.md §9). Every key is optional; an absent
+/// one takes its default. An out-of-range value, or fail-open without
+/// `allow_fail_open`, makes the whole policy invalid.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSessionPolicy {
+    refresh_seconds: Option<u32>,
+    max_refresh_failures: Option<u32>,
+    allow_fail_open: Option<bool>,
+    idle_seconds: Option<u32>,
+    max_sessions: Option<u32>,
+    require_locked_memory: Option<bool>,
+    use_secretmem: Option<bool>,
+}
+
+/// The validated `[session]` settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SessionSettings {
+    /// R: seconds between refreshes of a session's DEK (1..=300).
+    pub refresh_seconds: u32,
+    /// F: consecutive refresh failures before a session is suspended
+    /// (0..=100); 0 keeps the keys however many fail (fail-open).
+    pub max_refresh_failures: u32,
+    /// I: seconds a session may go unused before it is wiped (1..=86400).
+    pub idle_seconds: u32,
+    /// Most key files with a session in one process (1..=64).
+    pub max_sessions: u32,
+    /// Refuse to open a session whose keys can't be locked into RAM.
+    pub require_locked_memory: bool,
+    /// Keep session keys in `memfd_secret(2)` memory.
+    pub use_secretmem: bool,
+}
+
+impl Default for SessionSettings {
+    fn default() -> Self {
+        SessionSettings {
+            refresh_seconds: 60,
+            max_refresh_failures: 3,
+            idle_seconds: 900,
+            max_sessions: 8,
+            require_locked_memory: true,
+            use_secretmem: false,
+        }
+    }
+}
+
+/// The ceiling on `[session] max_sessions`, which the protected slab is
+/// sized for.
+pub(crate) const MAX_SESSIONS_CEILING: u32 = 64;
+
+impl RawSessionPolicy {
+    fn validate(&self) -> Result<SessionSettings> {
+        let d = SessionSettings::default();
+        let ranged = |name: &str, value: Option<u32>, default: u32, lo: u32, hi: u32| -> Result<u32> {
+            let v = value.unwrap_or(default);
+            if !(lo..=hi).contains(&v) {
+                return Err(Error::Policy(format!("hkdfguard policy: session.{name} is {v}, outside {lo}..={hi}")));
+            }
+            Ok(v)
+        };
+        let settings = SessionSettings {
+            refresh_seconds: ranged("refresh_seconds", self.refresh_seconds, d.refresh_seconds, 1, 300)?,
+            max_refresh_failures: ranged("max_refresh_failures", self.max_refresh_failures, d.max_refresh_failures, 0, 100)?,
+            idle_seconds: ranged("idle_seconds", self.idle_seconds, d.idle_seconds, 1, 86_400)?,
+            max_sessions: ranged("max_sessions", self.max_sessions, d.max_sessions, 1, MAX_SESSIONS_CEILING)?,
+            require_locked_memory: self.require_locked_memory.unwrap_or(d.require_locked_memory),
+            use_secretmem: self.use_secretmem.unwrap_or(d.use_secretmem),
+        };
+        // Fail-open keeps keys after the KEK may have been revoked: it must
+        // be asked for twice, never reached by a typo.
+        if settings.max_refresh_failures == 0 && !self.allow_fail_open.unwrap_or(false) {
+            return Err(Error::Policy(
+                "hkdfguard policy: session.max_refresh_failures = 0 (fail open) requires session.allow_fail_open = true".into(),
+            ));
+        }
+        Ok(settings)
+    }
 }
 
 /// Audit-trail settings (`[audit]`); see `crate::audit`.
@@ -704,6 +787,7 @@ pub struct Policy {
     /// key on the token.
     pinned_pkcs11_keys: BTreeMap<String, Vec<[u8; FINGERPRINT_LEN]>>,
     audit_unwrap_success: bool,
+    session: SessionSettings,
 }
 
 impl Policy {
@@ -905,6 +989,7 @@ impl Policy {
             require_pkcs11_pinned_keys: raw.pkcs11.require_pinned_keys.unwrap_or(require_pins_default(raw.security_model)),
             pinned_pkcs11_keys,
             audit_unwrap_success: raw.audit.unwrap_success,
+            session: raw.session.validate()?,
         })
     }
 
@@ -1010,6 +1095,11 @@ impl Policy {
     /// see the module-level [`audit_unwrap_success`].
     pub fn audit_unwrap_success(&self) -> bool {
         self.audit_unwrap_success
+    }
+
+    /// The `[session]` settings, defaults filled in.
+    pub(crate) fn session(&self) -> SessionSettings {
+        self.session
     }
 
     /// Whether the TPM provider treats only pinned services as provisioned
@@ -1288,6 +1378,13 @@ pub(crate) fn audit_unwrap_success() -> bool {
     }
 }
 
+/// The `[session]` settings for opening or refreshing an encrypt/decrypt
+/// session. Unlike the audit setting above, a missing or invalid policy is
+/// an error: the session code fails closed (`POLICY_INVALID`).
+pub(crate) fn session_settings() -> Result<SessionSettings> {
+    load().map(|policy| policy.session())
+}
+
 /// The administrator-pinned TPM Name for `service`, if any.
 ///
 /// This is the part of Name checking that actually resists substitution.
@@ -1537,7 +1634,7 @@ pub(crate) mod test_support {
     /// Tables a layered policy merges key by key; every other top-level key
     /// (`[selection]` above all) is replaced whole, so a test's selection is
     /// never a blend of its own and the harness's.
-    const MERGED_TABLES: &[&str] = &["tpm", "pkcs11", "external_secret"];
+    const MERGED_TABLES: &[&str] = &["tpm", "pkcs11", "external_secret", "session"];
 
     struct Layer {
         path: PathBuf,
@@ -1677,6 +1774,57 @@ mod tests {
 
     fn compiled(types: &[ProviderType]) -> Vec<ProviderType> {
         types.to_vec()
+    }
+
+    // ---- [session] ----
+
+    fn session_of(doc: &str) -> Result<SessionSettings> {
+        Policy::from_toml_str(&format!("[selection]\nmode = \"prefer\"\n{doc}")).map(|p| p.session())
+    }
+
+    #[test]
+    fn session_settings_default_when_absent() {
+        let s = session_of("").unwrap();
+        assert_eq!(s, SessionSettings::default());
+        assert_eq!((s.refresh_seconds, s.max_refresh_failures, s.idle_seconds, s.max_sessions), (60, 3, 900, 8));
+        assert!(s.require_locked_memory && !s.use_secretmem);
+        assert_eq!(session_of("[session]\n").unwrap(), SessionSettings::default());
+    }
+
+    #[test]
+    fn session_settings_are_read_and_range_checked() {
+        let s = session_of(
+            "[session]\nrefresh_seconds = 1\nmax_refresh_failures = 100\nidle_seconds = 86400\nmax_sessions = 64\n\
+             require_locked_memory = false\nuse_secretmem = true\n",
+        )
+        .unwrap();
+        assert_eq!((s.refresh_seconds, s.max_refresh_failures, s.idle_seconds, s.max_sessions), (1, 100, 86_400, 64));
+        assert!(!s.require_locked_memory && s.use_secretmem);
+        for bad in [
+            "refresh_seconds = 0",
+            "refresh_seconds = 301",
+            "max_refresh_failures = 101",
+            "idle_seconds = 0",
+            "idle_seconds = 86401",
+            "max_sessions = 0",
+            "max_sessions = 65",
+            "refresh_seconds = -1",
+            "refresh_seconds = \"60\"",
+            "use_secretmem = 1",
+            "unknown_key = 1",
+        ] {
+            assert!(session_of(&format!("[session]\n{bad}\n")).is_err(), "{bad} must make the policy invalid");
+        }
+    }
+
+    #[test]
+    fn fail_open_must_be_allowed_explicitly() {
+        assert!(session_of("[session]\nmax_refresh_failures = 0\n").is_err());
+        assert!(session_of("[session]\nmax_refresh_failures = 0\nallow_fail_open = false\n").is_err());
+        let s = session_of("[session]\nmax_refresh_failures = 0\nallow_fail_open = true\n").unwrap();
+        assert_eq!(s.max_refresh_failures, 0);
+        // Allowing it changes nothing by itself.
+        assert_eq!(session_of("[session]\nallow_fail_open = true\n").unwrap().max_refresh_failures, 3);
     }
 
     // ---- KeyProtectionLevel / ProviderType mapping ----

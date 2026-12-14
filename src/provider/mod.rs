@@ -77,30 +77,44 @@ pub(crate) fn random_kek_for_tests() -> [u8; KEK_LEN] {
 // Also the TPM provider's: its self-test checks TPM2_HMAC against it.
 #[cfg(any(feature = "external-secret", feature = "ephemeral", feature = "tpm2", test))]
 pub(crate) fn software_prf(key: &[u8; KEK_LEN], inputs: &[&[u8]]) -> Vec<PrfOutput> {
-    use hmac::{Hmac, KeyInit, Mac};
-    collect_outputs(inputs, |input| {
-        let mut mac = <Hmac<sha2::Sha256> as KeyInit>::new_from_slice(key).expect("HMAC accepts any key length");
-        mac.update(input);
-        let mut out = PrfOutput::new([0u8; 32]);
-        out.copy_from_slice(&mac.finalize().into_bytes());
-        Ok(out)
-    })
-    .expect("software HMAC cannot fail")
+    let mut flat = Zeroizing::new(vec![[0u8; 32]; inputs.len()]);
+    software_prf_into(key, inputs, &mut flat).expect("one output buffer per input");
+    to_prf_outputs(&flat)
 }
 
-/// One PRF output per input, from `one`, in a `Vec` allocated once at its
-/// final size -- what [`KekHandle::prf`] promises. Collecting an iterator
-/// of `Result`s gives no such guarantee: it can't know the length up
-/// front, so the `Vec` grows as it goes, and each growth frees a buffer
-/// with outputs still in it. Stops at the first error; the outputs so far
-/// are zeroed as the `Vec` drops.
-#[cfg(any(feature = "external-secret", feature = "ephemeral", feature = "tpm2", feature = "pkcs11", test))]
-pub(crate) fn collect_outputs(inputs: &[&[u8]], mut one: impl FnMut(&[u8]) -> Result<PrfOutput>) -> Result<Vec<PrfOutput>> {
-    let mut outputs = Vec::with_capacity(inputs.len());
-    for input in inputs {
-        outputs.push(one(input)?);
+/// [`software_prf`], each output finalized straight into `outputs[i]`:
+/// no copy of it is made on the way (see [`KekHandle::prf_into`]). Errors
+/// only if `outputs` is not one buffer per input.
+#[cfg(any(feature = "external-secret", feature = "ephemeral", feature = "tpm2", test))]
+pub(crate) fn software_prf_into(key: &[u8; KEK_LEN], inputs: &[&[u8]], outputs: &mut [[u8; 32]]) -> Result<()> {
+    use hmac::digest::FixedOutput;
+    use hmac::{Hmac, KeyInit, Mac};
+    check_output_count(inputs, outputs)?;
+    for (input, out) in inputs.iter().zip(outputs.iter_mut()) {
+        let mut mac = <Hmac<sha2::Sha256> as KeyInit>::new_from_slice(key).expect("HMAC accepts any key length");
+        mac.update(input);
+        mac.finalize_into(out.into());
+        crate::reveal_probe::record(out.as_ptr(), out.len(), "K_wrap (software PRF output)");
     }
-    Ok(outputs)
+    Ok(())
+}
+
+/// `outputs` must hold exactly one buffer per input.
+pub(crate) fn check_output_count(inputs: &[&[u8]], outputs: &[[u8; 32]]) -> Result<()> {
+    if inputs.len() != outputs.len() {
+        return Err(Error::Provider("the KEK was given the wrong number of PRF output buffers".into()));
+    }
+    Ok(())
+}
+
+/// The outputs [`KekHandle::prf`] returns, copied out of the buffers
+/// [`KekHandle::prf_into`] filled: one allocation, at its final size.
+fn to_prf_outputs(flat: &[[u8; 32]]) -> Vec<PrfOutput> {
+    let mut outputs = Vec::with_capacity(flat.len());
+    for out in flat {
+        outputs.push(PrfOutput::new(*out));
+    }
+    outputs
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)] // cheap to copy/compare/hash; needed for logging, matching, and use as a map-ish key
@@ -179,11 +193,26 @@ pub trait KekHandle {
     /// block, at most [`crate::crypto::MAX_PRF_INPUT_LEN`] bytes. Never
     /// exposes the key itself.
     ///
-    /// The `Vec` is allocated once, at its final size, and never grown: a
+    /// Each output is written into the caller's own buffer, `outputs[i]`,
+    /// which must be one per input: an AEAD session passes buffers in its
+    /// protected key slot, so the wrapping key is produced there and
+    /// nowhere else this crate controls (docs/specs/aead-sessions-v1.md
+    /// §7.4). A provider whose library hands back its own buffer copies
+    /// it in and wipes that buffer at once; what the library itself kept
+    /// is listed in the README's "Encrypt and decrypt: reveal path". On an
+    /// error, `outputs` may hold some outputs: the caller wipes it.
+    fn prf_into(&self, inputs: &[&[u8]], outputs: &mut [[u8; 32]]) -> Result<()>;
+
+    /// [`KekHandle::prf_into`], for callers that want owned outputs: the
+    /// `Vec` is allocated once, at its final size, and never grown -- a
     /// reallocation would free the old buffer with outputs still in it.
     /// Callers read the outputs in place and let the `Vec` drop, which
     /// zeroes each one where it sits (see `crypto::derive_keys`).
-    fn prf(&self, inputs: &[&[u8]]) -> Result<Vec<PrfOutput>>;
+    fn prf(&self, inputs: &[&[u8]]) -> Result<Vec<PrfOutput>> {
+        let mut flat = Zeroizing::new(vec![[0u8; 32]; inputs.len()]); // wiped on every path out
+        self.prf_into(inputs, &mut flat)?;
+        Ok(to_prf_outputs(&flat))
+    }
 }
 
 // `Send + Sync` because providers are shared across calls via `Arc` and

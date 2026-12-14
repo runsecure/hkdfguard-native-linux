@@ -916,6 +916,67 @@ that group (or every container in the pod's `fsGroup`) a holder of that
 service's KEK. Give each service its own group, or deliver the secret
 uid-scoped (`0400`, for example through systemd `LoadCredential=`).
 
+## Encrypt and decrypt sessions
+
+`hkdfguard_encrypt` and `hkdfguard_decrypt` keep each key file's DEK in
+memory between calls: a *session* per service and key file path. The
+`[session]` table governs them. Every setting is optional; a value of the
+wrong type or out of range makes the whole policy invalid
+(`HKDFGUARD_ERR_POLICY_INVALID`), so a typo fails closed rather than
+loosening anything. Settings are read when a session opens and again by
+each refresh, so a change reaches an open session within one refresh
+interval.
+
+| Setting | Default | Range | What it does |
+|---|---|---|---|
+| `refresh_seconds` | 60 | 1–300 | How often a background thread re-reads the key file and reveals the DEK again through the provider. This is how long a revoked KEK, a removed key file or a tightened policy can go unnoticed by a running process. |
+| `max_refresh_failures` | 3 | 0–100 | Refreshes that may fail in a row before the keys are wiped and calls return `HKDFGUARD_ERR_SESSION_SUSPENDED` (event 2009). A session also counts as suspended once its last successful reveal is older than `refresh_seconds × (max_refresh_failures + 1)`, however the refresher is doing. `0` keeps the keys however many refreshes fail. |
+| `allow_fail_open` | false | bool | Must be `true` for `max_refresh_failures = 0`: fail-open has to be asked for twice. Every session then opened writes event 1010. |
+| `idle_seconds` | 900 | 1–86400 | A session unused this long is wiped; the next call reveals it again (one provider round trip). |
+| `max_sessions` | 8 | 1–64 | Most key files with a session in one process. A process normally uses a few. Lowering it ends no open session; new ones are refused (`HKDFGUARD_ERR_SESSION_LIMIT_REACHED`) until enough end. |
+| `require_locked_memory` | true | bool | Refuse to open a session whose keys can't be locked in RAM (`HKDFGUARD_ERR_MEMORY_PROTECTION_FAILED`). `false` opens it unlocked and writes event 1012 once per process. |
+| `use_secretmem` | false | bool | Keep the keys in `memfd_secret(2)` memory, unmapped from the kernel's direct map; refuse to open a session if it isn't available. It prevents hibernation while mapped, and kernels before 6.5 need the `secretmem.enable` boot parameter. |
+
+The keys need 24 KiB of locked memory plus two guard pages, once per
+process. Under systemd, give the service enough, for example:
+
+```ini
+[Service]
+LimitMEMLOCK=1M
+```
+
+The library never raises the limit itself.
+
+**Examples.** A service that must notice a revoked KEK within ten
+seconds, and stop using its keys after half a minute without a successful
+refresh:
+
+```toml
+[session]
+refresh_seconds = 10
+max_refresh_failures = 2      # suspended after 2 failures, and in any case 30 s after the last reveal
+```
+
+A host with `memfd_secret` that should keep keys out of the kernel's
+direct map, with few key files per process:
+
+```toml
+[session]
+use_secretmem = true
+max_sessions = 4
+idle_seconds = 300
+```
+
+A short-lived batch job that would rather keep its keys through a provider
+outage than stop halfway (understand what this gives up: a revoked KEK is
+not honoured until the process exits):
+
+```toml
+[session]
+max_refresh_failures = 0
+allow_fail_open = true
+```
+
 ## Policy reference
 
 Every setting, with its default. Only `[selection]` is required.
@@ -943,6 +1004,15 @@ setup_min_delay_ms = 1000         # minimum duration of create_kek / kek_exists 
 
 [audit]
 unwrap_success = true             # false: no audit record for a successful unwrap (README "Audit trail")
+
+[session]                         # hkdfguard_encrypt / hkdfguard_decrypt; see "Encrypt and decrypt sessions"
+refresh_seconds = 60              # 1..300
+max_refresh_failures = 3          # 0..100; 0 = fail open, which needs allow_fail_open
+allow_fail_open = false
+idle_seconds = 900                # 1..86400
+max_sessions = 8                  # 1..64
+require_locked_memory = true
+use_secretmem = false
 
 [tpm]
 tcti = "device:/dev/tpmrm0"

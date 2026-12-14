@@ -24,7 +24,8 @@ use std::fmt; // brings `fmt::Display`/`fmt::Formatter` into scope for the impl 
 /// returns. It is laid out in bands -- general (0..-8), policy (-9),
 /// payload (-10..-15), KEK (-16..-31), key file (-32..-63) -- followed by
 /// one platform-specific band per platform (Windows -64..-79, Linux
-/// -80..-95, macOS -96..-111). A platform-band code always refines one
+/// -80..-95, macOS -96..-111), then encrypt and decrypt (-112..-127),
+/// common again. A platform-band code always refines one
 /// common code, so a caller may treat it as that code. Gaps are reserved:
 /// a number is never reused for a different meaning.
 pub mod status {
@@ -84,6 +85,16 @@ pub mod status {
     pub const MAC_KEYCHAIN_WRITE_FAILED: i32 = -98;
     pub const MAC_KEK_VERIFICATION_FAILED: i32 = -99;
     pub const MAC_KEYCHAIN_READ_FAILED: i32 = -100;
+
+    // ---- Encrypt and decrypt (-112..-127), common to all platforms ----
+    // (docs/specs/aead-sessions-v1.md §4.2; -119..-127 reserved.)
+    pub const SESSION_SUSPENDED: i32 = -112; // the key file's cached keys are wiped: refreshes have failed; retry later
+    pub const SESSION_LIMIT_REACHED: i32 = -113; // the process already holds the policy's maximum number of key files
+    pub const ENCRYPTION_LIMIT_REACHED: i32 = -114; // this key has reached its encryption limit in this process; decryption still works
+    pub const ALGORITHM_UNSUPPORTED: i32 = -115; // `algorithm` is not an HKDFGUARD_AEAD_* value this build supports
+    pub const CIPHERTEXT_MALFORMED: i32 = -116; // the value is not strict padded standard base64, or decodes to fewer than 28 bytes
+    pub const CIPHERTEXT_AUTH_FAILED: i32 = -117; // tag check failed: tampered, truncated, wrong AAD, wrong algorithm, or another DEK
+    pub const MEMORY_PROTECTION_FAILED: i32 = -118; // key memory could not be locked, or put in secretmem, and the policy requires it
 }
 
 #[derive(Debug)] // lets `Error` be formatted with `{:?}` in tests/logs
@@ -284,6 +295,13 @@ mod tests {
         ("MAC_KEYCHAIN_WRITE_FAILED", status::MAC_KEYCHAIN_WRITE_FAILED, -98),
         ("MAC_KEK_VERIFICATION_FAILED", status::MAC_KEK_VERIFICATION_FAILED, -99),
         ("MAC_KEYCHAIN_READ_FAILED", status::MAC_KEYCHAIN_READ_FAILED, -100),
+        ("SESSION_SUSPENDED", status::SESSION_SUSPENDED, -112),
+        ("SESSION_LIMIT_REACHED", status::SESSION_LIMIT_REACHED, -113),
+        ("ENCRYPTION_LIMIT_REACHED", status::ENCRYPTION_LIMIT_REACHED, -114),
+        ("ALGORITHM_UNSUPPORTED", status::ALGORITHM_UNSUPPORTED, -115),
+        ("CIPHERTEXT_MALFORMED", status::CIPHERTEXT_MALFORMED, -116),
+        ("CIPHERTEXT_AUTH_FAILED", status::CIPHERTEXT_AUTH_FAILED, -117),
+        ("MEMORY_PROTECTION_FAILED", status::MEMORY_PROTECTION_FAILED, -118),
     ];
 
     #[test]

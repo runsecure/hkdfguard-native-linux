@@ -54,6 +54,9 @@ pub(crate) enum Op {
     SecurityModel,
     KeyFilePrincipalTrusted,
     RetireKek,
+    Encrypt,
+    Decrypt,
+    SessionRefresh,
 }
 
 impl Op {
@@ -74,6 +77,11 @@ impl Op {
             // Not a C function: the CLI's `retire`, through the library's
             // Rust-only `admin::retire_kek`.
             Op::RetireKek => "retire_kek",
+            Op::Encrypt => "hkdfguard_encrypt",
+            Op::Decrypt => "hkdfguard_decrypt",
+            // Not a C function: a session's refresher re-reading its key
+            // file and revealing its DEK again, on a thread of its own.
+            Op::SessionRefresh => "session_refresh",
         }
     }
 }
@@ -95,6 +103,13 @@ pub(crate) const PROVIDER_FALLBACK: u32 = 1006;
 // pinned, as `tpm.allow_unpinned_provisioning` allows.
 #[cfg_attr(not(feature = "tpm2"), allow(dead_code))]
 pub(crate) const TPM_KEY_PROVISIONED_UNPINNED: u32 = 1007;
+// Encrypt and decrypt sessions (docs/specs/aead-sessions-v1.md §10): the
+// same numbers on all three platforms.
+pub(crate) const SESSION_OPENED: u32 = 1008;
+pub(crate) const SESSION_RESUMED: u32 = 1009;
+pub(crate) const SESSION_FAIL_OPEN: u32 = 1010;
+pub(crate) const ENCRYPTION_WARNING: u32 = 1011;
+pub(crate) const SESSION_MEMORY_UNLOCKED: u32 = 1012;
 pub(crate) const ACCESS_DENIED: u32 = 2000;
 pub(crate) const KEK_INVALID: u32 = 2002;
 pub(crate) const INTEGRITY_FAILURE: u32 = 2003;
@@ -102,6 +117,9 @@ pub(crate) const POLICY_INVALID: u32 = 2004;
 pub(crate) const OPERATION_FAILED: u32 = 2005;
 pub(crate) const PLAINTEXT_KEY_FILE: u32 = 2006;
 pub(crate) const SETUP_CALLS_EXCEEDED: u32 = 2007;
+pub(crate) const SESSION_SUSPENDED: u32 = 2009;
+pub(crate) const ENCRYPTION_LIMIT: u32 = 2010;
+pub(crate) const DECRYPT_AUTH_FAILURES: u32 = 2011;
 
 /// syslog severities (RFC 5424), mirroring the Windows events' levels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -300,7 +318,9 @@ pub(crate) fn operation_failed(op: Op, service: &str, code: i32) {
             "a KEK exists under this service name but is corrupt or not one this library would create; it was left untouched",
         ),
         status::PAYLOAD_AUTH_FAILED | status::KEK_FINGERPRINT_MISMATCH | status::PAYLOAD_MALFORMED | status::PAYLOAD_UNSUPPORTED => {
-            if !matches!(op, Op::Unwrap | Op::UnwrapSecret) {
+            // The calls that unwrap: a session's open and refresh unwrap
+            // its key file's payload as hkdfguard_unwrap_dek would.
+            if !matches!(op, Op::Unwrap | Op::UnwrapSecret | Op::Encrypt | Op::Decrypt | Op::SessionRefresh) {
                 return;
             }
             let meaning = match code {
@@ -322,6 +342,11 @@ pub(crate) fn operation_failed(op: Op, service: &str, code: i32) {
             OPERATION_FAILED,
             Severity::Error,
             "the key provider or a cryptographic operation failed",
+        ),
+        status::MEMORY_PROTECTION_FAILED => (
+            OPERATION_FAILED,
+            Severity::Error,
+            "the session's key memory could not be locked into RAM, or put in secretmem, and the policy requires it",
         ),
         // Caller mistakes, "not provisioned yet", and everything else.
         _ => return,
@@ -356,11 +381,11 @@ pub(crate) fn policy_refused(op: Op, code: i32, path: Option<&Path>) {
 /// hkdfguard_open_file refused `path` as FILE_PLAINTEXT_KEY: it looks like
 /// an unwrapped DEK, so possibly a plaintext key on disk. Names the file;
 /// none of its contents are logged.
-pub(crate) fn plaintext_key_file(path: &Path) {
+pub(crate) fn plaintext_key_file(op: Op, path: &Path) {
     emit_for_path(
         Severity::Error,
         PLAINTEXT_KEY_FILE,
-        &format!("op={} result={}({})", Op::OpenFile.name(), code_name(status::FILE_PLAINTEXT_KEY), status::FILE_PLAINTEXT_KEY),
+        &format!("op={} result={}({})", op.name(), code_name(status::FILE_PLAINTEXT_KEY), status::FILE_PLAINTEXT_KEY),
         path,
         "the file looks like an unwrapped DEK (32 raw bytes, optionally followed by one line ending (LF or CRLF), \
          or its base64 or hex), so it may be a plaintext key \
@@ -421,6 +446,188 @@ pub(crate) fn developer_model_key_file(op: Op, path: &Path) {
     );
 }
 
+// ---------------------------------------------------------------------
+// Encrypt and decrypt sessions (docs/specs/aead-sessions-v1.md §10). Every
+// record names the service and the key file; none carries a key, a
+// plaintext, caller AAD or a value.
+// ---------------------------------------------------------------------
+
+/// What a session runs under, for its opening record.
+pub(crate) struct SessionOpened<'a> {
+    pub op: Op,
+    pub service: &'a str,
+    pub key_file: &'a Path,
+    /// The key file's payload: public bytes, from which the provider and
+    /// KEK fingerprint are read, and whose hash ties the session to the
+    /// wrap that made it.
+    pub payload: &'a [u8],
+    pub refresh_seconds: u32,
+    pub max_refresh_failures: u32,
+    pub idle_seconds: u32,
+    /// `secure_pages::MEMPROT_*` bits.
+    pub memory_protection: u32,
+}
+
+/// A session was opened: event 1008, and with fail-open (F = 0) event
+/// 1010 as well.
+pub(crate) fn session_opened(s: &SessionOpened<'_>) {
+    let (provider, fingerprint) = match Payload::from_bytes(s.payload) {
+        Ok(p) => (p.provider_type.as_str(), hex(&p.fingerprint)),
+        Err(_) => ("(unknown)", "(unavailable)".to_string()),
+    };
+    let fields = format!(
+        "op={} result=OK service={} provider={provider} kek_fingerprint={fingerprint} payload_sha256={} \
+         refresh_seconds={} max_refresh_failures={} idle_seconds={} memory_protection=0x{:02x}",
+        s.op.name(),
+        quote(s.service.as_bytes()),
+        hex(&Sha256::digest(s.payload)),
+        s.refresh_seconds,
+        s.max_refresh_failures,
+        s.idle_seconds,
+        s.memory_protection,
+    );
+    emit_for_key_file(Severity::Info, SESSION_OPENED, &fields, s.key_file, "session opened: the key file's DEK is cached in protected memory");
+    if s.max_refresh_failures == 0 {
+        emit_for_key_file(
+            Severity::Warning,
+            SESSION_FAIL_OPEN,
+            &fields,
+            s.key_file,
+            "session opened fail-open (session.max_refresh_failures = 0): its keys are kept however many refreshes \
+             fail, so revoking the KEK does not stop this process encrypting and decrypting with them",
+        );
+    }
+}
+
+/// A suspended session's refresh succeeded: event 1009. `failures` is how
+/// many had failed in a row before it.
+pub(crate) fn session_resumed(service: &str, key_file: &Path, failures: u32) {
+    emit_for_key_file(
+        Severity::Info,
+        SESSION_RESUMED,
+        &format!("op={} result=OK service={} failures={failures}", Op::SessionRefresh.name(), quote(service.as_bytes())),
+        key_file,
+        "session resumed: a refresh revealed the same DEK again",
+    );
+}
+
+/// Why a session was suspended (event 2009).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SuspendReason {
+    /// F refreshes in a row failed.
+    RefreshFailures,
+    /// A call found the last good reveal older than R × (F + 1).
+    Expired,
+}
+
+/// A session's keys were wiped and its calls now fail with
+/// SESSION_SUSPENDED: event 2009. `last_result` is the last failure's code
+/// name, or `TIMEOUT`.
+pub(crate) fn session_suspended(op: Op, service: &str, key_file: &Path, reason: SuspendReason, failures: u32, last_result: &str) {
+    let reason = match reason {
+        SuspendReason::RefreshFailures => "refresh_failures",
+        SuspendReason::Expired => "expired",
+    };
+    emit_for_key_file(
+        Severity::Error,
+        SESSION_SUSPENDED,
+        &format!(
+            "op={} result=SESSION_SUSPENDED({}) service={} reason={reason} failures={failures} last_result={last_result}",
+            op.name(),
+            status::SESSION_SUSPENDED,
+            quote(service.as_bytes())
+        ),
+        key_file,
+        "session suspended: its DEK could not be revealed again from the key file and KEK, so its keys were wiped; \
+         encrypt and decrypt with this key file fail until a refresh succeeds",
+    );
+}
+
+/// The name a failure has in event 2009's `last_result`.
+pub(crate) fn result_name(code: i32) -> &'static str {
+    code_name(code)
+}
+
+/// A key reached its encryption warning threshold: event 1011.
+pub(crate) fn encryption_warning(service: &str, key_file: &Path, algorithm: &str, count: u64, limit: u64) {
+    emit_for_key_file(
+        Severity::Warning,
+        ENCRYPTION_WARNING,
+        &format!(
+            "op={} result=OK service={} algorithm={algorithm} count={count} limit={limit}",
+            Op::Encrypt.name(),
+            quote(service.as_bytes())
+        ),
+        key_file,
+        "this key is nearing its encryption limit in this process (random nonces); rotate the DEK",
+    );
+}
+
+/// A key reached its encryption limit: event 2010, once per key per process.
+pub(crate) fn encryption_limit(service: &str, key_file: &Path, algorithm: &str, limit: u64) {
+    emit_for_key_file(
+        Severity::Error,
+        ENCRYPTION_LIMIT,
+        &format!(
+            "op={} result=ENCRYPTION_LIMIT_REACHED({}) service={} algorithm={algorithm} limit={limit}",
+            Op::Encrypt.name(),
+            status::ENCRYPTION_LIMIT_REACHED,
+            quote(service.as_bytes())
+        ),
+        key_file,
+        "this key has reached its encryption limit in this process and encrypts no more; decryption still works. \
+         Rotate the DEK",
+    );
+}
+
+/// Decrypt authentication failures on one session: event 2011, written by
+/// the caller at a limited rate. `failures` counts them since the last.
+pub(crate) fn decrypt_auth_failures(service: &str, key_file: &Path, algorithm: &str, failures: u64) {
+    emit_for_key_file(
+        Severity::Warning,
+        DECRYPT_AUTH_FAILURES,
+        &format!(
+            "op={} result=CIPHERTEXT_AUTH_FAILED({}) service={} algorithm={algorithm} failures={failures}",
+            Op::Decrypt.name(),
+            status::CIPHERTEXT_AUTH_FAILED,
+            quote(service.as_bytes())
+        ),
+        key_file,
+        "values failed authentication: tampered with, truncated, or decrypted with the wrong AAD, algorithm or key file",
+    );
+}
+
+/// Session key memory could not be locked into RAM and the policy allowed
+/// that: event 1012, once per process. `reason` is the errno's name.
+pub(crate) fn session_memory_unlocked(op: Op, service: &str, key_file: &Path, reason: &str) {
+    static WRITTEN: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    if WRITTEN.set(()).is_err() {
+        return;
+    }
+    emit_for_key_file(
+        Severity::Warning,
+        SESSION_MEMORY_UNLOCKED,
+        &format!("op={} result=OK service={} reason={reason}", op.name(), quote(service.as_bytes())),
+        key_file,
+        "session keys could not be locked into RAM (session.require_locked_memory = false allowed it), so they could \
+         be written to swap. Raise RLIMIT_MEMLOCK (e.g. LimitMEMLOCK= in the systemd unit) (logged once per process)",
+    );
+}
+
+/// A refresh revealed a different DEK from an unchanged key file: event
+/// 2003. The KEK, or the provider answering for it, is not the one that
+/// wrapped the file.
+pub(crate) fn session_dek_mismatch(service: &str, key_file: &Path) {
+    emit_for_key_file(
+        Severity::Warning,
+        INTEGRITY_FAILURE,
+        &format!("op={} result=DEK_MISMATCH service={}", Op::SessionRefresh.name(), quote(service.as_bytes())),
+        key_file,
+        "a refresh of an unchanged key file revealed a different DEK: the KEK or the provider answering for it is not \
+         the one that wrapped it; the new keys were discarded",
+    );
+}
+
 /// This process has made more than `calls` setup calls, each held to at
 /// least `floor_ms`: the signature of a caller looping on them.
 pub(crate) fn setup_calls_exceeded(calls: u32, floor_ms: u128) {
@@ -441,6 +648,11 @@ fn emit(severity: Severity, event: u32, fields: &str, message: &str) {
     emit_record(severity, event, fields, None, message);
 }
 
+// A session record: `key_file=` is placed as `path=` is, after who called.
+fn emit_for_key_file(severity: Severity, event: u32, fields: &str, key_file: &Path, message: &str) {
+    emit_labelled(severity, event, fields, Some(("key_file", key_file)), message);
+}
+
 // A record that names a file: `path=` comes after who called, not among the
 // event's own fields. The path is the caller's, up to PATH_MAX bytes, and
 // every byte of it can take four here (`quote`); a syslog receiver cuts a
@@ -453,13 +665,17 @@ fn emit_for_path(severity: Severity, event: u32, fields: &str, path: &Path, mess
 }
 
 fn emit_record(severity: Severity, event: u32, fields: &str, path: Option<&Path>, message: &str) {
+    emit_labelled(severity, event, fields, path.map(|p| ("path", p)), message);
+}
+
+fn emit_labelled(severity: Severity, event: u32, fields: &str, path: Option<(&str, &Path)>, message: &str) {
     // SAFETY: getuid/geteuid take no arguments and cannot fail.
     let (uid, euid) = unsafe { (libc::getuid(), libc::geteuid()) };
     let exe = std::fs::read_link("/proc/self/exe")
         .map(|p| quote(p.as_os_str().as_bytes()))
         .unwrap_or_else(|_| "\"(unknown)\"".to_string());
     let path = path
-        .map(|p| {
+        .map(|(label, p)| {
             let cwd = if p.is_relative() {
                 match std::env::current_dir() {
                     Ok(dir) => format!(" cwd={}", quote(dir.as_os_str().as_bytes())),
@@ -468,7 +684,7 @@ fn emit_record(severity: Severity, event: u32, fields: &str, path: Option<&Path>
             } else {
                 String::new()
             };
-            format!(" path={}{cwd}", quote(p.as_os_str().as_bytes()))
+            format!(" {label}={}{cwd}", quote(p.as_os_str().as_bytes()))
         })
         .unwrap_or_default();
     let line = format!(
@@ -536,12 +752,22 @@ fn code_name(code: i32) -> &'static str {
         status::KEK_ACCESS_DENIED => "KEK_ACCESS_DENIED",
         status::KEK_INVALID => "KEK_INVALID",
         status::PROCESS_HARDENING_FAILED => "PROCESS_HARDENING_FAILED",
+        status::FILE_NOT_FOUND => "FILE_NOT_FOUND",
+        status::FILE_ACCESS_DENIED => "FILE_ACCESS_DENIED",
+        status::FILE_IO => "FILE_IO",
         status::FILE_PLAINTEXT_KEY => "FILE_PLAINTEXT_KEY",
         status::FILE_UNTRUSTED => "FILE_UNTRUSTED",
         status::FILE_MALFORMED => "FILE_MALFORMED",
         status::FILE_TOO_SHORT => "FILE_TOO_SHORT",
         status::FILE_TOO_LONG => "FILE_TOO_LONG",
         status::LINUX_GROUP_INVALID => "LINUX_GROUP_INVALID",
+        status::SESSION_SUSPENDED => "SESSION_SUSPENDED",
+        status::SESSION_LIMIT_REACHED => "SESSION_LIMIT_REACHED",
+        status::ENCRYPTION_LIMIT_REACHED => "ENCRYPTION_LIMIT_REACHED",
+        status::ALGORITHM_UNSUPPORTED => "ALGORITHM_UNSUPPORTED",
+        status::CIPHERTEXT_MALFORMED => "CIPHERTEXT_MALFORMED",
+        status::CIPHERTEXT_AUTH_FAILED => "CIPHERTEXT_AUTH_FAILED",
+        status::MEMORY_PROTECTION_FAILED => "MEMORY_PROTECTION_FAILED",
         _ => "UNKNOWN",
     }
 }
@@ -695,6 +921,25 @@ mod tests {
             operation_failed(Op::KekExists, &service, code);
             assert!(last_with(&format!("\"{service}\"")).contains(&format!("event={event} ")), "code {code}");
         }
+        // The session ops: payload codes as for unwrap, memory protection
+        // as an operation failure, caller mistakes not at all.
+        for op in [Op::Encrypt, Op::Decrypt, Op::SessionRefresh] {
+            for (code, event) in [
+                (status::PAYLOAD_AUTH_FAILED, 2003),
+                (status::KEK_FINGERPRINT_MISMATCH, 2003),
+                (status::MEMORY_PROTECTION_FAILED, 2005),
+                (status::POLICY_INVALID, 2004),
+            ] {
+                let service = format!("audit.test.sessionids.{}.{}", op.name().replace('_', ""), -code);
+                operation_failed(op, &service, code);
+                assert!(last_with(&format!("\"{service}\"")).contains(&format!("event={event} op={} ", op.name())), "{op:?} {code}");
+            }
+            for code in [status::ALGORITHM_UNSUPPORTED, status::CIPHERTEXT_MALFORMED, status::SESSION_LIMIT_REACHED] {
+                let service = format!("audit.test.sessionquiet.{}.{}", op.name().replace('_', ""), -code);
+                operation_failed(op, &service, code);
+                assert!(captured_containing(&service).is_empty());
+            }
+        }
     }
 
     #[test]
@@ -718,7 +963,7 @@ mod tests {
 
     #[test]
     fn plaintext_key_file_names_the_path() {
-        plaintext_key_file(Path::new("/srv/audit-test/plain\n.key"));
+        plaintext_key_file(Op::OpenFile, Path::new("/srv/audit-test/plain\n.key"));
         let record = last_with("audit-test/plain");
         assert!(record.starts_with("<83>"), "{record}");
         assert!(record.contains("event=2006 op=hkdfguard_open_file result=FILE_PLAINTEXT_KEY(-37) uid="), "{record}");

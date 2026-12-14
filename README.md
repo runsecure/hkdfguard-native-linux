@@ -183,6 +183,158 @@ name always has the same number on every platform, and the header defines
 every code, including the few only another platform returns. The table,
 with what each code means, is in [docs/usage.md](docs/usage.md#the-c-api).
 
+## Encrypt and decrypt
+
+`hkdfguard_encrypt` and `hkdfguard_decrypt` encrypt and decrypt an
+application's own data (configuration values, cached secrets) with the DEK
+in a key file, without the DEK ever reaching the application. Values are
+bare base64 of `nonce(12) | ciphertext | tag(16)`: exactly what the .NET,
+Go, Java, Node and Python ports write inside `enc::v<n>::<base64>`, so
+either side can read the other's values. The `enc::v<n>::` prefix is the
+caller's to add and strip; the library never writes or accepts it. The
+design is in [ADR-0003](docs/adr/0003-native-aead-sessions.md), and the
+normative rules in [the spec](docs/specs/aead-sessions-v1.md).
+
+```c
+#include "hkdfguard.h"
+
+const char* aad = "HkdfGuard.EncryptedConfiguration:CONNECTIONSTRINGS:DB";
+const uint8_t secret[] = "Server=db;Password=...";
+char value[HKDFGUARD_AEAD_VALUE_LEN(sizeof secret - 1) + 1];
+int value_len = sizeof value;
+int rc = hkdfguard_encrypt("com.company.orders", "/var/lib/orders/key.bin",
+                           HKDFGUARD_AEAD_AES_256_GCM,
+                           (const uint8_t*)aad, (int)strlen(aad),
+                           secret, (int)(sizeof secret - 1),
+                           value, &value_len);
+/* value: NUL-terminated base64, value_len characters */
+
+uint8_t plain[256];
+int plain_len = sizeof plain;
+rc = hkdfguard_decrypt("com.company.orders", "/var/lib/orders/key.bin",
+                       HKDFGUARD_AEAD_AES_256_GCM,
+                       (const uint8_t*)aad, (int)strlen(aad),
+                       value, value_len, plain, &plain_len);
+```
+
+[examples/encrypt_decrypt.c](examples/encrypt_decrypt.c) is a complete
+program. Two algorithms, and nothing in a value records which made it, so
+both calls name it:
+
+| `algorithm` | Name | Key | Use |
+|---|---|---|---|
+| `HKDFGUARD_AEAD_AES_256_GCM` (1) | `aesgcm256` | the DEK itself | the ports' format, both ways |
+| `HKDFGUARD_AEAD_CHACHA20_POLY1305` (2) | `chachapoly` | a subkey: HMAC-SHA-256 of the DEK | values only native callers read |
+
+A value decrypted under the other algorithm, another AAD or another DEK
+fails authentication (`HKDFGUARD_ERR_CIPHERTEXT_AUTH_FAILED`); anything
+that isn't strict, padded, standard base64 of at least 28 bytes is
+`HKDFGUARD_ERR_CIPHERTEXT_MALFORMED`, refused before the key file is read.
+
+### The key file is the session
+
+There is no handle and nothing to open or close. The first call for a
+(service, key file path) pair reads the key file with every check
+`hkdfguard_open_file` makes, unwraps its DEK as `hkdfguard_unwrap_dek`
+would (the same provider walk, KEK fingerprint check and policy rules), and
+keeps it in protected memory: that is the pair's *session*. Later calls
+reuse it, reading no file and reaching no provider. A session is
+identified by the service (case-insensitively, as everywhere) and the path
+exactly as passed, so two spellings of one file are two sessions: use one
+spelling. Threads that make the first call at once wait for one reveal.
+
+What keeps a cached key honest, all set in the policy's
+[`[session]`](#policy-file-reference) table:
+
+- **Refresh.** Every `refresh_seconds` (60) a background thread,
+  `hkdfguard-refresh`, re-reads the key file and reveals the DEK again,
+  re-checking the KEK, its fingerprint and the policy. A revoked KEK, a
+  changed policy or an untrusted key file is noticed within one interval.
+  Each attempt runs on its own thread, so a provider that hangs delays
+  nothing else; an attempt still running when the next is due counts as a
+  failure (`TIMEOUT`).
+- **Suspension.** After `max_refresh_failures` (3) failures in a row, the
+  keys are wiped and calls return `HKDFGUARD_ERR_SESSION_SUSPENDED`
+  (event 2009) until a refresh succeeds (event 1009). Independently of the
+  thread, a call that finds the last successful reveal older than
+  `refresh_seconds × (max_refresh_failures + 1)` on the boot clock
+  (`CLOCK_BOOTTIME`, which counts suspend) treats the session as suspended,
+  so a starved thread or a machine that slept never extends a key's life.
+  `max_refresh_failures = 0` keeps the keys however many refreshes fail; it
+  needs `allow_fail_open = true` as well, and is audited (event 1010).
+- **A new key file.** A refresh that finds different contents, or a
+  different file (device and inode), at the path ends the session; the next
+  call reveals the new DEK. A removed or unreadable key file is a refresh
+  failure, and so is an unchanged file whose DEK no longer matches the one
+  the session holds (a substituted KEK or provider: event 2003,
+  `result=DEK_MISMATCH`); the keys never change underneath a session.
+- **Idle eviction.** A session unused for `idle_seconds` (900) is wiped;
+  the next call reveals it again.
+- **A limit.** A process holds at most `max_sessions` (8, at most 64) at
+  once; a first call past it returns `HKDFGUARD_ERR_SESSION_LIMIT_REACHED`.
+
+Successful refreshes, idle evictions and session ends are not audited.
+Refresh failures are, once per attempt, as the failures of the calls they
+repeat (2003, 2004, 2005), with `op=session_refresh`.
+
+**Encryption budget.** Both algorithms use random 96-bit nonces, so a key
+may encrypt at most 2^31 values per process (event 1011 at 2^28, then
+`HKDFGUARD_ERR_ENCRYPTION_LIMIT_REACHED` and event 2010). The count is per
+key and algorithm, shared by every session with that DEK and kept across
+idle evictions; decryption never uses it. It is not counted across
+processes or hosts: rotate the DEK well before the total gets near the
+limit.
+
+### Memory protection
+
+Each session's keys live in one slab of dedicated pages, mapped once per
+process and never moved:
+
+| Property | How | When it can't be had |
+|---|---|---|
+| Locked in RAM | `mlock` | `RLIMIT_MEMLOCK` too low: `HKDFGUARD_ERR_MEMORY_PROTECTION_FAILED`, unless `require_locked_memory = false`, which opens unlocked and writes event 1012 once per process. The slab is 24 KiB plus two guard pages: raise the limit (`LimitMEMLOCK=` in a systemd unit, `ulimit -l`) rather than turn the requirement off. The library never raises it itself. |
+| Out of core dumps | `MADV_DONTDUMP` | always |
+| Not inherited by `fork()` | `MADV_WIPEONFORK` (Linux 4.14+), or `MADV_DONTFORK` for secretmem | always |
+| Guard pages | a `PROT_NONE` page each side | always |
+| Out of the kernel's ordinary reach | `memfd_secret(2)`, only with `use_secretmem = true` | `HKDFGUARD_ERR_MEMORY_PROTECTION_FAILED`. Secretmem stops the machine from hibernating while it is mapped, and before Linux 6.5 needs the `secretmem.enable` boot parameter: opt-in. |
+| Wiped | volatile zeroing (`zeroize`) when a session ends, a region is swapped out, or a reveal fails | always |
+
+What a session actually got is recorded in its event 1008 as
+`memory_protection`: locked 0x01, no-dump 0x02, no-fork 0x04, isolated
+0x08, guard pages 0x10. The slab also holds two per-process keys: one
+for a commitment to each session's DEK, and one that names encryption
+budgets without fingerprinting the keys.
+
+**Fork.** A child created with `fork()` never uses its parent's sessions:
+the slab arrives zeroed, the child abandons it without touching any lock
+the parent may have held, and its first call reveals its own session. A
+`vfork()` child, or a `clone(CLONE_VM)` thread, shares the parent's memory
+and its sessions.
+
+### Encrypt and decrypt: reveal path
+
+A cached key is protected for its whole life, so the moment it is made is
+too. Every reveal, the first and each refresh, works in a *staging* region
+of the session's slot: the provider's PRF writes the wrapping key straight
+into it, the DEK is decrypted in place there, the wrapping key is wiped as
+soon as the decryption returns, the DEK is checked against the session's
+commitment and the ChaCha subkey derived, and only then is staging swapped
+with the active region under the session's write lock and the old region
+wiped. A failed or abandoned reveal wipes staging. Nothing on the way goes
+through an ordinary heap buffer of this library's.
+
+Some libraries keep copies in memory they allocate themselves, which
+HKDFGuard can't place or wipe. These are all of them:
+
+| Provider | Library | What it holds | For how long | Wiped? |
+|---|---|---|---|---|
+| TPM | tss-esapi `Digest` | the `TPM2_HMAC` output (the wrapping key) | until it is copied into staging, within the call | Yes: tss-esapi 7's `Digest` is a zeroizing buffer, dropped at once |
+| TPM | tss-esapi and libtss2 (tpm2-tss) | the same output in the response buffer and the unmarshalled `TPM2B_DIGEST` | until the allocator reuses the memory | No. Session parameter encryption keeps it off the bus; process memory is the libraries' |
+| PKCS#11 | cryptoki | the `C_Sign` output in a heap `Vec` | until it is copied into staging, within the call | Yes: wrapped in a zeroizing buffer as it is returned, and wiped as it drops |
+| PKCS#11 | the PKCS#11 module | whatever the module keeps of the `C_Sign` output | the module's choice | Unknown: the module is opaque |
+| External secret, ephemeral | RustCrypto `hmac` | the HMAC pad blocks derived from the KEK, on the stack | the PRF call | No: `hmac` 0.13 has no zeroize support (the SHA-256 states keyed with them are wiped by `sha2`) |
+| All | RustCrypto `aes-gcm`, `chacha20poly1305` | the per-call cipher's expanded key, on the stack | the call | Yes: their `zeroize` feature wipes it on drop |
+
 ## Provider chain
 
 `hkdfguard_create_kek` walks the policy-allowed providers in this order and
@@ -194,7 +346,8 @@ wrapped the payload (recorded in the payload itself, never in `service`)
 -- and refuses the payload if a provider earlier in the order holds a KEK
 for `service` now (see `selection.allow_unwrap_from_lower_provider`). Providers are constructed fresh on
 every call; no session, login, or device connection is kept open between
-calls. (A PKCS#11 *module* stays loaded and initialized for the life of
+calls. (The one cache, of DEKs for `hkdfguard_encrypt` and
+`hkdfguard_decrypt`, is under "Encrypt and decrypt".) (A PKCS#11 *module* stays loaded and initialized for the life of
 the process -- see "Nothing is cached between calls" under "Design
 decisions worth knowing".)
 
@@ -332,6 +485,14 @@ same IDs, meanings and severities (1004, 1006 and 1007 aside), so one set of ale
 | 2005 | error | `PROVIDER_UNAVAILABLE`, `PROVIDER_ERROR`, `CRYPTO_ERROR` or `INTERNAL_ERROR`. |
 | 2006 | error | `hkdfguard_open_file` refused a file that looks like an unwrapped DEK; names the file. |
 | 2007 | warning | A process made more than 10 setup calls (see above). Logged once per process. |
+| 1008 | info | An encrypt/decrypt session was opened (see "Encrypt and decrypt"): `key_file`, `provider`, `kek_fingerprint`, `payload_sha256`, the session settings, and `memory_protection` (locked 0x01, no-dump 0x02, no-fork 0x04, isolated 0x08, guard pages 0x10). |
+| 1009 | info | A suspended session was resumed by a successful refresh; `failures` before it. |
+| 1010 | warning | A session was opened fail-open (`max_refresh_failures = 0`). Fields as 1008. |
+| 1011 | warning | A key reached 2^28 encryptions in this process: rotate the DEK. `algorithm`, `count`, `limit`. |
+| 1012 | warning | Session key memory could not be locked, and `require_locked_memory = false` allowed it; `reason`. Logged once per process. |
+| 2009 | error | A session was suspended: `reason=refresh_failures` or `expired`, `failures`, and `last_result` (a code name, or `TIMEOUT` for an attempt that outlived its deadline). |
+| 2010 | error | A key reached its encryption limit (2^31) in this process; encrypt refuses it from now on. Once per key per process. |
+| 2011 | warning | `hkdfguard_decrypt` authentication failures: the first in a session, then at most one record a minute, counting those since the last. |
 
 Each record is `key=value` fields followed by a sentence:
 
@@ -340,8 +501,8 @@ hkdfguard[4242]: event=1002 op=hkdfguard_wrap_dek result=OK service="com.company
   kek_fingerprint=3f9c... payload_sha256=a01b... uid=990 euid=990 pid=4242 exe="/usr/bin/orders" msg="DEK wrapped"
 ```
 
-A record about a key file names it in a `path` field, after the caller's
-fields: a long path can't push them past the length a syslog receiver cuts
+A record about a key file names it in a `path` field (`key_file` in
+the session records), after the caller's fields: a long path can't push them past the length a syslog receiver cuts
 a record at. A relative path is followed by `cwd`, the directory it was
 resolved in. A policy the library can't use is recorded (event 2004) for
 every call it fails, the ones that take no service name included:
@@ -357,9 +518,13 @@ wrap that made it. That also makes a substituted older payload visible (see
 "Design decisions worth knowing"). To hash a key file for comparison, run
 `sha256sum <file>`.
 
-The records never contain DEKs, KEKs, wrapping keys or other derived keys, or
-plaintext. Caller mistakes (`INVALID_ARGUMENT`, `BUFFER_TOO_SMALL`,
-`INVALID_SERVICE_NAME`) and `KEK_NOT_FOUND` aren't recorded. Delivery is
+The records never contain DEKs, KEKs, wrapping keys or other derived keys,
+plaintext, AAD or encrypted values. Caller mistakes (`INVALID_ARGUMENT`,
+`BUFFER_TOO_SMALL`, `INVALID_SERVICE_NAME`, `ALGORITHM_UNSUPPORTED`,
+`CIPHERTEXT_MALFORMED`) and `KEK_NOT_FOUND` aren't recorded. Records for
+encrypt and decrypt carry `op=hkdfguard_encrypt` or `op=hkdfguard_decrypt`,
+and the background refresher's `op=session_refresh`; `algorithm` is
+`aesgcm256` or `chachapoly`. Delivery is
 best effort: non-blocking, and a missing `/dev/log` (as in a minimal
 container) never changes or delays a call. `openlog(3)` is never called, so
 the host's own syslog tag and facility are left alone. Anything on the host
@@ -1303,6 +1468,44 @@ so it isn't echoed or kept in the scrollback.
 > environment variable, and don't pipe it with an `echo` that resolves to
 > `/bin/echo` (argv again). `printf` as a shell builtin is safe.
 
+### Decrypting a value
+
+`decrypt` decrypts one value, as `hkdfguard_encrypt` or a port writes it,
+and prints the plaintext. It calls `hkdfguard_decrypt` like any
+application, so it needs only what the application needs (to read the key
+file and reach the provider, no deployer role), and its audit trail is the
+library's: event 1008 with the CLI as `exe`, 2011 on an authentication
+failure.
+
+```sh
+# A value from encrypted configuration: strip the port's prefix first.
+hkdfguard decrypt -kf /var/lib/orders/key.bin -sn com.company.orders \
+    -alg aesgcm256 -sid ConnectionStrings:Db -v "${VALUE#enc::v*::}"
+
+# Straight into the program that needs it, as exact bytes.
+printf '%s' "$VALUE" | hkdfguard decrypt -kf /var/lib/orders/key.bin \
+    -sn com.company.orders -alg chachapoly --purpose none --value-stdin --raw | consumer
+```
+
+- `--algorithm` is `aesgcm256` (the ports' format) or `chachapoly`.
+- The value comes from `--value`, `--value-stdin` or `--value-file`
+  (a regular file, not opened through a symlink); it is ciphertext, so an
+  argument is acceptable. One trailing newline on stdin or in a file is
+  ignored; input is at most 1 MiB.
+- The AAD is the ports' own: `"HkdfGuard.EncryptedConfiguration:"`
+  (`--purpose configuration`, the default) or `"HkdfGuard.Cache:"`
+  (`--purpose cache`) followed by `--secret-name` with ASCII letters
+  upper-cased. `--purpose none` binds nothing, and `--aad-hex` gives it
+  outright.
+- The output is the plaintext and a newline (it must be UTF-8 and, on a
+  terminal, free of control characters that could rewrite it), `--raw` for
+  the exact bytes, or `--base64`. Exit status 0 on success, 1 on any
+  failure (nothing is written to stdout), 2 for a usage error.
+
+> Capturing the plaintext in a shell variable (`X=$(hkdfguard decrypt …)`),
+> and above all exporting it, hands the secret to every child process and to
+> `/proc/<pid>/environ`. Prefer piping `--raw` straight into the consumer.
+
 ### Retiring a KEK
 
 `retire` permanently deletes a service's KEK, so that nothing wrapped under
@@ -1460,6 +1663,16 @@ require_pinned_keys = true          # only services in pinned_keys have a KEK he
 [audit]
 unwrap_success = true               # false: no audit record (1003) for a successful unwrap; see "Audit trail"
 
+[session]                           # hkdfguard_encrypt / hkdfguard_decrypt; see "Encrypt and decrypt". Read when a
+                                    # session opens and by every refresh; out of range makes the policy invalid
+refresh_seconds = 60                # 1..300: re-read the key file and re-reveal the DEK this often
+max_refresh_failures = 3            # 0..100: failures in a row before the keys are wiped (suspended); 0 = fail open
+allow_fail_open = false             # must be true for max_refresh_failures = 0
+idle_seconds = 900                  # 1..86400: wipe a session unused this long
+max_sessions = 8                    # 1..64: most key files with a session in one process
+require_locked_memory = true        # false: open unlocked (event 1012) when RLIMIT_MEMLOCK won't allow mlock
+use_secretmem = false               # true: keep session keys in memfd_secret(2) memory, or fail; blocks hibernation
+
 [pkcs11]
 module = "/usr/lib/vendor/libhsm-pkcs11.so"   # PKCS#11 is used only when this is set (no default search); root-owned
 pin_file = "/etc/hkdfguard/pkcs11.pin"        # root-owned 0400, or 0440 with the service's group; this is the default
@@ -1534,7 +1747,14 @@ on) rather than its default.
   is never a candidate unless the policy names it -- the call fails with
   `HKDFGUARD_ERR_PROVIDER_UNAVAILABLE` rather than quietly producing a key
   that would be lost on restart.
-- **Nothing is cached between calls.** Providers are constructed fresh on
+- **Nothing is cached between calls, except encrypt/decrypt sessions.**
+  `hkdfguard_encrypt` and `hkdfguard_decrypt` keep each key file's DEK in
+  locked, dump-excluded, fork-wiped memory between calls, refreshed from
+  the key file and KEK every `refresh_seconds` and wiped when refreshes
+  fail, the file changes or it goes unused (see "Encrypt and decrypt" and
+  [ADR-0003](docs/adr/0003-native-aead-sessions.md)): bulk encryption
+  can't afford a provider round trip per value. Everything else is as
+  before. Providers are constructed fresh on
   every call and dropped after it; there are no standing TPM or PKCS#11
   sessions, no memoized provider selection, and the policy file is re-read
   from disk each time. The only per-process state is a handful of facts
@@ -1661,7 +1881,8 @@ src/
                              hkdfguard_wrap_dek / hkdfguard_unwrap_dek /
                              hkdfguard_generate_and_wrap_dek /
                              hkdfguard_harden_process(_with_flags) / hkdfguard_open_file /
-                             hkdfguard_security_model / hkdfguard_key_file_principal_trusted;
+                             hkdfguard_security_model / hkdfguard_key_file_principal_trusted /
+                             hkdfguard_encrypt / hkdfguard_decrypt (and the secret functions);
                              the setup-call gate
   security_model.rs         production/developer: who creates KEKs, whose key files are trusted
   error.rs                  Internal error type <-> C status codes
@@ -1669,6 +1890,15 @@ src/
   crypto.rs                 HMAC-SHA-256 SP 800-108 block -> AES-256-GCM protocol; KEK fingerprint
   policy.rs                 /etc/hkdfguard/policy.toml parsing and evaluation
   secure_file.rs            Descriptor-checked secret-file reads, self-wiping buffer
+  secure_pages.rs           Locked, dump-excluded, fork-wiped key pages (optionally memfd_secret)
+  aead/                     hkdfguard_encrypt / hkdfguard_decrypt (docs/specs/aead-sessions-v1.md)
+    mod.rs                  The two calls, in the spec's check order
+    format.rs               The value format: nonce | ciphertext | tag, strict base64; both ciphers
+    cache.rs                Implicit sessions: one per (service, key file), single-flight opens, fork
+    refresh.rs              The background refresher: re-reveal, suspend, resume
+    slab.rs                 The session key slab: active and staging regions per session
+    keys.rs                 DEK commitment and encryption budgets
+    clock.rs                CLOCK_BOOTTIME
   provider/
     mod.rs                  KekProvider/KekHandle traits, selection chain
     tpm2.rs                 Provider 1 (feature `tpm2`): key files, Name
@@ -1678,13 +1908,17 @@ src/
     external_secret.rs      Provider 3 (feature `external-secret`, default)
     ephemeral.rs             Provider 4 (feature `ephemeral`, default)
   bin/
-    hkdfguard.rs            CLI: `provision`, `wrap` and `retire`
+    hkdfguard.rs            CLI: `provision`, `wrap`, `protect`, `retire` and `decrypt`
 include/hkdfguard.h          C header
 examples/
   wrap_unwrap.c              Minimal C consumer (create_kek -> wrap -> unwrap)
   cli_unwrap_check.c         Unwraps a CLI-written key file through the .so
+  encrypt_decrypt.c          hkdfguard_encrypt / hkdfguard_decrypt with a key file
+  bench_aead.rs              Encrypt/decrypt benchmark against the ciphers called directly
 tests/
-  cli_round_trip.rs          Drives the CLI as a real subprocess
+  cli_round_trip.rs          Drives the CLI as a real subprocess (decrypt's vectors included)
+  aead_sessions.rs           Encrypt/decrypt concurrency soak; the slab's mapping in smaps
+  aead_fork.rs               Sessions across fork() and clone(CLONE_VM)
   harden_process.rs              hkdfguard_harden_process, in its own process
   ephemeral_hardening.rs         Creating an ephemeral key hardens the process, in its own process
 scripts/

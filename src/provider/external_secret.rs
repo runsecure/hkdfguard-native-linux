@@ -90,7 +90,7 @@
 use crate::crypto::software_kek_fingerprint; // the fingerprint every payload carries, and policy pins
 use crate::error::{Error, Result}; // this crate's error type + `Result` alias
 use crate::payload::FINGERPRINT_LEN;
-use crate::provider::{Backend, KekHandle, KekProvider, PrfOutput, ProviderType, KEK_LEN}; // traits/types this module implements
+use crate::provider::{Backend, KekHandle, KekProvider, ProviderType, KEK_LEN}; // traits/types this module implements
 use crate::secure_file::{open_checked, FileRequirements, Owner, SecretBuffer, FORBID_GROUP_OTHER_ACCESS}; // descriptor-based trust checks and a self-wiping read buffer
 use std::fs::File;
 use zeroize::Zeroizing;
@@ -167,8 +167,8 @@ impl KekHandle for ExternalSecretHandle {
         &self.key_id
     }
 
-    fn prf(&self, inputs: &[&[u8]]) -> Result<Vec<PrfOutput>> {
-        Ok(crate::provider::software_prf(&self.key, inputs))
+    fn prf_into(&self, inputs: &[&[u8]], outputs: &mut [[u8; 32]]) -> Result<()> {
+        crate::provider::software_prf_into(&self.key, inputs, outputs)
     }
 }
 

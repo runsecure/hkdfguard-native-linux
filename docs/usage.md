@@ -84,6 +84,11 @@ hkdfguard wrap --key-file-path|-kf <path> --service-name|-sn <name> \
                (--dek-stdin | --dek-file <path>) [--group|-g <name>]
                [--fingerprint|-fp <64 hex chars>] [--force|-f]
 hkdfguard retire --service-name|-sn <name> --fingerprint|-fp <64 hex chars>
+hkdfguard decrypt --key-file-path|-kf <path> --service-name|-sn <name> \
+                  --algorithm|-alg <aesgcm256|chachapoly> \
+                  (--value|-v <base64> | --value-stdin | --value-file <path>) \
+                  (--secret-name|-sid <name> [--purpose configuration|cache] | --purpose none | --aad-hex <hex>) \
+                  [--raw | --base64]
 ```
 
 | Option | Meaning |
@@ -95,6 +100,13 @@ hkdfguard retire --service-name|-sn <name> --fingerprint|-fp <64 hex chars>
 | `--group`, `-g` | Also let this group read the key file (mode `0640`). For a service running as another user. Over-broad groups (`root`, `users`, `nogroup`, `nobody`, `wheel`, `sudo`, `adm`, `staff`) are refused. |
 | `--fingerprint`, `-fp` | The KEK's fingerprint, as `provision` printed it (64 hex characters). For `wrap`: nothing is written unless the DEK was wrapped under that KEK. For `retire`: required; nothing is deleted unless it matches. |
 | `--force`, `-f` | Replace an existing key file. The new payload is written to a temporary file in the same folder first and renamed over the old one, so a failed wrap or write never touches the old file; the replaced file is then overwritten. Refused for a symlink, a non-regular file, or a file with more than one hard link. |
+
+| `--algorithm`, `-alg` | `decrypt`: `aesgcm256` (the .NET, Go, Java, Node and Python ports' format) or `chachapoly`. Nothing in a value says which; the wrong one fails authentication |
+| `--value`, `-v`; `--value-stdin`; `--value-file <path>` | `decrypt`: the encrypted value, exactly one source. Bare base64: strip a port's `enc::v<n>::` prefix first (`"${VALUE#enc::v*::}"`). One trailing newline on stdin or in the file is ignored; at most 1 MiB. A `--value-file` must be a regular file and is not opened through a symlink; its owner and mode don't matter (it is ciphertext) |
+| `--secret-name`, `-sid` | `decrypt`: the name the value was encrypted under, bound as AAD |
+| `--purpose` | `decrypt`: `configuration` (default): AAD `"HkdfGuard.EncryptedConfiguration:" + NAME`; `cache`: `"HkdfGuard.Cache:" + NAME`; `none`: no AAD, and no `--secret-name`. NAME is the secret name with ASCII letters upper-cased, as the ports do |
+| `--aad-hex` | `decrypt`: the AAD outright, as hex (`""` for none); excludes `--secret-name` and `--purpose` |
+| `--raw`, `--base64` | `decrypt`: print the exact plaintext bytes, or their base64 and a newline, instead of the text and a newline |
 
 Exit status: `0` success, `1` the operation failed, `2` invalid command line.
 
@@ -132,6 +144,22 @@ that one (replaced, re-provisioned, or on a different provider than you
 expected), nothing is written and the DEK is not committed to that key.
 With `--force`, the existing key file is left as it was.
 
+`decrypt` decrypts one value and prints the plaintext. It calls
+`hkdfguard_decrypt` like the application would, so it needs exactly what
+the application needs (read the key file, reach the provider; no deployer
+role), and the library audits it the same way. Text output must be UTF-8
+and, when stdout is a terminal, free of control characters other than tab
+and newline (`plaintext is not printable text; use --raw or --base64`).
+A failure writes nothing to stdout. Don't keep the result in a shell
+variable, and never export it: every child process, and
+`/proc/<pid>/environ`, would have it. Pipe `--raw` into the consumer
+instead:
+
+```sh
+printf '%s' "${VALUE#enc::v*::}" | hkdfguard decrypt -kf /var/lib/orders/key.bin \
+    -sn com.company.orders -alg aesgcm256 -sid ConnectionStrings:Db --value-stdin --raw | consumer
+```
+
 `retire` permanently deletes the service's KEK, and with it every DEK
 wrapped under it. It deletes nothing unless the KEK's fingerprint is the
 one given. TPM and PKCS#11 keys can be retired. For a TPM key, `retire`
@@ -160,6 +188,8 @@ warning (`memory not locked as a whole`).
 | `int hkdfguard_unwrap_dek(const char* service, const uint8_t* wrapped, int wrapped_len, uint8_t* out, int* out_len)` | Recover the DEK from a wrapped payload |
 | `int hkdfguard_generate_and_wrap_dek(const char* service, uint8_t* out, int* out_len)` | Generate a random DEK and return only its wrapped form |
 | `int hkdfguard_open_file(const char* path, uint8_t* out, int* out_len)` | Read a wrapped-key file, checking its length and form; `*out_len` is the number of bytes read. Doesn't unwrap |
+| `int hkdfguard_encrypt(const char* service, const char* key_file_path, int algorithm, const uint8_t* aad, int aad_len, const uint8_t* plaintext, int plaintext_len, char* out, int* out_len)` | Encrypt with the key file's DEK, which never leaves the library; writes NUL-terminated base64 (`HKDFGUARD_AEAD_VALUE_LEN(n)` characters). See "Encrypt and decrypt" below |
+| `int hkdfguard_decrypt(const char* service, const char* key_file_path, int algorithm, const uint8_t* aad, int aad_len, const char* value, int value_len, uint8_t* out, int* out_len)` | Decrypt a value `hkdfguard_encrypt` or a port wrote (without its `enc::v<n>::` prefix) |
 | `int hkdfguard_security_model(int* out_model, int* out_may_write_key_files)` | The security model in force (`HKDFGUARD_SECURITY_MODEL_PRODUCTION` 0, `HKDFGUARD_SECURITY_MODEL_DEVELOPER` 1), and whether a key file this process writes would be trusted |
 | `int hkdfguard_key_file_principal_trusted(const char* principal, int* out_trusted)` | Whether `"uid:<n>"` may own, or `"gid:<n>"` write through its group, a key file or a folder above one, under the model in force: for tools that prepare key folders |
 | `int hkdfguard_harden_process(void)` | Opt in to process hardening: no core dumps, no same-user debugging |
@@ -181,6 +211,8 @@ warning (`memory not locked as a whole`).
   leaves partial key material behind.
 - **Cache the unwrapped DEK** for as long as you need it, rather than
   unwrapping per request. Every call opens a fresh TPM or HSM session.
+  Better still, let the library hold it: `hkdfguard_encrypt` and
+  `hkdfguard_decrypt` keep it in locked memory and refresh it for you.
 
 **Status codes.** Every function returns `HKDFGUARD_OK` (0) or one of these:
 
@@ -209,6 +241,22 @@ warning (`memory not locked as a whole`).
 | -37 | `HKDFGUARD_ERR_FILE_PLAINTEXT_KEY` | `hkdfguard_open_file`: the file looks like an **unwrapped** DEK (32 raw bytes, optionally followed by one line ending (LF or CRLF), or its base64 or hex). Treat it as a key exposure: delete the file and rotate the DEK |
 | -38 | `HKDFGUARD_ERR_FILE_MALFORMED` | `hkdfguard_open_file`: the length is right but the contents aren't a wrapped DEK |
 | -39 | `HKDFGUARD_ERR_FILE_UNTRUSTED` | `hkdfguard_open_file`: the file, or a directory above it (or above a symlink to it), is owned by someone the security model doesn't trust, or writable by someone else, so someone else could have replaced it. Under production (the default) key files and their directories must be owned by root or a deployer, and group-writable only through a deployer group: a key file the service's own account owns is refused. Under developer, owned by the service or by root, with no group write. Either way, all the way up to `/`. Sticky directories are **not** trusted -- for key files or anything else the library reads: a key file anywhere under `/tmp`, `/var/tmp`, `/dev/shm` or another sticky, world-writable directory is refused, however private the directories beneath it (a read-only mount, such as a Kubernetes Secret volume, is fine) |
+
+Encrypt and decrypt add a band shared by every platform:
+
+| Code | Name | Meaning |
+|---|---|---|
+| -112 | `HKDFGUARD_ERR_SESSION_SUSPENDED` | The key file's cached keys were wiped because refreshing them failed `max_refresh_failures` times, or they went unrefreshed too long. Returned until a refresh succeeds: retry later, and see the audit log (event 2009) |
+| -113 | `HKDFGUARD_ERR_SESSION_LIMIT_REACHED` | The process already holds `max_sessions` key files' sessions |
+| -114 | `HKDFGUARD_ERR_ENCRYPTION_LIMIT_REACHED` | This key has made 2^31 encryptions in this process: rotate the DEK. Decryption still works |
+| -115 | `HKDFGUARD_ERR_ALGORITHM_UNSUPPORTED` | `algorithm` is not `HKDFGUARD_AEAD_AES_256_GCM` (1) or `HKDFGUARD_AEAD_CHACHA20_POLY1305` (2) |
+| -116 | `HKDFGUARD_ERR_CIPHERTEXT_MALFORMED` | The value is not strict, padded, standard base64 (no whitespace, no prefix), or decodes to fewer than 28 bytes. Reported before the key file is read |
+| -117 | `HKDFGUARD_ERR_CIPHERTEXT_AUTH_FAILED` | The value failed authentication: altered, or encrypted under another DEK, AAD or algorithm. `out` is zeroed |
+| -118 | `HKDFGUARD_ERR_MEMORY_PROTECTION_FAILED` | The session's keys couldn't be locked in RAM (`RLIMIT_MEMLOCK`) while `require_locked_memory` is on, or `use_secretmem` is on and `memfd_secret` isn't available |
+
+The first call for a key file can also return anything
+`hkdfguard_open_file` and `hkdfguard_unwrap_dek` return, with the same
+meaning.
 
 The numbers are the same in the Windows and macOS builds of this library,
 which share one status table. `hkdfguard.h` also defines the codes only
@@ -281,6 +329,35 @@ To create and wrap a new DEK entirely in your application, call
 generated) and store the result. [`examples/wrap_unwrap.c`](../examples/wrap_unwrap.c)
 shows every call; [`include/hkdfguard.h`](../include/hkdfguard.h) documents
 each one in full.
+
+### Encrypt and decrypt
+
+`hkdfguard_encrypt` and `hkdfguard_decrypt` take the key file's path
+rather than a DEK. The first call for a (service, path) pair reads and
+unwraps the file and keeps the DEK in locked, dump-excluded memory; later
+calls reuse it, refreshed in the background (the README's "Encrypt and
+decrypt" section has the full lifecycle, and
+[configuration.md](configuration.md#encrypt-and-decrypt-sessions) its
+settings). Rules:
+
+- **Name the algorithm on both calls.** `HKDFGUARD_AEAD_AES_256_GCM` is
+  the ports' format; `HKDFGUARD_AEAD_CHACHA20_POLY1305` is for values only
+  native callers read.
+- **Bind the AAD the ports bind** when sharing values with them:
+  `"HkdfGuard.EncryptedConfiguration:" + NAME` (NAME upper-cased in ASCII).
+- **Buffers:** encrypt needs `HKDFGUARD_AEAD_VALUE_LEN(n) + 1` bytes;
+  decrypt needs the decoded length less 28. A size probe (`out` NULL,
+  capacity 0) answers without reading the key file. `out` must not overlap
+  an input.
+- **On any failure but `BUFFER_TOO_SMALL`, `out` is zeroed** over its
+  declared capacity, so a failed decrypt never leaves plaintext.
+- **Use one spelling of each path**: two spellings are two sessions.
+- **Run with enough `RLIMIT_MEMLOCK`** (24 KiB plus two pages for the
+  library's keys, on top of anything else the process locks), or the first
+  call fails with `HKDFGUARD_ERR_MEMORY_PROTECTION_FAILED`.
+
+[`examples/encrypt_decrypt.c`](../examples/encrypt_decrypt.c) is a
+complete program.
 
 ## Building and linking
 

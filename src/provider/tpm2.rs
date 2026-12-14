@@ -1873,8 +1873,15 @@ fn start_plain_session(ctx: &mut Context) -> Result<AuthSession> {
 /// One `TPM2_HMAC` of `input` with `key`, authorized by `session`, or --
 /// for the self-test's known-answer key, which has no authValue -- by a
 /// throwaway null-auth session. One-shot, never a sequence (see the module
-/// doc).
-fn tpm_hmac(ctx: &mut Context, session: Option<AuthSession>, key: KeyHandle, input: &[u8]) -> Result<PrfOutput> {
+/// doc). The digest is copied into `out`, the caller's buffer.
+///
+/// What else holds it: tss-esapi returns it as a `Digest`, which wipes
+/// itself on drop (tss-esapi 7's `Digest` is a `Zeroizing` buffer), and is
+/// dropped before this returns; the copies tss-esapi and libtss2 made on
+/// the way (the response buffer, the unmarshalled `TPM2B_DIGEST`) are
+/// theirs, and aren't wiped. The README's "Encrypt and decrypt: reveal path"
+/// lists them.
+fn tpm_hmac_into(ctx: &mut Context, session: Option<AuthSession>, key: KeyHandle, input: &[u8], out: &mut [u8; 32]) -> Result<()> {
     let buffer = MaxBuffer::try_from(input.to_vec())
         .map_err(|e| Error::Provider(format!("a {}-byte PRF input does not fit one TPM2_HMAC: {e}", input.len())))?;
     let mac = match session {
@@ -1885,10 +1892,17 @@ fn tpm_hmac(ctx: &mut Context, session: Option<AuthSession>, key: KeyHandle, inp
     if mac.value().len() != 32 {
         return Err(Error::Provider(format!("TPM2_HMAC returned {} bytes, not an HMAC-SHA-256", mac.value().len())));
     }
-    // Self-wiping from here on. Returning it moves it, though, and a move
-    // may leave a copy in the stack frame it came from.
-    let mut out = PrfOutput::new([0u8; 32]);
     out.copy_from_slice(mac.value());
+    crate::reveal_probe::record(out.as_ptr(), out.len(), "K_wrap (TPM2_HMAC output)");
+    Ok(())
+}
+
+/// [`tpm_hmac_into`], into a self-wiping buffer of its own. Returning it
+/// moves it, though, and a move may leave a copy in the stack frame it
+/// came from.
+fn tpm_hmac(ctx: &mut Context, session: Option<AuthSession>, key: KeyHandle, input: &[u8]) -> Result<PrfOutput> {
+    let mut out = PrfOutput::new([0u8; 32]);
+    tpm_hmac_into(ctx, session, key, input, &mut out)?;
     Ok(out)
 }
 
@@ -1896,16 +1910,19 @@ fn tpm_hmac(ctx: &mut Context, session: Option<AuthSession>, key: KeyHandle, inp
 /// it -- verifying its Name, and any policy-pinned Name, *before* it is
 /// used, so a key that isn't the one policy expects never computes
 /// anything -- runs one `TPM2_HMAC` per input in one session keyed by the
-/// key's authValue, and flushes everything on every path, so no transient
-/// object or session slot (TPMs have very few) can leak.
-fn tpm_prf(
+/// key's authValue, writing each into `outputs`, and flushes everything on
+/// every path, so no transient object or session slot (TPMs have very
+/// few) can leak.
+fn tpm_prf_into(
     ctx: &mut Context,
     service: &str,
     public: &Public,
     private: &Private,
     auth: &Auth,
     inputs: &[&[u8]],
-) -> Result<Vec<PrfOutput>> {
+    outputs: &mut [[u8; 32]],
+) -> Result<()> {
+    crate::provider::check_output_count(inputs, outputs)?;
     let srk = create_srk(ctx)?;
     let key = match load_service_key(ctx, srk, service, public, private, auth) {
         Ok(key) => key,
@@ -1915,14 +1932,17 @@ fn tpm_prf(
         }
     };
     let session = if session_encryption_enabled() { start_encrypted_session(ctx, srk) } else { start_plain_session(ctx) };
-    let outputs = session.and_then(|session| {
-        let outputs = crate::provider::collect_outputs(inputs, |input| tpm_hmac(ctx, Some(session), key, input));
+    let result = session.and_then(|session| {
+        let result = inputs
+            .iter()
+            .zip(outputs.iter_mut())
+            .try_for_each(|(input, out)| tpm_hmac_into(ctx, Some(session), key, input, out));
         let _ = ctx.flush_context(SessionHandle::from(session).into());
-        outputs
+        result
     });
     let _ = ctx.flush_context(key.into());
     let _ = ctx.flush_context(srk.into());
-    outputs
+    result
 }
 
 // ---------------------------------------------------------------------
@@ -1948,8 +1968,8 @@ impl KekHandle for Tpm2Handle {
         &self.key_id
     }
 
-    fn prf(&self, inputs: &[&[u8]]) -> Result<Vec<PrfOutput>> {
-        with_context(&self.context, |ctx| tpm_prf(ctx, &self.service, &self.public, &self.private, &self.auth, inputs))
+    fn prf_into(&self, inputs: &[&[u8]], outputs: &mut [[u8; 32]]) -> Result<()> {
+        with_context(&self.context, |ctx| tpm_prf_into(ctx, &self.service, &self.public, &self.private, &self.auth, inputs, outputs))
     }
 }
 
@@ -2072,7 +2092,8 @@ impl KekProvider for Tpm2Provider {
         if create_if_missing {
             // Provisioning reports the KEK as ready, so prove the key file
             // loads on *this* TPM and its authValue authorizes it first.
-            with_context(&self.context, |ctx| tpm_prf(ctx, service, &file.public, &file.private, &auth, &[b"provisioned"]))?;
+            let mut proof = zeroize::Zeroizing::new([[0u8; 32]; 1]);
+            with_context(&self.context, |ctx| tpm_prf_into(ctx, service, &file.public, &file.private, &auth, &[b"provisioned"], &mut *proof))?;
         }
         Ok(Box::new(Tpm2Handle {
             key_id: service_fingerprint(service),
@@ -3475,7 +3496,7 @@ mod tests {
         // The test above cannot tell an encrypting session from one that
         // silently isn't: the HMAC is identical either way. This checks
         // what decides it -- the session's own attributes, as ESAPI
-        // reports them for the session `tpm_prf` would use.
+        // reports them for the session `tpm_prf_into` would use.
         let attributes = with_tpm_context(|ctx| {
             let srk = create_srk(ctx)?;
             let session = start_encrypted_session(ctx, srk);
