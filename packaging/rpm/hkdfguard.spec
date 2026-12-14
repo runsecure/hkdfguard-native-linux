@@ -21,7 +21,7 @@
 %global linked_licenses Apache-2.0 AND BSD-3-Clause AND ISC AND MIT AND (Apache-2.0 OR MIT) AND (MIT OR Unlicense)
 
 Name:           hkdfguard
-Version:        0.10.0
+Version:        0.9.3
 Release:        1%{?dist}
 Summary:        DEK wrapping under a TPM2, PKCS#11 or external-secret KEK (CLI)
 License:        MPL-2.0 AND %{linked_licenses}
@@ -231,7 +231,7 @@ fi
 %{_libdir}/libhkdfguard.a
 
 %changelog
-* Mon Dec 14 2026 runsecure <torin@torinblair.com> - 0.10.0-1
+* Mon Dec 14 2026 runsecure <torin@torinblair.com> - 0.9.3-1
 - Encrypt and decrypt: hkdfguard_encrypt and hkdfguard_decrypt encrypt
   caller data with a key file's DEK, as AES-256-GCM (the .NET, Go, Java,
   Node and Python ports' format, bare base64) or ChaCha20-Poly1305 under a

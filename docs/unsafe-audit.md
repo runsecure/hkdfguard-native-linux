@@ -1,15 +1,15 @@
 # Audit of `unsafe` code
 
-**Date:** 2026-12-14 · **Version:** 0.10.0 · **Scope:** every `unsafe` block in `src/` and `src/bin/`
+**Date:** 2026-12-14 · **Version:** 0.9.3 · **Scope:** every `unsafe` block in `src/` and `src/bin/`
 
 First done for 0.9.1 (2026-10-29). Re-reviewed for 0.9.2: the secret ABI
 functions, the ephemeral provider's fork handling, the TPM key directory
 lock and the POSIX ACL calls are new; the rest was re-checked against
-the same invariants. Re-reviewed for 0.10.0: `hkdfguard_encrypt` and
+the same invariants. Re-reviewed for 0.9.3: `hkdfguard_encrypt` and
 `hkdfguard_decrypt`, their session cache and key slab (`src/aead/`), and
 `src/secure_pages.rs`, the protected-page mapping they share with the
 ephemeral provider, whose own page code moved onto it, are new; so is
-the CLI's `isatty` check for `decrypt`. See "Encrypt and decrypt (0.10.0)".
+the CLI's `isatty` check for `decrypt`. See "Encrypt and decrypt (0.9.3)".
 
 This records what each kind of `unsafe` code relies on, how that was
 checked, and what the checks could not reach. Re-run it after any change
@@ -32,8 +32,8 @@ comments and its own accommodations.
 ## Method
 
 1. **Inventory.** Every `unsafe` block, `unsafe impl` and `unsafe fn` in
-   the crate. At 0.10.0: 176 blocks (129 at 0.9.2), five `unsafe fn`s and
-   two `unsafe impl`s, all in the 0.10.0 code and listed below.
+   the crate. At 0.9.3: 176 blocks (129 at 0.9.2), five `unsafe fn`s and
+   two `unsafe impl`s, all in the 0.9.3 code and listed below.
 2. **Documentation.** `cargo clippy -- -W clippy::undocumented_unsafe_blocks`
    reports no block without a safety comment.
 3. **Review.** Each comment's claim checked against the surrounding code:
@@ -164,7 +164,7 @@ The one `unsafe impl` and the only raw-pointer arithmetic.
   `SA_SIGINFO` means. The test forks, and its child calls only `raise`
   and `_exit`.
 
-### Encrypt and decrypt (0.10.0)
+### Encrypt and decrypt (0.9.3)
 
 **The entry points** (`hkdfguard_encrypt`, `hkdfguard_decrypt` in
 `src/lib.rs`, their bodies in `src/aead/mod.rs`) follow the other
@@ -296,17 +296,17 @@ harness.
 
 ## Miri results
 
-For 0.10.0 (2026-12-14), the modules whose `unsafe` code is new or moved
+For 0.9.3 (2026-12-14), the modules whose `unsafe` code is new or moved
 were run; for 0.9.2 (2026-11-19, nightly `rustc 1.102.0-nightly (65ce8611f
 2026-11-18)`), the modules whose `unsafe` code changed or which exercise
 it were run again; the others are as 0.9.1 left them. Miri found nothing
-in 0.10.0.
+in 0.9.3.
 
 | Module | Under Miri | Notes |
 |---|---|---|
-| `secure_pages` | 1 passed (0.10.0) | 2026-12-14, nightly `cargo 1.102.0-nightly (f93c676e3 2026-11-15)`. The mapping, its zeroed start and `contains`; the 2 tests of advice, guard pages and locking need system calls Miri lacks and aren't built under it |
-| `provider::ephemeral` | 13 passed (0.10.0) | Again after its pages moved onto `secure_pages`: the mapping, `block()` and `slot()`, the marker check, and the forked-child store's `discard` |
-| `aead::keys` | 2 passed (0.10.0) | The budget counter and registry. `aead::format` has no `unsafe` code; the session tests (`aead::tests`) need `mlock`, `pthread_atfork`, `clock_gettime(CLOCK_BOOTTIME)`, threads and real key files, which Miri can't run: for `aead::cache` and `aead::slab` the review above is the check, with the fork, smaps and soak tests under the ordinary build |
+| `secure_pages` | 1 passed (0.9.3) | 2026-12-14, nightly `cargo 1.102.0-nightly (f93c676e3 2026-11-15)`. The mapping, its zeroed start and `contains`; the 2 tests of advice, guard pages and locking need system calls Miri lacks and aren't built under it |
+| `provider::ephemeral` | 13 passed (0.9.3) | Again after its pages moved onto `secure_pages`: the mapping, `block()` and `slot()`, the marker check, and the forked-child store's `discard` |
+| `aead::keys` | 2 passed (0.9.3) | The budget counter and registry. `aead::format` has no `unsafe` code; the session tests (`aead::tests`) need `mlock`, `pthread_atfork`, `clock_gettime(CLOCK_BOOTTIME)`, threads and real key files, which Miri can't run: for `aead::cache` and `aead::slab` the review above is the check, with the fork, smaps and soak tests under the ordinary build |
 | C ABI (`ffi_tests`) | 65 passed (0.9.2) | 4 ignored under Miri: 3 assert wall-clock speed, 1 needs the passwd database. About 20 minutes. Includes the secret functions and their in-place unwrap |
 | `provider::ephemeral` | 13 passed (after 0.9.2) | Run again on 2026-11-20 (nightly `6905905bb 2026-11-19`) after the page marker and `block()` were added. Includes the `mmap` pages, `block()` and `slot()`, the marker check, and the forked-child store's `discard` |
 | `key_file` | 46 passed (0.9.2) | 3 ignored: 2 need the passwd database, 1 makes a FIFO. About 80 minutes |

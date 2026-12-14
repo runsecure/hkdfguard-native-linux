@@ -321,10 +321,10 @@ provider.
 ### 4.5 Exports, symbols and versions
 
 - The two functions are added to Linux `debian/libhkdfguard1.symbols` (as
-  `@Base 0.10.0`), to the Windows `.def`/export list if one exists, and to the Mac dylib's
+  `@Base 0.9.3`), to the Windows `.def`/export list if one exists, and to the Mac dylib's
   exported symbols.
-- All three libraries move to version **0.10.0** together. The Windows `VERSIONINFO` and
-  the Mac `DYLIB_CURRENT_VERSION` let .NET's loaders require 0.10.0 before binding the
+- All three libraries move to version **0.9.3** together. The Windows `VERSIONINFO` and
+  the Mac `DYLIB_CURRENT_VERSION` let .NET's loaders require 0.9.3 before binding the
   new symbols.
 
 ### 4.6 Algorithm availability by platform
@@ -1013,7 +1013,7 @@ These are recorded so that nothing in the native work blocks them.
   - add and strip the `enc::v<keyVersion>::` prefix itself;
   - take its refresh settings from the native policy, not from its own options, and say so
     in its docs (its `expiry` and `maxRefreshFailures` options don't apply to it);
-  - require library 0.10.0 in all three loaders. Linux has no version check today: probe
+  - require library 0.9.3 in all three loaders. Linux has no version check today: probe
     `hkdfguard_encrypt` with `NativeLibrary.TryGetExport`.
 - **Every port (.NET, Go, Java, Node, Python):**
   - AES-256-GCM values are already their format, so no format change is needed for it;

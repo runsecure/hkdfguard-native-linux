@@ -52,7 +52,7 @@ changed. Check each piece against the spec before relying on it:
 - `include/hkdfguard.h` and `src/error.rs`: the §4.1 constants, the §4.2 band
   (`-112..-118`) and both function declarations with doc comments. The shared-table test
   in `error.rs` covers the new codes.
-- `Cargo.toml` / `Cargo.lock`: version 0.10.0, and `chacha20poly1305` 0.11 (the same
+- `Cargo.toml` / `Cargo.lock`: version 0.9.3, and `chacha20poly1305` 0.11 (the same
   `aead` 0.6 traits as `aes-gcm` 0.11), `default-features = false`, `zeroize`.
 - `src/secure_pages.rs`: the protected-pages module, with guard pages, optional
   `memfd_secret` (`MADV_DONTFORK` for it, since `MADV_WIPEONFORK` doesn't apply to shared
@@ -77,8 +77,8 @@ changed. Check each piece against the spec before relying on it:
   assertions as Rust tests: `HKDFGUARD_AEAD_VALUE_LEN` matches `base64ct`'s encoded length
   for every n in 0..=1000 and at the maximum, and the maximum's value plus NUL fits
   `c_int` while one byte more does not.
-- `debian/libhkdfguard1.symbols`: add the two functions as `@Base 0.10.0`.
-- Add a `debian/changelog` entry for 0.10.0.
+- `debian/libhkdfguard1.symbols`: add the two functions as `@Base 0.9.3`.
+- Add a `debian/changelog` entry for 0.9.3.
 
 ### 2. Dependencies
 
@@ -230,10 +230,10 @@ Spec §12, specifically:
 - the "Encrypt and decrypt: reveal path" table;
 - the status-code, audit and policy reference tables;
 - `docs/configuration.md` and `docs/usage.md`;
-- `docs/unsafe-audit.md` (a new dated section for 0.10.0 covering every new `unsafe`
+- `docs/unsafe-audit.md` (a new dated section for 0.9.3 covering every new `unsafe`
   block, including `secure_pages.rs` and the moved ephemeral code);
 - `examples/encrypt_decrypt.c`;
-- ADR-0003 status set to "Accepted, implemented (0.10.0)" when merged.
+- ADR-0003 status set to "Accepted, implemented (0.9.3)" when merged.
 
 ## Rules
 

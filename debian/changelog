@@ -1,4 +1,4 @@
-hkdfguard (0.10.0-1) trixie; urgency=medium
+hkdfguard (0.9.3-1) trixie; urgency=medium
 
   * Encrypt and decrypt: hkdfguard_encrypt and hkdfguard_decrypt encrypt
     caller data with a key file's DEK, as AES-256-GCM (the .NET, Go, Java,
