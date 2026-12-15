@@ -55,9 +55,11 @@ the spec and agent briefs that follow this ADR carry these as hard requirements:
    TTY, the `--dek-file` ownership and mode checks), output, exit codes, messages, audit
    events (1002) and permission rules. Scripts that use them today keep working without
    edits after the upgrade.
-2. **The C ABI is unchanged.** `hkdfguard_wrap_dek`, `hkdfguard_generate_and_wrap_dek`
-   and `hkdfguard_unwrap_dek` keep their signatures and behaviour. Envelope delivery
-   adds functions; it changes none.
+2. **The C ABI is unchanged.** Envelope delivery is a feature of the `hkdfguard`
+   command-line tool only. It adds no C function and changes none:
+   `hkdfguard_wrap_dek`, `hkdfguard_generate_and_wrap_dek` and `hkdfguard_unwrap_dek`
+   keep their signatures and behaviour, and no application linking the library can
+   create, rotate or retire a delivery key, or open an envelope (§6).
 3. **Same result either way.** A DEK delivered in an envelope is wrapped by the same code
    as one delivered in plaintext. The key file has the same format, is written by the
    same atomic write, and is read by `hkdfguard_open_file`, sessions and every port
@@ -72,12 +74,13 @@ the spec and agent briefs that follow this ADR carry these as hard requirements:
    without one. Installing the new version enables nothing and disables nothing.
 6. **Only the policy can turn plaintext off, per service, as an explicit opt-in.**
    `require_signed_delivery` (a list of services, or `true` for all) makes the CLI's
-   `wrap` refuse `--dek-stdin`/`--dek-file` for those services with
-   `HKDFGUARD_ERR_SIGNED_DELIVERY_REQUIRED` and audit event 2013. It is off by default.
-   It never affects:
+   `wrap` refuse `--dek-stdin`/`--dek-file` for those services with reason
+   `SIGNED_DELIVERY_REQUIRED` and audit event 2013. It is off by default.
+
+   It is a rule of the CLI's `wrap` and of nothing else. The C ABI never consults it:
    - `hkdfguard_wrap_dek` called by an application in its own process (the .NET
-     `NativeHkdfKeyWrapperV1`, for example);
-   - `hkdfguard_generate_and_wrap_dek`, where no DEK is delivered at all.
+     `NativeHkdfKeyWrapperV1`, for example) is unaffected;
+   - so is `hkdfguard_generate_and_wrap_dek`, where no DEK is delivered at all.
 
    It governs the deployment workflow; it is **not** a security boundary against a local
    process allowed to call the library. The docs say so.
@@ -192,7 +195,9 @@ signers are accepted.
 
 `hkdfguard wrap … --dek-envelope-file <path> | --dek-envelope-stdin` is a third source,
 alongside `--dek-stdin` and `--dek-file` (§0).
-It works through a new library call, so the DEK never crosses the C ABI:
+The CLI does this through an administrative interface of the library that is not part of
+the C ABI (§6). The envelope is verified, decrypted and wrapped inside the library, and
+only the wrapped payload comes back to the CLI, so the plaintext DEK never leaves it:
 
 1. **Structure.** Bounded read, size, magic, version, suite, lengths.
 2. **Service.** The envelope's service equals `--service-name`, after normalisation.
@@ -239,24 +244,37 @@ The sender needs no TPM and no host policy, so this part runs anywhere:
 The language ports (.NET, Go, Java, Node, Python) may later get a sealing library on the
 same format, verified against shared vectors.
 
-### 6. C ABI, error codes and audit
+### 6. Interface, reason codes and audit
 
-New C functions:
-
-- `hkdfguard_delivery_key_create`: a gated setup call;
-- `hkdfguard_delivery_public_key`;
-- `hkdfguard_wrap_dek_from_envelope(service, envelope, len, out, out_len)`: returns a
-  wrapped payload; the DEK stays inside;
-- `hkdfguard_delivery_key_rotate`;
-- `hkdfguard_delivery_key_retire`;
-- `hkdfguard_delivery_policy(service, int* out_envelopes_accepted, int* out_plaintext_allowed)`:
-  lets the Mac and Windows CLIs, which reach the library only through the C ABI, apply
-  `require_signed_delivery` exactly as the Linux CLI does.
-
-The existing `hkdfguard_wrap_dek`, `hkdfguard_generate_and_wrap_dek` and
+**No C functions.** Envelope delivery protects the command-line delivery of a DEK and
+nothing else, so it is reachable only from the `hkdfguard` CLI. The C ABI gains nothing,
+and the existing `hkdfguard_wrap_dek`, `hkdfguard_generate_and_wrap_dek` and
 `hkdfguard_unwrap_dek` are unchanged (§0).
 
-A new common error band, `-128..-143`:
+The CLI needs these operations from the library, through an interface that is not
+exported to C:
+
+- create a delivery key (a gated setup call), and read its public key;
+- rotate a delivery key, and retire a previous one;
+- wrap a DEK from an envelope: returns a wrapped payload; the DEK stays inside;
+- record an accepted envelope in the service's state file, once the key file is written;
+- ask whether the policy accepts envelopes, and allows plaintext, for a service, and
+  record a plaintext refusal (event 2013).
+
+On Linux this is the library's Rust-only `admin` module, which `hkdfguard retire` already
+uses for the same reason: a C, Python or .NET application linking the shared library
+cannot call it. As that module's own documentation says, this is not a security boundary
+against Rust code that depends on the crate. What protects each operation is what it
+checks itself: root only for the delivery-key setup calls under the production model, and
+steps 1–7 of §4 for an envelope.
+
+The macOS and Windows CLIs today reach their libraries only through the C ABI. Each
+needs an equivalent route that is not exported to applications; choosing it belongs to
+that platform's brief.
+
+A new common band of reason codes, `-128..-143`. No C function returns them. They are
+reserved in the shared status table so that the three platforms' CLI messages and audit
+records (the `reason` of event 2012) use the same names and numbers:
 
 - `DELIVERY_UNSUPPORTED` (the OS lacks ML-KEM or ML-DSA);
 - `DELIVERY_KEY_NOT_FOUND`;
