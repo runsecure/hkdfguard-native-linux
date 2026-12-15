@@ -475,29 +475,9 @@ fn open_secret_within_mount(mount: &Path, service: &str, owner: Owner) -> std::i
 }
 
 /// Refuses a secret its group can read when that group is an over-broad
-/// one. Group read is allowed only on a root-owned file (see
-/// [`secret_file_requirements`]), as `root:<service-group> 0440` -- and a
-/// file that came out `root:users 0440` instead is one every account on
-/// the host can read, which the mode alone doesn't show.
+/// one: see [`crate::security_model::check_reader_group`].
 fn check_reader_group(meta: &std::fs::Metadata) -> std::io::Result<()> {
-    use std::io::{Error as IoError, ErrorKind};
-    use std::os::unix::fs::MetadataExt;
-    if meta.mode() & 0o040 == 0 {
-        return Ok(());
-    }
-    let denied = |what: String| IoError::new(ErrorKind::PermissionDenied, what);
-    match crate::security_model::over_broad_reader_group(meta.gid()) {
-        Ok(None) => Ok(()),
-        Ok(Some(group)) => Err(denied(format!(
-            "readable by group \"{group}\" (gid {}), which covers far more than one service's accounts; give it to \
-             the service's own group, or make it 0400",
-            meta.gid()
-        ))),
-        Err(e) => Err(denied(format!(
-            "readable by its group (gid {}), and whether that is an over-broad group could not be looked up: {e}",
-            meta.gid()
-        ))),
-    }
+    crate::security_model::check_reader_group(meta)
 }
 
 // Accepts exactly KEK_LEN raw bytes. Any other length is refused with a

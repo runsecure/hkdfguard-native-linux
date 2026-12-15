@@ -345,6 +345,7 @@ pub fn resolve_trusted(path: &Path, trust: &dyn PrincipalTrust) -> io::Result<Op
             Err(e) => return Err(e),
         };
         if meta.file_type().is_symlink() {
+            check_link_in_shared_dir(&current, &candidate, &meta, trust)?;
             links += 1;
             if links > MAX_SYMLINKS {
                 return Err(io::Error::from_raw_os_error(libc::ELOOP));
@@ -367,6 +368,41 @@ pub fn resolve_trusted(path: &Path, trust: &dyn PrincipalTrust) -> io::Result<Op
     // The path ended in `..` or named `/`: a directory, which the caller's
     // open refuses as not a regular file.
     Ok(Some(current))
+}
+
+/// Refuses a symbolic link that an untrusted user could have put in `dir`.
+///
+/// Every directory a path is looked up in has passed [`judge_dir`], and in
+/// all but one case that means nobody `trust` doesn't accept can create an
+/// entry there. The exception is the sticky directory on a read-only mount
+/// (a Kubernetes Secret volume's root): read-only is how *this* process
+/// sees it, and says nothing of who writes the same directory through
+/// another mount -- a read-only bind of `/var/tmp`, say, which every local
+/// user still writes. The sticky bit stops them renaming or deleting what
+/// is there, not adding to it. A file or directory they add is refused by
+/// its own owner check; a symbolic link has none, and would redirect the
+/// path to any other file that passes. So in such a directory a link is
+/// followed only if its owner is one `trust` accepts -- as the volume's
+/// own links are (root's).
+fn check_link_in_shared_dir(dir: &Path, link: &Path, link_meta: &Metadata, trust: &dyn PrincipalTrust) -> io::Result<()> {
+    if trust.trusts_owner(link_meta.uid()) {
+        return Ok(());
+    }
+    let dir_meta = std::fs::metadata(dir)?;
+    let shared = untrusted_write_bits(&dir_meta, trust) != 0
+        || acl_grants_of_path(dir).map(|grants| acl_problem(&grants, trust, true, false).is_some()).unwrap_or(true);
+    if !shared {
+        return Ok(()); // only trusted writers could have made it
+    }
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!(
+            "symbolic link {} is owned by uid {}, which is not an allowed owner, in a directory others can add entries \
+             to (sticky, on a read-only mount): it could have been put there to redirect this path",
+            link.display(),
+            link_meta.uid()
+        ),
+    ))
 }
 
 // The write bits `meta` grants to someone `trust` doesn't accept: others'
@@ -626,6 +662,10 @@ fn fuse_server(mountinfo: &str, dev: u64) -> Option<FuseServer> {
 
 fn on_read_only_mount(path: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt;
+    #[cfg(test)]
+    if test_read_only::contains(path) {
+        return true;
+    }
     // Miri, which runs the tests to check `unsafe` code, can't call
     // statvfs: under it nothing is a read-only mount, as no test directory is.
     if cfg!(miri) {
@@ -643,6 +683,24 @@ fn on_read_only_mount(path: &Path) -> bool {
         return false;
     }
     st.f_flag & libc::ST_RDONLY != 0
+}
+
+/// Test-only: directories to treat as on a read-only mount, which a test
+/// can't otherwise arrange without root.
+#[cfg(test)]
+pub(crate) mod test_read_only {
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    static DIRS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    pub(crate) fn add(dir: &Path) {
+        DIRS.lock().unwrap_or_else(|p| p.into_inner()).push(dir.to_path_buf());
+    }
+
+    pub(super) fn contains(dir: &Path) -> bool {
+        DIRS.lock().unwrap_or_else(|p| p.into_inner()).iter().any(|d| d == dir)
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -1747,5 +1805,45 @@ mod tests {
         let err = check_dir_chain_trusting(&d, &trust).unwrap_err().to_string();
         assert!(err.contains("POSIX ACL entry gives user 65534 write access"), "{err}");
         chmod(&d, 0o700);
+    }
+    // The sticky + read-only exemption trusts a directory others may still
+    // write through another mount. They can't replace what is in it, but
+    // they can add a symbolic link: followed only if its owner is trusted.
+    #[test]
+    #[cfg_attr(miri, ignore = "needs real file ownership and the read-only-mount seam")]
+    fn a_link_an_untrusted_user_could_add_to_a_sticky_read_only_dir_is_not_followed() {
+        if is_root() {
+            return; // every owner this test can make is then a trusted one
+        }
+        let base = private_tempdir();
+        let target = std::fs::canonicalize(base.path()).unwrap().join("real.key");
+        std::fs::write(&target, b"x").unwrap();
+        let shared = std::fs::canonicalize(base.path()).unwrap().join("volume");
+        std::fs::create_dir(&shared).unwrap();
+        chmod(&shared, 0o1777);
+        test_read_only::add(&shared);
+        let link = shared.join("k");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let meta = std::fs::symlink_metadata(&link).unwrap();
+
+        // Owned by this user: followed where this user is trusted...
+        assert!(check_link_in_shared_dir(&shared, &link, &meta, &Owner::RootOrCurrentUser).is_ok());
+        assert_eq!(resolve_trusted(&link, &Owner::RootOrCurrentUser).unwrap(), Some(target.clone()));
+        // ...and refused where only root is: this user is then just another
+        // account that could have added it.
+        let err = check_link_in_shared_dir(&shared, &link, &meta, &Owner::Root).unwrap_err();
+        assert!(err.raw_os_error().is_none() && err.kind() == io::ErrorKind::PermissionDenied, "a trust refusal: {err}");
+        assert!(err.to_string().contains("could have been put there"), "{err}");
+
+        // In a directory only trusted users write, a link needs no such
+        // check: whoever made it could have made anything else there.
+        let private = std::fs::canonicalize(base.path()).unwrap().join("private");
+        std::fs::create_dir(&private).unwrap();
+        chmod(&private, 0o700);
+        let link = private.join("k");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let meta = std::fs::symlink_metadata(&link).unwrap();
+        assert!(check_link_in_shared_dir(&private, &link, &meta, &Owner::RootOrCurrentUser).is_ok());
+        chmod(&shared, 0o700);
     }
 }

@@ -171,8 +171,12 @@ removed there. See "Retiring a KEK" in the README.
 The CLI hardens itself before touching key material (no core dumps, no
 debugger attachment) and refuses to run if it can't. It also tries to lock
 its memory out of swap: as root, or with an unlimited memory-lock limit
-(`ulimit -l unlimited`), everything is locked. Otherwise it locks only its own copy of the DEK and prints a
-warning (`memory not locked as a whole`).
+(`ulimit -l unlimited`), everything is locked. Otherwise it locks only the
+buffers it keeps key material or plaintext in -- its copy of the DEK or
+secret, and for `decrypt` the plaintext -- and prints a warning (`memory not
+locked as a whole`). `decrypt` refuses to run if its plaintext buffers can't
+be locked (a value larger than the memory-lock limit allows, for instance):
+raise the limit.
 
 ## The C API
 

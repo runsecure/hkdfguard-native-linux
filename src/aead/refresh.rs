@@ -200,7 +200,13 @@ fn finish(cache: &'static Cache, s: &Arc<Session>, start: u64, settings: Option<
         s.idle_ns.store(u64::from(st.idle_seconds) * NS_PER_SEC, Ordering::Release);
         let mut k = s.keys.write().unwrap_or_else(std::sync::PoisonError::into_inner);
         k.refresh_ns = sc.refresh_ns;
-        k.max_failures = st.max_refresh_failures;
+        let was = std::mem::replace(&mut k.max_failures, st.max_refresh_failures);
+        drop(k);
+        if was != 0 && st.max_refresh_failures == 0 && !sc.ended {
+            // From here on it never suspends or expires: said as opening
+            // it fail-open would have been (event 1010).
+            audit::session_became_fail_open(&s.service, &s.path, was);
+        }
     }
     let late = sc.timed_out || clock::now_ns() > sc.deadline;
     if sc.ended || late {

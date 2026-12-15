@@ -196,6 +196,11 @@ jobs:
       - name: Build and push both targets
         id: push
         run: |
+          # The tag must name the version the packages were built as, here
+          # as in the publish job: this job doesn't wait for that one, and
+          # an image pushed under a tag its contents don't match can never
+          # be replaced (a released tag is never pushed over).
+          packaging/check-version.sh "$GITHUB_REF_NAME"
           image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/hkdfguard-overlay"
           version=${GITHUB_REF_NAME#v}
           # The builder's own image, by digest: it assembles and pushes

@@ -671,7 +671,19 @@ fn write_key_dir_file(
         }
         Err(e) => return Err(fail("create", e)),
     }
-    sync_dir(&dir).map_err(|e| fail("persist", e))?;
+    if let Err(e) = sync_dir(&dir) {
+        // The name exists but may not survive a crash, and the caller is
+        // about to be told the file was not written: make that true. Left
+        // in place, a key file would outlive the authValue file its caller
+        // takes back on this error (and an authValue file would block the
+        // next attempt as an orphan), stranding the service either way.
+        // Nothing else can have put a file at this name meanwhile:
+        // provisioners hold `KeyDirLock`, and the link above never
+        // replaces.
+        let _ = std::fs::remove_file(&target);
+        let _ = sync_dir(&dir);
+        return Err(fail("persist", e));
+    }
     Ok(identity)
 }
 
@@ -874,15 +886,29 @@ fn read_owner_auth(path: &std::path::Path) -> Result<tss_esapi::structures::Auth
 /// again until the file -- or the policy setting -- changes.
 static OWNER_AUTH: Mutex<OwnerAuthState> = Mutex::new(OwnerAuthState { confirmed: None, rejected: None });
 
-type OwnerAuthKey = (Option<PathBuf>, Option<crate::secure_file::FileIdentity>);
+/// What a verdict on the Owner authorization is a verdict about: the
+/// configured file (its path and the version of it read), and whether the
+/// TPM says an Owner password is set at all (`TPMA_PERMANENT.ownerAuthSet`,
+/// which needs no authorization to read; `None` when it couldn't be read).
+/// The last is what lets a rejection end without a restart when nothing in
+/// policy changes: with no `tpm.owner_auth_file`, an Owner password someone
+/// set and then cleared again flips it back, and one attempt is made.
+type OwnerAuthKey = (Option<PathBuf>, Option<crate::secure_file::FileIdentity>, Option<bool>);
 
 struct OwnerAuthState {
     confirmed: Option<OwnerAuthKey>,
     rejected: Option<(OwnerAuthKey, String)>,
 }
 
-fn owner_auth_key(file: Option<&std::path::Path>) -> OwnerAuthKey {
-    (file.map(std::path::Path::to_path_buf), file.and_then(crate::secure_file::FileIdentity::of))
+fn owner_auth_key(file: Option<&std::path::Path>, owner_auth_set: Option<bool>) -> OwnerAuthKey {
+    (file.map(std::path::Path::to_path_buf), file.and_then(crate::secure_file::FileIdentity::of), owner_auth_set)
+}
+
+/// Whether the TPM reports an Owner password as set: bit 0 of
+/// `TPM2_PT_PERMANENT`, read with `TPM2_GetCapability`, which takes no
+/// authorization and so spends no dictionary-attack attempt.
+fn owner_auth_is_set(ctx: &mut Context) -> Option<bool> {
+    ctx.get_tpm_property(tss_esapi::constants::PropertyTag::Permanent).ok().flatten().map(|permanent| permanent & 1 != 0)
 }
 
 /// Whether the TPM rejected the authorization itself (`TPM_RC_AUTH_FAIL`,
@@ -910,9 +936,10 @@ fn rejection_reason(file: Option<&std::path::Path>) -> String {
 /// per verdict.
 fn confirm_owner_auth(
     file: Option<&std::path::Path>,
+    owner_auth_set: Option<bool>,
     probe: impl FnOnce() -> std::result::Result<(), tss_esapi::Error>,
 ) -> std::result::Result<(), String> {
-    let key = owner_auth_key(file);
+    let key = owner_auth_key(file, owner_auth_set);
     let mut state = OWNER_AUTH.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some((rejected, reason)) = &state.rejected {
         if *rejected == key {
@@ -948,7 +975,9 @@ fn note_owner_auth_failure(e: &tss_esapi::Error) {
     let file = crate::policy::tpm_owner_auth_file().ok().flatten();
     let mut state = OWNER_AUTH.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     state.confirmed = None;
-    state.rejected = Some((owner_auth_key(file.as_deref()), rejection_reason(file.as_deref())));
+    // The TPM's own state isn't known here (`None`): the next call, which
+    // reads it, makes the one attempt that latches under the full key.
+    state.rejected = Some((owner_auth_key(file.as_deref(), None), rejection_reason(file.as_deref())));
 }
 
 // ---------------------------------------------------------------------
@@ -1046,6 +1075,23 @@ impl Tpm2Provider {
 
     fn connected(&self) -> bool {
         self.context.lock().map(|guard| guard.is_some()).unwrap_or(false) // a poisoned lock counts as not connected
+    }
+
+    /// The error for a service policy pins a TPM key Name for
+    /// (`tpm.pinned_names`) that has no usable TPM key here: an outage of
+    /// the provider the administrator says holds its KEK, never "no key",
+    /// which would send the call on to the next provider and go unaudited.
+    fn pinned_but_missing(service: &str) -> Result<()> {
+        if crate::policy::pinned_tpm_name(service)?.is_some() {
+            return Err(Error::Provider(
+                "policy pins a TPM key Name for this service (tpm.pinned_names), but it has no TPM key file this \
+                 process can use. Refusing rather than using a weaker provider: restore the key file and this \
+                 process's access to the TPM; or, if the service is to be provisioned again or no longer keeps its \
+                 KEK on the TPM, remove its pin from the policy"
+                    .into(),
+            ));
+        }
+        Ok(())
     }
 
     fn check_not_refused(&self) -> Result<()> {
@@ -1166,7 +1212,8 @@ fn open_context() -> Backend<Context> {
         let _ = ctx.flush_context(handle.into());
         Ok(())
     };
-    if let Err(reason) = confirm_owner_auth(owner_auth_file.as_deref(), || probe(&mut ctx)) {
+    let owner_auth_set = owner_auth_is_set(&mut ctx);
+    if let Err(reason) = confirm_owner_auth(owner_auth_file.as_deref(), owner_auth_set, || probe(&mut ctx)) {
         return Backend::Refused(reason);
     }
 
@@ -1988,7 +2035,7 @@ impl KekProvider for Tpm2Provider {
     fn claims_while_absent(&self, service: &str) -> Result<()> {
         match self.unreachable_for(service)? {
             Some(e) => Err(e),
-            None => Ok(()),
+            None => Self::pinned_but_missing(service),
         }
     }
 
@@ -2003,6 +2050,7 @@ impl KekProvider for Tpm2Provider {
             return Err(e);
         }
         if !self.connected() {
+            Self::pinned_but_missing(service)?;
             return Ok(false);
         }
         match read_key_file(service)? {
@@ -2010,7 +2058,10 @@ impl KekProvider for Tpm2Provider {
                 required_auth_file(service)?;
                 pin_allows(service, &file.public)
             }
-            None => Ok(false),
+            None => {
+                Self::pinned_but_missing(service)?;
+                Ok(false)
+            }
         }
     }
 
@@ -2022,6 +2073,7 @@ impl KekProvider for Tpm2Provider {
         if self.unreachable.is_some() {
             // No key file: the TPM isn't this service's provider, and a key
             // can't be created on a TPM this process can't open.
+            Self::pinned_but_missing(service)?;
             return Err(Error::KeyNotProvisioned("this process can't open the TPM, and the service has no TPM key file"));
         }
         if !self.connected() {
@@ -2029,7 +2081,10 @@ impl KekProvider for Tpm2Provider {
         }
         let (file, auth) = match read_key_file(service)? {
             Some(file) => (file, required_auth_file(service)?),
-            None if !create_if_missing => return Err(Error::KeyNotProvisioned("no TPM key file for this service")),
+            None if !create_if_missing => {
+                Self::pinned_but_missing(service)?;
+                return Err(Error::KeyNotProvisioned("no TPM key file for this service"));
+            }
             None => {
                 // One provisioner at a time (see `KeyDirLock`). Whoever held
                 // the lock before may have provisioned the service: look
@@ -2251,22 +2306,47 @@ mod tests {
         std::fs::write(&file, b"wrong").unwrap();
         assert!(is_auth_rejection(&auth_fail()) && !is_auth_rejection(&lockout()));
 
-        let err = confirm_owner_auth(Some(&file), || Err(auth_fail())).unwrap_err();
+        let err = confirm_owner_auth(Some(&file), None, || Err(auth_fail())).unwrap_err();
         assert!(err.contains("rejected the Owner-hierarchy authorization"), "{err}");
         for _ in 0..5 {
-            let again = confirm_owner_auth(Some(&file), || panic!("a latched password must not reach the TPM"));
+            let again = confirm_owner_auth(Some(&file), None, || panic!("a latched password must not reach the TPM"));
             assert_eq!(again.unwrap_err(), err);
         }
 
         // An operator corrects the file: exactly one attempt finds out.
         std::fs::write(&file, b"corrected password").unwrap();
         let mut probes = 0;
-        confirm_owner_auth(Some(&file), || {
+        confirm_owner_auth(Some(&file), None, || {
             probes += 1;
             Ok(())
         })
         .unwrap();
-        confirm_owner_auth(Some(&file), || panic!("a confirmed password is not probed again")).unwrap();
+        confirm_owner_auth(Some(&file), None, || panic!("a confirmed password is not probed again")).unwrap();
+        assert_eq!(probes, 1);
+        reset_owner_auth();
+    }
+
+    // With no owner_auth_file nothing in policy can change, and the latch
+    // used to hold until the process restarted. An Owner password someone
+    // set and cleared again is seen in the TPM's own ownerAuthSet flag.
+    #[test]
+    #[serial]
+    fn a_rejection_with_no_file_ends_when_the_tpm_reports_the_owner_password_cleared() {
+        reset_owner_auth();
+        // Someone set an Owner password: the empty one is rejected, once.
+        let err = confirm_owner_auth(None, Some(true), || Err(auth_fail())).unwrap_err();
+        for _ in 0..5 {
+            let again = confirm_owner_auth(None, Some(true), || panic!("latched while the TPM still reports a password set"));
+            assert_eq!(again.unwrap_err(), err);
+        }
+        // Cleared again: exactly one attempt finds out.
+        let mut probes = 0;
+        confirm_owner_auth(None, Some(false), || {
+            probes += 1;
+            Ok(())
+        })
+        .unwrap();
+        confirm_owner_auth(None, Some(false), || panic!("confirmed: not probed again")).unwrap();
         assert_eq!(probes, 1);
         reset_owner_auth();
     }
@@ -2277,9 +2357,9 @@ mod tests {
         reset_owner_auth();
         // In lockout the TPM refuses without counting: nothing to protect,
         // and no verdict about the password, so the next call tries again.
-        assert!(confirm_owner_auth(None, || Err(lockout())).unwrap_err().contains("could not confirm"));
+        assert!(confirm_owner_auth(None, None, || Err(lockout())).unwrap_err().contains("could not confirm"));
         let mut probed = false;
-        confirm_owner_auth(None, || {
+        confirm_owner_auth(None, None, || {
             probed = true;
             Ok(())
         })
@@ -2293,11 +2373,11 @@ mod tests {
     fn a_rotation_after_confirmation_latches_at_the_failing_command() {
         reset_owner_auth();
         let _no_policy = TestPolicy::minimal(); // so `note_owner_auth_failure` reads "no owner_auth_file"
-        confirm_owner_auth(None, || Ok(())).unwrap();
+        confirm_owner_auth(None, None, || Ok(())).unwrap();
         note_owner_auth_failure(&lockout()); // not an auth rejection: ignored
-        confirm_owner_auth(None, || panic!("still confirmed")).unwrap();
+        confirm_owner_auth(None, None, || panic!("still confirmed")).unwrap();
         note_owner_auth_failure(&auth_fail()); // the password changed underneath the process
-        let err = confirm_owner_auth(None, || panic!("latched: must not reach the TPM")).unwrap_err();
+        let err = confirm_owner_auth(None, None, || panic!("latched: must not reach the TPM")).unwrap_err();
         assert!(err.contains("empty Owner password"), "{err}");
         reset_owner_auth();
     }
@@ -2311,7 +2391,7 @@ mod tests {
             .map(|_| {
                 let attempts = attempts.clone();
                 std::thread::spawn(move || {
-                    confirm_owner_auth(None, || {
+                    confirm_owner_auth(None, None, || {
                         attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         std::thread::sleep(std::time::Duration::from_millis(50));
                         Err(auth_fail())

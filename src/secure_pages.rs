@@ -137,7 +137,15 @@ impl SecurePages {
         // Until the range is usable and advised, a failure unmaps the
         // reservation here: nothing has been written to it.
         let opened = if options.secretmem {
-            map_secretmem(base, len)
+            // Mapped and advised as one step: see `map_and_advise_secretmem`.
+            #[cfg(all(target_os = "linux", not(miri)))]
+            {
+                map_and_advise_secretmem(base, len)
+            }
+            #[cfg(not(all(target_os = "linux", not(miri))))]
+            {
+                map_secretmem(base, len)
+            }
         } else if guard {
             // SAFETY: `base..base+len` lies inside the reservation.
             if unsafe { libc::mprotect(base.cast(), len, libc::PROT_READ | libc::PROT_WRITE) } != 0 {
@@ -148,7 +156,7 @@ impl SecurePages {
         } else {
             Ok(())
         }
-        .and_then(|()| advise(base, len, options.secretmem));
+        .and_then(|()| if options.secretmem { Ok(()) } else { advise(base, len, false) });
         if let Err(e) = opened {
             // SAFETY: the reservation just made, which nothing refers to.
             unsafe { libc::munmap(reservation.cast(), reservation_len) };
@@ -281,6 +289,67 @@ impl Drop for SecurePages {
     }
 }
 
+// A secretmem range that is mapped but not yet `MADV_DONTFORK`: its
+// address and length, or zeroes. A shared mapping is not copied or wiped
+// by `fork`, so a child forked in that window (by another thread) would
+// keep the very pages the parent then writes its session keys into -- for
+// the child's whole life, since nothing there knows of them. The
+// `pthread_atfork` child handler below unmaps the range instead.
+#[cfg(all(target_os = "linux", not(miri)))]
+static PENDING_SECRETMEM_ADDR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(all(target_os = "linux", not(miri)))]
+static PENDING_SECRETMEM_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+// One secretmem mapping is made at a time, so one pending range is enough.
+#[cfg(all(target_os = "linux", not(miri)))]
+static SECRETMEM_MAPPING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Runs in a child created with `fork()`, before `fork` returns there.
+/// Async-signal-safe: two atomic loads and, at most, one `munmap`.
+#[cfg(all(target_os = "linux", not(miri)))]
+extern "C" fn unmap_pending_secretmem_in_child() {
+    use std::sync::atomic::Ordering;
+    let addr = PENDING_SECRETMEM_ADDR.load(Ordering::SeqCst);
+    let len = PENDING_SECRETMEM_LEN.load(Ordering::SeqCst);
+    if addr != 0 && len != 0 {
+        // SAFETY: the range is this process's own reservation, inherited:
+        // either still the inaccessible pages (unmapping them is harmless;
+        // the child's copy of whatever was mapping them is abandoned or
+        // fails cleanly), or the secretmem mapping that must not be kept.
+        unsafe { libc::munmap(addr as *mut libc::c_void, len) };
+    }
+}
+
+/// Maps secretmem over `base..base+len` and applies the required advice,
+/// with the range registered for [`unmap_pending_secretmem_in_child`]
+/// until `MADV_DONTFORK` is on it.
+#[cfg(all(target_os = "linux", not(miri)))]
+fn map_and_advise_secretmem(base: *mut u8, len: usize) -> Result<(), MapError> {
+    use std::sync::atomic::Ordering;
+    static ATFORK: std::sync::Once = std::sync::Once::new();
+    static REGISTERED: AtomicBool = AtomicBool::new(false);
+    ATFORK.call_once(|| {
+        // SAFETY: registers a handler that only reads atomics and unmaps.
+        let rc = unsafe { libc::pthread_atfork(None, None, Some(unmap_pending_secretmem_in_child)) };
+        REGISTERED.store(rc == 0, Ordering::SeqCst);
+    });
+    if !REGISTERED.load(Ordering::SeqCst) {
+        // Without the handler the window can't be closed: refused, as
+        // secretmem that can't be had always is.
+        return Err(MapError::Secretmem(io::Error::from_raw_os_error(libc::ENOMEM)));
+    }
+    let _one_at_a_time = SECRETMEM_MAPPING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    PENDING_SECRETMEM_LEN.store(len, Ordering::SeqCst);
+    PENDING_SECRETMEM_ADDR.store(base as usize, Ordering::SeqCst);
+    let result = map_secretmem(base, len).and_then(|()| {
+        #[cfg(test)]
+        test_seams::fork_in_secretmem_window(base, len);
+        advise(base, len, true)
+    });
+    PENDING_SECRETMEM_ADDR.store(0, Ordering::SeqCst);
+    PENDING_SECRETMEM_LEN.store(0, Ordering::SeqCst);
+    result
+}
+
 /// Replaces `base..base+len`, inaccessible pages of a reservation, with a
 /// `memfd_secret(2)` mapping.
 fn map_secretmem(base: *mut u8, len: usize) -> Result<(), MapError> {
@@ -368,6 +437,37 @@ pub(crate) mod test_seams {
     pub(crate) fn set_secretmem_unavailable(on: bool) {
         SECRETMEM_UNAVAILABLE.store(on, Ordering::SeqCst);
     }
+
+    /// Fork once, at the worst moment: after the next secretmem range is
+    /// mapped and before it is `MADV_DONTFORK`.
+    #[cfg(test)]
+    pub(crate) static FORK_IN_SECRETMEM_WINDOW: AtomicBool = AtomicBool::new(false);
+    /// What that child found: 0 if the range was not mapped in it, 1 if it
+    /// was, -1 if no child has reported.
+    #[cfg(test)]
+    pub(crate) static CHILD_HAD_THE_RANGE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+    #[cfg(all(test, target_os = "linux", not(miri)))]
+    pub(super) fn fork_in_secretmem_window(base: *mut u8, len: usize) {
+        if !FORK_IN_SECRETMEM_WINDOW.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        // SAFETY: the child calls only async-signal-safe functions (msync,
+        // _exit); the parent waits for it.
+        unsafe {
+            let pid = libc::fork();
+            if pid == 0 {
+                // msync fails with ENOMEM on a range that isn't mapped,
+                // without touching it.
+                let mapped = libc::msync(base.cast(), len, libc::MS_ASYNC) == 0;
+                libc::_exit(i32::from(mapped));
+            }
+            let mut status = 0;
+            if pid > 0 && libc::waitpid(pid, &mut status, 0) == pid && libc::WIFEXITED(status) {
+                CHILD_HAD_THE_RANGE.store(libc::WEXITSTATUS(status), Ordering::SeqCst);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -395,6 +495,29 @@ mod tests {
         assert_eq!(bits & (MEMPROT_NO_DUMP | MEMPROT_NO_FORK), MEMPROT_NO_DUMP | MEMPROT_NO_FORK);
         assert_ne!(bits & MEMPROT_GUARD_PAGES, 0);
         assert_eq!(bits & MEMPROT_ISOLATED, 0);
+    }
+
+    // A shared secretmem mapping is not wiped or dropped by fork until it
+    // is MADV_DONTFORK. A child forked in between must not keep it: the
+    // parent goes on to write its session keys there.
+    #[cfg(all(target_os = "linux", not(miri)))]
+    #[test]
+    fn a_child_forked_before_secretmem_is_dontfork_has_no_mapping_of_it() {
+        use std::sync::atomic::Ordering;
+        if SecurePages::new(1, Options { guard_pages: true, secretmem: true }).is_err() {
+            eprintln!("skipping: memfd_secret is not available here");
+            return;
+        }
+        test_seams::CHILD_HAD_THE_RANGE.store(-1, Ordering::SeqCst);
+        test_seams::FORK_IN_SECRETMEM_WINDOW.store(true, Ordering::SeqCst);
+        let pages = SecurePages::new(1, Options { guard_pages: true, secretmem: true }).unwrap();
+        assert_eq!(test_seams::CHILD_HAD_THE_RANGE.load(Ordering::SeqCst), 0, "the child must have no mapping of the range");
+        // The parent's own mapping is untouched and usable.
+        // SAFETY: the usable range of a live mapping.
+        unsafe {
+            pages.base().write(0x5a);
+            assert_eq!(pages.base().read(), 0x5a);
+        }
     }
 
     #[cfg(not(miri))]

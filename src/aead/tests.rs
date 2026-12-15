@@ -863,6 +863,24 @@ fn fail_open_must_be_allowed_and_then_survives_failures() {
 
 #[test]
 #[serial]
+fn a_session_made_fail_open_by_a_policy_change_says_so_with_1010() {
+    let mut e = env("refresh_seconds = 10\nmax_refresh_failures = 3\nidle_seconds = 3600\n");
+    let service = e.service("aead.test.becamefailopen");
+    let path = e.key_file(&service, &[18; 32], "bfo.key");
+    encrypt(&service, &path, AES, b"", b"x").unwrap();
+    assert!(events("aead.test.becamefailopen", 1010).is_empty(), "opened fail-closed");
+    e.policy("[session]\nrefresh_seconds = 10\nmax_refresh_failures = 0\nallow_fail_open = true\nidle_seconds = 3600\n");
+    refresh_after(10);
+    let records = events("aead.test.becamefailopen", 1010);
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert!(records[0].contains("op=session_refresh") && records[0].contains("was=3"), "{records:?}");
+    // Once: it is fail-open already at the next refresh.
+    refresh_after(10);
+    assert_eq!(events("aead.test.becamefailopen", 1010).len(), 1);
+}
+
+#[test]
+#[serial]
 fn a_refresh_revealing_another_dek_is_a_failure_audited_as_2003() {
     let e = env("refresh_seconds = 10\nmax_refresh_failures = 1\nidle_seconds = 3600\n");
     let service = e.service("aead.test.substitute");

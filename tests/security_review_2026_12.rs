@@ -322,3 +322,53 @@ fn provision_fails_when_stdout_is_not_writable() {
     assert!(stderr.contains("fingerprint:"), "the fingerprint falls back to stderr");
     assert!(stderr.contains("could not be written to standard output"));
 }
+
+/// Fixed finding (regression test): `decrypt` kept its plaintext in
+/// ordinary, unlocked heap buffers for a caller without CAP_IPC_LOCK. It
+/// now locks them, and refuses when it can't.
+#[test]
+#[serial]
+fn cli_decrypt_locks_its_plaintext_buffers_or_refuses() {
+    use std::os::unix::process::CommandExt;
+    let dir = test_tmp::private_tempdir();
+    let service = CString::new("com.review.decryptlock").unwrap();
+    setup(dir.path(), "com.review.decryptlock", &random(32), "", REQUIRE_EXTERNAL, "require_locked_memory = false");
+    assert_eq!(hkdfguard_create_kek(service.as_ptr()), status::OK);
+    let key_path = dir.path().join("dek.key");
+    common_aead::write_replacing(&key_path, &wrap(&service, &[0x44; 32]).unwrap());
+    let key_c = CString::new(key_path.clone().into_os_string().into_encoded_bytes()).unwrap();
+    let value = encrypt(&service, &key_c, AES, b"", b"locked plaintext").unwrap();
+
+    let run = |memlock: Option<u64>| {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_hkdfguard"));
+        cmd.args(["decrypt", "-kf"]).arg(&key_path).args(["-sn", "com.review.decryptlock", "-alg", "aesgcm256", "--purpose", "none", "-v", &value]);
+        if let Some(limit) = memlock {
+            // SAFETY: setrlimit is async-signal-safe, and is all the child does before exec.
+            unsafe {
+                cmd.pre_exec(move || {
+                    let lim = libc::rlimit { rlim_cur: limit, rlim_max: limit };
+                    if libc::setrlimit(libc::RLIMIT_MEMLOCK, &lim) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+        cmd.output().unwrap()
+    };
+
+    let ok = run(None);
+    assert!(ok.status.success(), "{}", String::from_utf8_lossy(&ok.stderr));
+    assert_eq!(ok.stdout, b"locked plaintext\n");
+
+    // No memory may be locked at all: the session opens unlocked (the
+    // policy above allows it), but the plaintext's buffer must not.
+    let refused = run(Some(0));
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    eprintln!("exit: {:?}\nstderr: {stderr}", refused.status.code());
+    if unsafe { libc::geteuid() } != 0 {
+        assert_eq!(refused.status.code(), Some(1));
+        assert!(stderr.contains("could not lock the plaintext's buffer"), "{stderr}");
+        assert!(refused.stdout.is_empty());
+    }
+}

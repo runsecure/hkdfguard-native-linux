@@ -372,8 +372,12 @@ creates one. `hkdfguard_unwrap_dek` uses the exact provider that
 wrapped the payload (recorded in the payload itself, never in `service`)
 -- and refuses the payload if a provider earlier in the order holds a KEK
 for `service` now (see `selection.allow_unwrap_from_lower_provider`). Providers are constructed fresh on
-every call; no session, login, or device connection is kept open between
-calls. (The one cache, of DEKs for `hkdfguard_encrypt` and
+every call; no session or device connection is kept open between calls,
+and a PKCS#11 login ends when the call's session closes -- provided this
+library's sessions are the only ones the process has on the token: a
+PKCS#11 login belongs to the application, not the session, so a host that
+keeps a session of its own open on the same token stays logged in through
+it once the library has logged in. (The one cache, of DEKs for `hkdfguard_encrypt` and
 `hkdfguard_decrypt`, is under "Encrypt and decrypt".) (A PKCS#11 *module* stays loaded and initialized for the life of
 the process -- see "Nothing is cached between calls" under "Design
 decisions worth knowing".)
@@ -505,7 +509,7 @@ same IDs, meanings and severities (1004, 1006 and 1007 aside), so one set of ale
 | 1005 | warning | A key file was read under the developer security model, which trusts files the calling account owns. Logged once per process; names the file. |
 | 1006 | warning | A provider later in the policy order served a service, because the ones before it were absent or held no key for it; `passed_over` names each and why. Logged once per process for each service. Expected where the policy order lists providers the host doesn't have (trim `preferred_order` to silence it); anywhere else, keys are landing under a weaker provider than intended. One cause is a TPM-backed service that lost its `tss` and `hkdfguard` group memberships; pinning it in `[tpm.pinned_names]` makes that an error instead. |
 | 1007 | warning | A TPM key was provisioned with no storage root key Name pinned, which `tpm.allow_unpinned_provisioning = true` allowed. Harmless on a TPM with no bus; on a discrete TPM, someone rewriting bus traffic at that moment could have learned the key's authValue. |
-| 2000 | warning | `KEK_ACCESS_DENIED`: under the production security model, a non-root caller tried to create a KEK that doesn't exist, or to retire one. |
+| 2000 | warning | `KEK_ACCESS_DENIED`: under the production security model, a non-root caller tried to create a KEK that doesn't exist, or to retire one. Also a `retire` refused because the fingerprint given was not the KEK's (`KEK_FINGERPRINT_MISMATCH`): nothing was deleted. |
 | 2002 | error | `KEK_INVALID`. |
 | 2003 | warning | Unwrap rejected a tampered, corrupted, misdirected or unknown-version payload: `PAYLOAD_AUTH_FAILED`, `KEK_FINGERPRINT_MISMATCH`, `PAYLOAD_MALFORMED`, `PAYLOAD_UNSUPPORTED`. Or `hkdfguard_open_file` refused a key file someone else could have replaced (`FILE_UNTRUSTED`), or one that isn't a well-formed payload (`FILE_MALFORMED`, `FILE_TOO_SHORT`, `FILE_TOO_LONG`); names the file. |
 | 2004 | error | `POLICY_INVALID`: every call fails closed until the policy is fixed. |
@@ -514,7 +518,7 @@ same IDs, meanings and severities (1004, 1006 and 1007 aside), so one set of ale
 | 2007 | warning | A process made more than 10 setup calls (see above). Logged once per process. |
 | 1008 | info | An encrypt/decrypt session was opened (see "Encrypt and decrypt"): `key_file`, `provider`, `kek_fingerprint`, `payload_sha256`, the session settings, and `memory_protection` (locked 0x01, no-dump 0x02, no-fork 0x04, isolated 0x08, guard pages 0x10). |
 | 1009 | info | A suspended session was resumed by a successful refresh; `failures` before it. |
-| 1010 | warning | A session was opened fail-open (`max_refresh_failures = 0`). Fields as 1008. |
+| 1010 | warning | A session was opened fail-open (`max_refresh_failures = 0`). Fields as 1008. Also written, with `op=session_refresh` and `was=<the old limit>`, when a policy change makes an open session fail-open at its next refresh. |
 | 1011 | warning | A key reached 2^28 encryptions in this process: rotate the DEK. `algorithm`, `count`, `limit`. |
 | 1012 | warning | Session key memory could not be locked, and `require_locked_memory = false` allowed it; `reason`. Logged once per process. |
 | 2009 | error | A session was suspended: `reason=refresh_failures` or `expired`, `failures`, and `last_result` (a code name, or `TIMEOUT` for an attempt that outlived its deadline). |
@@ -553,7 +557,10 @@ encrypt and decrypt carry `op=hkdfguard_encrypt` or `op=hkdfguard_decrypt`,
 and the background refresher's `op=session_refresh`; `algorithm` is
 `aesgcm256` or `chachapoly`. Delivery is
 best effort: non-blocking, and a missing `/dev/log` (as in a minimal
-container) never changes or delays a call. `openlog(3)` is never called, so
+container) never changes or delays a call. A record that could not be sent
+is counted: the next record that is delivered ends with
+`audit_dropped=<count>`, and the first failure is logged once through `log`.
+`openlog(3)` is never called, so
 the host's own syslog tag and facility are left alone. Anything on the host
 can write to `/dev/log` under any tag, so these records are an audit aid,
 not tamper-proof evidence.
@@ -790,7 +797,7 @@ open the device, whether or not they can read a key file:
   cleared again.
 
 Set a lockout-hierarchy password and, where the platform allows, disable
-`TPM2_Clear`, so neither command is available to an unprivileged device
+`TPM2_Clear`, so `TPM2_Clear` is not available to an unprivileged device
 user:
 
 ```sh
@@ -798,6 +805,13 @@ LOCKOUT_PW="$(head -c 32 /dev/urandom | base64)"   # keep it with the key files'
 tpm2_changeauth -c lockout "$LOCKOUT_PW"
 tpm2_clearcontrol -C l -P "$LOCKOUT_PW" s          # disableClear; only platform authorization can re-enable it
 ```
+
+Neither step stops `TPM2_HierarchyChangeAuth` on the Owner hierarchy: that
+command needs only the current Owner authorization, which by default is the
+empty password. Only an Owner password does. (If someone sets one behind a
+running service and clears it again, the service resumes by itself: the
+provider reads the TPM's `ownerAuthSet` flag, which needs no authorization,
+and tries once more when it changes.)
 
 Then, optionally, give the Owner hierarchy a password too, and name a
 file holding it in the policy. With a password, re-creating the SRK -- and
@@ -1795,7 +1809,12 @@ on) rather than its default.
   and `C_Finalize` act on the whole process, and finalizing while another
   thread is mid-call is undefined behavior, so a module is initialized once
   and never finalized. That handle is not authority -- every PKCS#11
-  session and login is still opened per call and closed with it. This is
+  session is still opened per call and closed with it, and the login ends
+  with the last of them (unless the host keeps a session of its own on the
+  token: see "Provider chain"). A module the host had already initialized
+  is used as it is, with a warning: it runs under the locking its
+  initializer asked for, so unless that was `CKF_OS_LOCKING_OK` the host
+  must not call the library from several threads at once. This is
   deliberate: the most secret parts of the system are re-authenticated on
   every use rather than held open.
 - **Unwrap uses the provider recorded in the payload**, not whichever
@@ -1862,7 +1881,10 @@ on) rather than its default.
   exception is a sticky directory on a read-only mount: a Kubernetes
   Secret or projected volume is `1777`, nothing in the container can write
   to it, and the sticky bit stops whatever writes it elsewhere from
-  renaming or deleting entries it doesn't own. A plain ConfigMap or
+  renaming or deleting entries it doesn't own. It doesn't stop them adding
+  entries, so in such a directory a symbolic link is followed only if its
+  owner is one the file's own owner check would accept (the volume's own
+  links are root's). A plain ConfigMap or
   disk-backed `emptyDir` volume is `0777`, not sticky, and is refused even
   read-only; mount a ConfigMap through a `projected:` volume. POSIX
   ACL entries are judged

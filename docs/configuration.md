@@ -367,7 +367,9 @@ token_label = "hkdfguard-prod"                   # and/or token_serial
   directly over `p11-kit-proxy.so`.
 - **The PIN file** holds the token's user PIN (one trailing newline is
   ignored). It must be root-owned, mode `0400`, or `0440` with the service's
-  group, in directories only root can change, up to `/`. Setting
+  group, in directories only root can change, up to `/`. A group every
+  account is in (`users`, `nogroup` and the like) is refused as that group,
+  as it is for an external secret. Setting
   `module` is what turns PKCS#11 on, so with it set, a missing PIN file
   fails the call like any other problem: it is never a reason to try the
   next provider. The one exception is the developer security model, where
@@ -392,6 +394,11 @@ token_label = "hkdfguard-prod"                   # and/or token_serial
   install -d -m 0755 /run/hkdfguard
   install -d -m 2770 -o root -g <service-group> /run/hkdfguard/pkcs11   # the group that reads the PIN file
   ```
+
+  The directory must name nobody but its owner and that one group: a
+  POSIX ACL entry for any other account is refused (`setfacl -b` removes
+  it), and so is a directory above it that someone other than root can
+  write.
 
   A rejection is then recorded there (`pin-rejected`), and every process
   using this policy reads it before logging in, so a wrong PIN costs one

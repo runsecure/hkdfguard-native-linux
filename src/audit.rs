@@ -317,6 +317,14 @@ pub(crate) fn operation_failed(op: Op, service: &str, code: i32) {
             Severity::Error,
             "a KEK exists under this service name but is corrupt or not one this library would create; it was left untouched",
         ),
+        // A retire names the KEK it means by fingerprint. One refused
+        // because the fingerprint is not that KEK's is a failed attempt at
+        // the one call that destroys a key, and is recorded as one.
+        status::KEK_FINGERPRINT_MISMATCH if op == Op::RetireKek => (
+            ACCESS_DENIED,
+            Severity::Warning,
+            "the fingerprint given is not the fingerprint of this service's KEK; nothing was deleted",
+        ),
         status::PAYLOAD_AUTH_FAILED | status::KEK_FINGERPRINT_MISMATCH | status::PAYLOAD_MALFORMED | status::PAYLOAD_UNSUPPORTED => {
             // The calls that unwrap: a session's open and refresh unwrap
             // its key file's payload as hkdfguard_unwrap_dek would.
@@ -508,6 +516,24 @@ pub(crate) fn session_resumed(service: &str, key_file: &Path, failures: u32) {
         &format!("op={} result=OK service={} failures={failures}", Op::SessionRefresh.name(), quote(service.as_bytes())),
         key_file,
         "session resumed: a refresh revealed the same DEK again",
+    );
+}
+
+/// A refresh read a policy that makes an open session fail-open
+/// (`max_refresh_failures` went from `was` to 0): event 1010, as opening
+/// it under that policy would have written.
+pub(crate) fn session_became_fail_open(service: &str, key_file: &Path, was: u32) {
+    emit_for_key_file(
+        Severity::Warning,
+        SESSION_FAIL_OPEN,
+        &format!(
+            "op={} result=OK service={} max_refresh_failures=0 was={was}",
+            Op::SessionRefresh.name(),
+            quote(service.as_bytes())
+        ),
+        key_file,
+        "session is now fail-open (the policy's session.max_refresh_failures became 0): its keys are kept however \
+         many refreshes fail, so revoking the KEK does not stop this process encrypting and decrypting with them",
     );
 }
 
@@ -729,15 +755,51 @@ fn frame(severity: Severity, line: &str) -> String {
 
 #[cfg(not(test))]
 fn send(severity: Severity, line: &str) {
-    send_to(Path::new(SYSLOG_SOCKET), &frame(severity, line));
+    deliver(Path::new(SYSLOG_SOCKET), severity, line);
 }
 
-fn send_to(socket: &Path, record: &str) {
-    let Ok(sock) = UnixDatagram::unbound() else { return };
-    if sock.set_nonblocking(true).is_err() {
-        return; // never risk blocking the call being audited
+/// Records that could not be handed to the syslog socket since the last
+/// one that was.
+static UNDELIVERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+// Sends one record, never blocking and never failing the call being
+// audited. A record that can't be sent (no socket, a full queue, no
+// descriptor to send with) is counted rather than lost without trace: the
+// next record that does get through ends with `audit_dropped=<count>`, and
+// the first failure is said once through `log`, for a host that has a
+// logger.
+fn deliver(socket: &Path, severity: Severity, line: &str) {
+    use std::sync::atomic::Ordering;
+    let dropped = UNDELIVERED.load(Ordering::Acquire);
+    let sent = if dropped == 0 {
+        send_to(socket, &frame(severity, line))
+    } else {
+        send_to(socket, &frame(severity, &format!("{line} audit_dropped={dropped}")))
+    };
+    if sent {
+        if dropped != 0 {
+            UNDELIVERED.fetch_sub(dropped, Ordering::AcqRel); // those just reported; any counted meanwhile stay
+        }
+    } else {
+        UNDELIVERED.fetch_add(1, Ordering::AcqRel);
+        crate::provider::log_once(
+            log::Level::Warn,
+            format!(
+                "hkdfguard: an audit record could not be sent to {} and was dropped; the next record delivered \
+                 gives the count as audit_dropped (logged once per process)",
+                socket.display()
+            ),
+        );
     }
-    let _ = sock.send_to(record.as_bytes(), socket);
+}
+
+// Whether the record was handed to the socket.
+fn send_to(socket: &Path, record: &str) -> bool {
+    let Ok(sock) = UnixDatagram::unbound() else { return false };
+    if sock.set_nonblocking(true).is_err() {
+        return false; // never risk blocking the call being audited
+    }
+    sock.send_to(record.as_bytes(), socket).is_ok()
 }
 
 // Unit tests never write to the host's real syslog: records are captured
@@ -1061,7 +1123,37 @@ mod tests {
         let mut buf = [0u8; 1024];
         let n = receiver.recv(&mut buf).unwrap();
         assert_eq!(&buf[..n], record.as_bytes());
-        // No receiver at all: silently nothing, at once.
-        send_to(&dir.path().join("absent.sock"), &record);
+        // No receiver at all: nothing, at once -- and it says so.
+        assert!(!send_to(&dir.path().join("absent.sock"), &record));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "opens a Unix datagram socket, which Miri can't")]
+    fn records_that_cannot_be_sent_are_counted_in_the_next_one_that_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log.sock");
+        // Nothing is listening yet: two records are dropped.
+        deliver(&path, Severity::Warning, "event=2003 msg=\"first\"");
+        deliver(&path, Severity::Warning, "event=2003 msg=\"second\"");
+        let receiver = UnixDatagram::bind(&path).unwrap();
+        let mut buf = [0u8; 1024];
+        deliver(&path, Severity::Info, "event=1002 msg=\"third\"");
+        let n = receiver.recv(&mut buf).unwrap();
+        assert!(buf[..n].ends_with(b"event=1002 msg=\"third\" audit_dropped=2"), "{}", String::from_utf8_lossy(&buf[..n]));
+        // Reported once.
+        deliver(&path, Severity::Info, "event=1002 msg=\"fourth\"");
+        let n = receiver.recv(&mut buf).unwrap();
+        assert!(buf[..n].ends_with(b"msg=\"fourth\""), "{}", String::from_utf8_lossy(&buf[..n]));
+    }
+
+    #[test]
+    fn a_retire_refused_for_its_fingerprint_is_audited() {
+        operation_failed(Op::RetireKek, "audit.test.retire.mismatch", status::KEK_FINGERPRINT_MISMATCH);
+        let record = last_with("audit.test.retire.mismatch");
+        assert!(record.contains("event=2000 op=") && record.contains("KEK_FINGERPRINT_MISMATCH(-16)"), "{record}");
+        assert!(record.contains("nothing was deleted"), "{record}");
+        // Still not for a wrap, where the code can't arise.
+        operation_failed(Op::Wrap, "audit.test.retire.wrap", status::KEK_FINGERPRINT_MISMATCH);
+        assert!(captured_containing("audit.test.retire.wrap").is_empty());
     }
 }

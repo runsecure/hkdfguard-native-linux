@@ -2472,6 +2472,28 @@ fn has_terminal_controls(text: &str) -> bool {
     text.chars().any(|c| (c < ' ' && c != '\t' && c != '\n') || c == '\u{7f}' || ('\u{80}'..='\u{9f}').contains(&c))
 }
 
+// Locks a buffer `decrypt` is about to put plaintext in into RAM, when the
+// process as a whole isn't locked (`lock_memory`): spec §15.4 has the
+// output in locked memory, so a buffer that can't be locked is a refusal,
+// not a warning -- nothing has been decrypted yet. Never unlocked: locks
+// don't nest, the two buffers may share a page, and the process exits as
+// soon as they are wiped.
+fn lock_plaintext_buffer(ptr: *const u8, len: usize) -> Result<(), String> {
+    if len == 0 || PROCESS_MEMORY_LOCKED.load(std::sync::atomic::Ordering::Relaxed) {
+        return Ok(());
+    }
+    // SAFETY: `ptr..ptr+len` is a live heap allocation of the caller's.
+    if unsafe { libc::mlock(ptr.cast(), len) } != 0 {
+        return Err(format!(
+            "could not lock the plaintext's buffer into memory (mlock of {len} bytes: {}), so it could be written to \
+             swap; nothing was decrypted. Raise RLIMIT_MEMLOCK (ulimit -l, or LimitMEMLOCK= for a systemd unit), or \
+             run with CAP_IPC_LOCK",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
 fn run_decrypt(args: DecryptArgs) -> Result<(), String> {
     let DecryptArgs { key_file_path, mut service_name, algorithm, value, aad, output } = args;
     let service = prepare_service(&mut service_name)?;
@@ -2494,6 +2516,7 @@ fn run_decrypt(args: DecryptArgs) -> Result<(), String> {
 
     let capacity = plaintext_capacity(text);
     let mut plaintext = zeroize::Zeroizing::new(vec![0u8; capacity.max(1)]);
+    lock_plaintext_buffer(plaintext.as_ptr(), plaintext.capacity())?; // before anything is decrypted into it
     let mut out_len = capacity as c_int;
     let rc = hkdfguard_decrypt(
         service.as_ptr(),
@@ -2522,6 +2545,7 @@ fn run_decrypt(args: DecryptArgs) -> Result<(), String> {
         OutputMode::Text => plaintext.len() + 1,
     };
     let mut rendered = zeroize::Zeroizing::new(Vec::with_capacity(rendered_len));
+    lock_plaintext_buffer(rendered.as_ptr(), rendered.capacity())?; // before the plaintext is copied into it
     match output {
         OutputMode::Raw => rendered.extend_from_slice(plaintext),
         OutputMode::Base64 => {
@@ -2597,7 +2621,7 @@ fn lock_memory() -> Result<(), String> {
         eprintln!(
             "warning: memory not locked as a whole: needs CAP_IPC_LOCK or an unlimited \
              RLIMIT_MEMLOCK (e.g. run as root, or LimitMEMLOCK=infinity for a systemd unit); \
-             the DEK's own buffer is locked instead, but the library's transient copies \
+             the buffers this command keeps key material or plaintext in are locked instead, but the library's transient copies \
              could be written to swap"
         );
         return Ok(());

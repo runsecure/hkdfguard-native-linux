@@ -298,7 +298,7 @@ or fix NSS (LDAP, sssd) if lookups are failing.
 them once at startup, not per request. Wrap and unwrap aren't slowed.
 
 **`warning: memory not locked as a whole ...` from the CLI.** Harmless:
-the CLI still locks its own copy of the DEK. To lock everything, run it as
+the CLI still locks the buffers it keeps key material or plaintext in. To lock everything, run it as
 root, or raise the memory-lock limit first (`ulimit -l unlimited`).
 
 **`could not disable core dumps / ptrace access for this process`.** The
