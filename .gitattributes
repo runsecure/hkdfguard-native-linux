@@ -1,0 +1,10 @@
+# Scripts run inside Linux containers and on Linux hosts: a CRLF checkout
+# (core.autocrlf=true on Windows) breaks their shebang lines ("bash\r").
+*.sh text eol=lf
+*.py text eol=lf
+*.mjs text eol=lf
+debian/rules text eol=lf
+debian/*.postinst text eol=lf
+debian/*.preinst text eol=lf
+debian/*.postrm text eol=lf
+debian/*.prerm text eol=lf
