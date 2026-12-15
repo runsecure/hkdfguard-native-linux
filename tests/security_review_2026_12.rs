@@ -103,11 +103,13 @@ fn create_kek_leaves_a_service_that_has_a_kek_where_it_is() {
     assert_eq!(old[1], new[1], "the provider tag is unchanged");
 }
 
-/// Finding: a session is keyed by the path's spelling, so after chdir a
-/// relative path keeps using the DEK of the file it named before.
+/// Fixed finding (regression test): a session was keyed by the path's
+/// spelling alone, so after chdir a relative path kept using the DEK of
+/// the file it named before. A relative path's session is now per working
+/// directory.
 #[test]
 #[serial]
-fn a_relative_key_file_path_keeps_its_old_session_after_chdir() {
+fn a_relative_key_file_path_follows_the_working_directory() {
     let dir = test_tmp::private_tempdir();
     let service = CString::new("com.review.chdir").unwrap();
     setup(dir.path(), "com.review.chdir", &random(32), "", REQUIRE_EXTERNAL, "refresh_seconds = 300\nrequire_locked_memory = false");
@@ -119,48 +121,52 @@ fn a_relative_key_file_path_keeps_its_old_session_after_chdir() {
         common_aead::write_replacing(&d.join("dek.key"), &wrap(&service, &[byte; 32]).unwrap());
     }
     let rel = CString::new("dek.key").unwrap();
-    let abs_b = CString::new(dir.path().join("b/dek.key").into_os_string().into_encoded_bytes()).unwrap();
+    let abs = |name: &str| CString::new(dir.path().join(name).join("dek.key").into_os_string().into_encoded_bytes()).unwrap();
     let saved = std::env::current_dir().unwrap();
 
     std::env::set_current_dir(dir.path().join("a")).unwrap();
     let from_a = encrypt(&service, &rel, AES, b"", b"sealed in a").unwrap();
 
     std::env::set_current_dir(dir.path().join("b")).unwrap();
-    // "dek.key" now names b's file, whose DEK is different...
-    let via_relative = decrypt(&service, &rel, AES, b"", from_a.as_bytes());
-    let via_absolute = decrypt(&service, &abs_b, AES, b"", from_a.as_bytes());
+    // "dek.key" now names b's file, whose DEK is different.
+    let a_value_via_relative = decrypt(&service, &rel, AES, b"", from_a.as_bytes());
     let sealed_in_b = encrypt(&service, &rel, AES, b"", b"sealed in b").unwrap();
-    let b_opens_it = decrypt(&service, &abs_b, AES, b"", sealed_in_b.as_bytes());
+    let b_opens_it = decrypt(&service, &abs("b"), AES, b"", sealed_in_b.as_bytes());
+
+    // Back in a, the first session is still a's.
+    std::env::set_current_dir(dir.path().join("a")).unwrap();
+    let back_in_a = decrypt(&service, &rel, AES, b"", from_a.as_bytes());
     std::env::set_current_dir(saved).unwrap();
 
-    // ...but the relative spelling still uses a's DEK, for reads and writes.
-    assert_eq!(via_relative.as_deref(), Ok(&b"sealed in a"[..]));
-    assert_eq!(via_absolute, Err(status::CIPHERTEXT_AUTH_FAILED));
-    assert_eq!(b_opens_it, Err(status::CIPHERTEXT_AUTH_FAILED), "a value 'sealed in b' was sealed with a's DEK");
+    assert_eq!(a_value_via_relative, Err(status::CIPHERTEXT_AUTH_FAILED), "b's DEK does not open a's value");
+    assert_eq!(b_opens_it.as_deref(), Ok(&b"sealed in b"[..]), "a value sealed in b is under b's DEK");
+    assert_eq!(decrypt(&service, &abs("a"), AES, b"", from_a.as_bytes()).as_deref(), Ok(&b"sealed in a"[..]));
+    assert_eq!(back_in_a.as_deref(), Ok(&b"sealed in a"[..]));
 }
 
-/// Finding: 31 characters of text and a newline are accepted as a KEK.
+/// Fixed finding (regression test): 31 characters of text and a newline
+/// were accepted as a KEK.
 #[test]
 #[serial]
-fn a_passphrase_with_a_trailing_newline_is_accepted_as_an_external_secret() {
+fn a_passphrase_with_a_trailing_newline_is_refused_as_an_external_secret() {
     let dir = test_tmp::private_tempdir();
     let service = CString::new("com.review.passphrase").unwrap();
     let kek = b"my-31-character-long-passphrase\n";
     assert_eq!(kek.len(), 32);
     setup(dir.path(), "com.review.passphrase", kek, "", REQUIRE_EXTERNAL, "");
-    assert_eq!(hkdfguard_create_kek(service.as_ptr()), status::OK);
-    assert!(wrap(&service, &random(32)).is_ok());
+    assert_eq!(hkdfguard_create_kek(service.as_ptr()), status::PROVIDER_ERROR);
+    assert_eq!(wrap(&service, &random(32)), Err(status::PROVIDER_ERROR));
 }
 
-/// Finding: `preferred_order = []` is read as "the default order", not
-/// "no provider".
+/// Fixed finding (regression test): `preferred_order = []` was read as
+/// "the default order". It is now an invalid policy.
 #[test]
 #[serial]
-fn an_empty_preferred_order_allows_the_default_chain() {
+fn an_empty_preferred_order_is_an_invalid_policy() {
     let dir = test_tmp::private_tempdir();
     let service = CString::new("com.review.emptyorder").unwrap();
     setup(dir.path(), "com.review.emptyorder", &random(32), "preferred_order = []", "mode = \"prefer\"", "");
-    assert!(wrap(&service, &random(32)).is_ok(), "served by a provider the list does not name");
+    assert_eq!(wrap(&service, &random(32)), Err(status::POLICY_INVALID));
 }
 
 // ---------------------------------------------------------------------
@@ -296,10 +302,12 @@ fn plant(bytes: &[u8]) {
     std::hint::black_box(&copy);
 }
 
-/// Finding: the CLI exits 0 though nothing could be written to stdout.
+/// Fixed finding (regression test): the CLI exited 0 though nothing
+/// could be written to stdout. It now fails, and (for `provision`) prints
+/// what it could not deliver on stderr.
 #[test]
 #[serial]
-fn provision_reports_success_when_stdout_is_not_writable() {
+fn provision_fails_when_stdout_is_not_writable() {
     let dir = test_tmp::private_tempdir();
     setup(dir.path(), "com.review.stdout", &random(32), "", REQUIRE_EXTERNAL, "");
     let read_only = std::fs::File::open("/dev/null").unwrap();
@@ -310,6 +318,7 @@ fn provision_reports_success_when_stdout_is_not_writable() {
         .unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
     eprintln!("exit: {:?}\nstderr: {stderr}", out.status.code());
-    assert_eq!(out.status.code(), Some(0));
-    assert!(!stderr.contains("fingerprint:"), "the fingerprint was printed nowhere");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr.contains("fingerprint:"), "the fingerprint falls back to stderr");
+    assert!(stderr.contains("could not be written to standard output"));
 }

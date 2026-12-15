@@ -3,7 +3,9 @@
 //! `K_chacha` in a protected slot.
 //!
 //! - **Lookup** hashes the service and path bytes, built in a stack buffer:
-//!   a hit allocates nothing, reads no file and reaches no provider.
+//!   a hit allocates nothing, reads no file and reaches no provider. (A
+//!   relative path adds one `stat(".")`: its session is per working
+//!   directory, see [`LookupKey`].)
 //! - **Open** happens once per pair however many threads ask at once: the
 //!   first inserts an "opening" entry the others wait on, and all get its
 //!   result. A failed open caches nothing.
@@ -186,19 +188,43 @@ pub(crate) fn process_runs_as(id: &Identity) -> bool {
 // ---------------------------------------------------------------------
 
 const IDENTITY_FIXED: usize = 12; // euid, egid, group count
-const KEY_INLINE: usize = IDENTITY_FIXED + 4 * INLINE_GROUPS + crate::MAX_SERVICE_LEN + 1 + crate::MAX_PATH_BYTES;
+/// What a relative path's key ends with: `0x00 || st_dev || st_ino` of the
+/// working directory.
+const CWD_SUFFIX: usize = 1 + 8 + 8;
+const KEY_INLINE: usize = IDENTITY_FIXED + 4 * INLINE_GROUPS + crate::MAX_SERVICE_LEN + 1 + crate::MAX_PATH_BYTES + CWD_SUFFIX;
 
 /// `euid || egid || n || group[0..n] || lowercase(service) || 0x00 || path`
 /// (the integers 32-bit little-endian), on the stack unless the caller has
 /// more than [`INLINE_GROUPS`] groups. The identity has a fixed-size
 /// prefix that gives its length, and neither the service nor the path can
 /// hold a NUL, so the concatenation is unambiguous.
+///
+/// A relative path is followed by `0x00 || st_dev || st_ino` of the
+/// working directory it is relative to (64-bit little-endian): the same
+/// spelling names another file once the process has changed directory, and
+/// must then find another session, not the DEK of the file it named
+/// before. An absolute path has no suffix, and its lookup touches no file.
 pub(crate) struct LookupKey {
     inline: [u8; KEY_INLINE],
     heap: Vec<u8>, // used instead of `inline` when non-empty
     len: usize,
     service_at: usize,
     service_len: usize,
+    path_len: usize,
+}
+
+/// The working directory's device and inode, for a relative path's key:
+/// one `stat(".")`, no allocation. Zeroes if it can't be read -- no session
+/// is ever opened under them, since reading the key file then fails too
+/// (it resolves the path from the same directory).
+fn working_directory_id() -> (u64, u64) {
+    // SAFETY: `stat` is plain data, valid when zeroed.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: a NUL-terminated path and a valid, writable `stat`.
+    if unsafe { libc::stat(c".".as_ptr(), &mut st) } != 0 {
+        return (0, 0);
+    }
+    (st.st_dev as u64, st.st_ino as u64)
 }
 
 impl LookupKey {
@@ -207,8 +233,10 @@ impl LookupKey {
     pub(crate) fn new(identity: &CallerIdentity, service: &[u8], path: &[u8]) -> Self {
         let groups = identity.groups();
         let service_at = IDENTITY_FIXED + 4 * groups.len();
-        let len = service_at + service.len() + 1 + path.len();
-        let mut key = LookupKey { inline: [0u8; KEY_INLINE], heap: Vec::new(), len, service_at, service_len: service.len() };
+        let relative = path.first() != Some(&b'/');
+        let len = service_at + service.len() + 1 + path.len() + if relative { CWD_SUFFIX } else { 0 };
+        let mut key =
+            LookupKey { inline: [0u8; KEY_INLINE], heap: Vec::new(), len, service_at, service_len: service.len(), path_len: path.len() };
         if len > KEY_INLINE {
             key.heap = vec![0u8; len];
         }
@@ -223,7 +251,15 @@ impl LookupKey {
             *dst = src.to_ascii_lowercase();
         }
         buf[service_at + service.len()] = 0;
-        buf[service_at + service.len() + 1..].copy_from_slice(path);
+        let path_at = service_at + service.len() + 1;
+        buf[path_at..path_at + path.len()].copy_from_slice(path);
+        if relative {
+            let (dev, ino) = working_directory_id();
+            let at = path_at + path.len();
+            buf[at] = 0;
+            buf[at + 1..at + 9].copy_from_slice(&dev.to_le_bytes());
+            buf[at + 9..at + 17].copy_from_slice(&ino.to_le_bytes());
+        }
         key
     }
 
@@ -247,7 +283,8 @@ impl LookupKey {
     }
 
     fn path(&self) -> PathBuf {
-        PathBuf::from(std::ffi::OsStr::from_bytes(&self.bytes()[self.service_at + self.service_len + 1..]))
+        let path_at = self.service_at + self.service_len + 1;
+        PathBuf::from(std::ffi::OsStr::from_bytes(&self.bytes()[path_at..path_at + self.path_len]))
     }
 }
 

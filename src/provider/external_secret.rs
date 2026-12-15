@@ -515,11 +515,13 @@ fn parse_secret_key(bytes: &[u8]) -> Result<crate::provider::HeldKek> {
         // a provisioning mistake, never a key anyone meant.
         return Err(Error::Provider("external secret is all zero bytes; provision 32 random bytes".into()));
     }
-    if bytes.iter().all(|b| matches!(b, 0x20..=0x7e)) && !is_known_answer_kek(bytes) {
+    if bytes.iter().all(|b| matches!(b, 0x20..=0x7e | b'\t' | b'\n' | b'\r')) && !is_known_answer_kek(bytes) {
         // Text: a passphrase someone typed, or the hex or base64 of a key
         // half this size or less -- far fewer than 256 bits, whatever its
-        // length. 32 random bytes are all printable about once in 10^14
-        // keys, so nothing genuine is turned away.
+        // length. Line endings and tabs count as text too: `echo` writes
+        // 31 characters and a newline as a 32-byte file. 32 random bytes
+        // are all of these about once in 10^13 keys, so nothing genuine is
+        // turned away.
         return Err(Error::Provider(format!(
             "external secret is {KEK_LEN} characters of text, not {KEK_LEN} random bytes: a passphrase, or the hex or \
              base64 form of a shorter key. Provision raw random bytes (head -c {KEK_LEN} /dev/urandom)"
@@ -968,12 +970,15 @@ mod tests {
         assert!(refused(&[b'A'; KEK_LEN]), "one character, repeated");
         assert!(refused(b"                                "), "spaces");
 
-        // One byte outside printable ASCII is not text: a line ending in a
-        // 32-byte file, or any random key.
-        let mut with_newline = *b"0123456789abcdef0123456789abcde\n";
-        assert!(parse_secret_key(&with_newline).is_ok());
-        with_newline[31] = 0x7f;
-        assert!(parse_secret_key(&with_newline).is_ok());
+        // A line ending or a tab is still text: what `echo` or an editor
+        // leaves in a 32-byte file.
+        assert!(refused(b"0123456789abcdef0123456789abcde\n"), "31 characters and a newline");
+        assert!(refused(b"my-30-character-long-passphras\r\n"), "30 characters and CRLF");
+        assert!(refused(b"a passphrase\twith a tab in it.\n\n"), "tabs and blank lines");
+        // One byte that is neither is not text: any random key.
+        let mut with_del = *b"0123456789abcdef0123456789abcde\n";
+        with_del[31] = 0x7f;
+        assert!(parse_secret_key(&with_del).is_ok());
         for _ in 0..64 {
             assert!(parse_secret_key(&random_key()).is_ok());
         }

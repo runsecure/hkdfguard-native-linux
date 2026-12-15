@@ -1761,12 +1761,42 @@ fn run_provision(mut service_name: String) -> Result<(), String> {
 // place of `println!`, which panics -- exit status 101 and a Rust panic
 // message -- when the write fails: a reader that closed its end of the
 // pipe, a full disk behind a redirect.
+//
+// Through `write_fd1`, not `std::io::stdout()`: std reports a write to a
+// descriptor that isn't open for writing (EBADF) as a success, and the
+// command would then say it had printed what went nowhere.
 fn write_stdout(text: &str) -> std::io::Result<()> {
-    use std::io::Write;
-    let mut out = std::io::stdout().lock();
-    out.write_all(text.as_bytes())?;
-    out.write_all(b"\n")?;
-    out.flush()
+    let mut line = Vec::with_capacity(text.len() + 1);
+    line.extend_from_slice(text.as_bytes());
+    line.push(b'\n');
+    write_fd1(&line)
+}
+
+// Writes all of `bytes` to file descriptor 1 with write(2) itself. Two
+// things `std::io::stdout()` does are unwanted here: it turns EBADF -- a
+// standard output that is closed, or open only for reading -- into
+// success, so a command would exit 0 having delivered nothing; and it
+// copies what it is given into a buffer of its own that is never wiped,
+// which for `decrypt` is the plaintext.
+fn write_fd1(bytes: &[u8]) -> std::io::Result<()> {
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        // SAFETY: `rest` is readable for `rest.len()` bytes; write(2) reads
+        // at most that many and keeps nothing.
+        let n = unsafe { libc::write(libc::STDOUT_FILENO, rest.as_ptr().cast(), rest.len()) };
+        if n < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e);
+        }
+        if n == 0 {
+            return Err(std::io::ErrorKind::WriteZero.into());
+        }
+        rest = &rest[n as usize..];
+    }
+    Ok(())
 }
 
 // Prints what a command did, once it has done it. If standard output
@@ -2512,8 +2542,9 @@ fn run_decrypt(args: DecryptArgs) -> Result<(), String> {
             rendered.push(b'\n');
         }
     }
-    let mut out = std::io::stdout().lock();
-    out.write_all(&rendered).and_then(|()| out.flush()).map_err(|e| format!("could not write the plaintext to stdout: {e}"))
+    // With write(2) itself: no copy of the plaintext is left in a stdout
+    // buffer, and a standard output that can't be written is an error.
+    write_fd1(&rendered).map_err(|e| format!("could not write the plaintext to stdout: {e}"))
 }
 
 // `CAP_IPC_LOCK`'s bit in the capability sets of /proc/self/status.

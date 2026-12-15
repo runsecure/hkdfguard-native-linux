@@ -367,9 +367,15 @@ path)**:
 
 - the caller identity, below;
 - the service as `cstr_to_service` (or the platform's equivalent) normalizes it;
-- the path **exactly as passed**, byte for byte, with no canonicalization.
+- the path **exactly as passed**, byte for byte, with no canonicalization;
+- for a **relative** path, also the working directory it is relative to (Linux and macOS:
+  its device and inode, from one `stat(".")`; Windows: the equivalent identity of the
+  current directory). The same spelling names another file once the process has changed
+  directory, and MUST then find another session, never the DEK of the file it named
+  before.
 
-A lookup touches neither the filesystem nor a provider. Two spellings of one file (a
+A lookup with an absolute path touches neither the filesystem nor a provider; one with a
+relative path makes the single working-directory query above and nothing else. Two spellings of one file (a
 relative and an absolute path, a symlink) are two sessions, each counted against
 `max_sessions`, so callers SHOULD use one spelling. The same path under two services is
 two sessions; the wrong service simply fails to unwrap.

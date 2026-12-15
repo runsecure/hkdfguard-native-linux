@@ -722,7 +722,9 @@ int hkdfguard_open_secret_file(
  *   - a process holds at most max_sessions (default 8) of them.
  * A session is identified by the caller's identity (effective uid, effective
  * gid and supplementary groups), the service and the path exactly as passed:
- * two spellings of one file are two sessions, so use one spelling. A call
+ * two spellings of one file are two sessions, so use one spelling. A
+ * relative path is one session per working directory: after chdir() the
+ * same spelling names another file, and opens that file's own session. A call
  * made under other credentials never uses another identity's session: it
  * opens its own, with every check made for it. The refresher runs with the
  * process's credentials, so after a process changes them, the sessions it

@@ -192,8 +192,10 @@ struct PolicyFile {
     #[serde(default)]
     key_requirements: KeyRequirements,
     selection: RawSelection,
+    /// `None` when the key is absent (the default order); a list that is
+    /// present must name at least one provider.
     #[serde(default)]
-    preferred_order: Vec<ProviderType>,
+    preferred_order: Option<Vec<ProviderType>>,
     #[serde(default)]
     startup_behavior: StartupBehavior,
     #[serde(default)]
@@ -868,8 +870,23 @@ impl Policy {
             }
         }
 
+        // Absent means the default order. Present and empty would have to
+        // mean "no provider at all", and must not quietly mean the default
+        // order instead: every provider it was written to leave out would
+        // be back in.
+        let preferred_order = match raw.preferred_order {
+            Some(order) if order.is_empty() => {
+                return Err(Error::Policy(
+                    "hkdfguard policy: preferred_order is empty; name at least one provider, or leave the key out \
+                     for the default order"
+                        .into(),
+                ));
+            }
+            Some(order) => order,
+            None => Vec::new(),
+        };
         let mut seen = Vec::new();
-        for p in &raw.preferred_order {
+        for p in &preferred_order {
             if seen.contains(p) {
                 return Err(Error::Policy(format!(
                     "hkdfguard policy: preferred_order lists \"{}\" more than once",
@@ -971,7 +988,7 @@ impl Policy {
             selection,
             allow_unwrap_from_lower_provider: raw.selection.allow_unwrap_from_lower_provider,
             minimum_protection,
-            preferred_order: raw.preferred_order,
+            preferred_order,
             setup_min_delay: Duration::from_millis(setup_min_delay_ms),
             require_tpm_pinned_names: raw.tpm.require_pinned_names,
             pinned_tpm_names,

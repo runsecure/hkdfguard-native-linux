@@ -130,6 +130,9 @@ policy, so a service kept in either needs its pin before it works (see
 
 **Two TOML rules catch people out.**
 
+- `preferred_order`, when present, must name at least one provider: an
+  empty list is an invalid policy, not the default order. Leave the key out
+  for the default order.
 - Top-level keys (`preferred_order`) must come **before** the first
   `[section]` header. Written below one, they belong to that section, and
   the file is rejected.

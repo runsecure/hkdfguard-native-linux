@@ -241,8 +241,10 @@ keeps it in protected memory: that is the pair's *session*. Later calls
 reuse it, reading no file and reaching no provider. A session is
 identified by the caller's identity, the service (case-insensitively, as
 everywhere) and the path exactly as passed, so two spellings of one file
-are two sessions: use one spelling. Threads that make the first call at
-once wait for one reveal.
+are two sessions: use one spelling. A relative path also counts the
+working directory it is relative to (by device and inode), so the same
+spelling after a `chdir` is another session, for the file it names now.
+Threads that make the first call at once wait for one reveal.
 
 **A session belongs to the identity that opened it**
 ([ADR-0003](docs/adr/0003-native-aead-sessions.md) decision 9). Whether a
