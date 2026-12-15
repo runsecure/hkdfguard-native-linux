@@ -24,13 +24,12 @@ pub(crate) fn budget_id(budget_key: &[u8; 32], key: &[u8; 32]) -> [u8; 32] {
     hmac(budget_key, key)
 }
 
-/// Compares two keys without a branch or early exit on their contents.
+/// Compares two keys in constant time (spec §7.3), with the same
+/// comparison the AEAD crates check their tags with. Only the final
+/// yes/no branches, and that answer is not secret.
 pub(crate) fn ct_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
-    let mut acc = 0u8;
-    for i in 0..32 {
-        acc |= a[i] ^ b[i];
-    }
-    std::hint::black_box(acc) == 0
+    use ctutils::CtEq;
+    a.ct_eq(b).to_bool()
 }
 
 /// Encryptions before event 1011, and the most allowed (§8): .NET's

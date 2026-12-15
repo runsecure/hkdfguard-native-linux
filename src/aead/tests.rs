@@ -59,6 +59,7 @@ impl Drop for Env {
         cache::cache().reset_for_tests();
         refresh::seam::fail_with(0);
         cache::seam::SUBSTITUTE_DEK.store(false, Ordering::SeqCst);
+        cache::seam::PANIC_IN_REVEAL.store(false, Ordering::SeqCst);
         keys::seam::set(None);
         crate::secure_pages::test_seams::set_mlock_fails(false);
         crate::secure_pages::test_seams::set_secretmem_unavailable(false);
@@ -368,7 +369,7 @@ fn argument_errors_and_overlap() {
     );
     let empty = CString::new("").unwrap();
     assert_eq!(
-        hkdfguard_decrypt(service.as_ptr(), empty.as_ptr(), AES, null, 0, null, 0, out.as_mut_ptr(), &mut len),
+        hkdfguard_decrypt(service.as_ptr(), empty.as_ptr(), AES, null, 0, null.cast(), 0, out.as_mut_ptr(), &mut len),
         status::INVALID_ARGUMENT
     );
 
@@ -483,6 +484,38 @@ fn concurrent_first_calls_open_once_and_a_failed_open_caches_nothing() {
     let before = reads();
     assert_eq!(encrypt(&service, &gone, AES, b"", b"x"), Err(status::FILE_NOT_FOUND));
     assert_eq!(reads(), before + 1, "the next call tries again");
+}
+
+#[test]
+#[serial]
+fn a_panicking_open_releases_its_claim_and_its_waiters() {
+    let e = env("max_sessions = 1\n");
+    let service = e.service("aead.test.panic");
+    let path = e.key_file(&service, &[8; 32], "panic.key");
+
+    // 8 first calls at once; the reveal panics. Every one returns (none is
+    // left waiting on the claim), with INTERNAL_ERROR.
+    cache::seam::PANIC_IN_REVEAL.store(true, Ordering::SeqCst);
+    let barrier = std::sync::Barrier::new(8);
+    let results: Vec<_> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                s.spawn(|| {
+                    barrier.wait();
+                    encrypt(&service, &path, AES, b"", b"x")
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    cache::seam::PANIC_IN_REVEAL.store(false, Ordering::SeqCst);
+    assert!(results.iter().all(|r| *r == Err(status::INTERNAL_ERROR)), "{results:?}");
+
+    // Nothing was cached, and the claim holds no place (max_sessions = 1):
+    // the next call opens the session.
+    assert!(cache::cache().peek_for_tests("aead.test.panic", path.as_bytes()).is_none());
+    let value = encrypt(&service, &path, AES, b"", b"after").unwrap();
+    assert_eq!(decrypt(&service, &path, AES, b"", value.as_bytes()).unwrap(), b"after");
 }
 
 #[test]
@@ -856,6 +889,11 @@ fn secretmem_is_isolated_when_available_and_refused_when_not() {
         crate::secure_pages::test_seams::set_secretmem_unavailable(true);
         assert_eq!(encrypt(&service, &path, AES, b"", b"x"), Err(status::MEMORY_PROTECTION_FAILED));
         crate::secure_pages::test_seams::set_secretmem_unavailable(false);
+        let records = captured_containing("aead.test.secretmem");
+        assert!(
+            records.iter().any(|r| r.contains("op=hkdfguard_encrypt result=MEMORY_PROTECTION_FAILED(-118)")),
+            "a refused open is audited: {records:?}"
+        );
     }
     match encrypt(&service, &path, AES, b"", b"x") {
         Ok(_) => {

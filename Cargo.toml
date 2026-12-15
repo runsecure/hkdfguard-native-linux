@@ -34,6 +34,10 @@ aes-gcm = { version = "0.11", features = ["zeroize"] }
 # self-wiping scratch buffer before base64-encoding into it; nonces come
 # from getrandom.
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["zeroize"] }
+# Constant-time comparison of session keys and DEK commitments
+# (docs/specs/aead-sessions-v1.md §5.6, §7.3). Already in the tree: it is
+# what aes-gcm and chacha20poly1305 0.11 check their tags with. No features.
+ctutils = "0.4"
 # The OS CSPRNG, getrandom(2): salts, nonces and generated DEKs.
 getrandom = "0.4"
 zeroize = { version = "1", features = ["derive"] }

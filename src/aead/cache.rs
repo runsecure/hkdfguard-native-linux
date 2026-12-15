@@ -503,7 +503,12 @@ impl Cache {
             s.end_removed();
         }
 
+        // If the reveal unwinds (a panic, caught at the ABI as
+        // INTERNAL_ERROR), the claim must not outlive it: waiters would
+        // block forever and the pair could never be opened again (§5.2).
+        let claim = Claim { cache: self, map_key: key.bytes(), opening: &opening };
         let result = self.reveal_new(op, service, key.path(), key.bytes().into(), &settings, start).map(Arc::new);
+        std::mem::forget(claim); // returned normally: settled below
         {
             let mut entries = write(&self.entries);
             match &result {
@@ -531,9 +536,14 @@ impl Cache {
         let (payload, file_id) = read_key_file(op, &path)?;
 
         // Protected memory: the ordinary slab always (its header holds the
-        // process keys), the secretmem one when the policy asks.
-        let header = self.slab(false)?;
-        let slab = if settings.use_secretmem { self.slab(true)? } else { header };
+        // process keys), the secretmem one when the policy asks. A slab
+        // that can't be mapped as required is a failed open, audited as
+        // the lock failure below is.
+        let slab_for = |secretmem: bool| {
+            self.slab(secretmem).inspect_err(|&code| audit::operation_failed(op, &service, code))
+        };
+        let header = slab_for(false)?;
+        let slab = if settings.use_secretmem { slab_for(true)? } else { header };
         for s in [header, slab] {
             if !s.is_locked() {
                 if let Err(e) = s.lock() {
@@ -617,6 +627,28 @@ impl Cache {
     }
 }
 
+/// A pair claimed by [`Cache::open`] while its reveal runs. Dropped only
+/// if the reveal unwinds: it then releases the claim as a failed open
+/// does -- out of the map, every waiter given `INTERNAL_ERROR` -- so the
+/// next call tries again. Holds no lock while the reveal runs.
+struct Claim<'a> {
+    cache: &'a Cache,
+    map_key: &'a [u8],
+    opening: &'a Arc<Opening>,
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        {
+            let mut entries = write(&self.cache.entries);
+            if matches!(entries.get(self.map_key), Some(Entry::Opening(o)) if Arc::ptr_eq(o, self.opening)) {
+                entries.remove(self.map_key);
+            }
+        }
+        self.opening.finish(Err(status::INTERNAL_ERROR));
+    }
+}
+
 fn op_name(op: Op) -> &'static str {
     match op {
         Op::Encrypt => "hkdfguard_encrypt",
@@ -680,6 +712,10 @@ pub(crate) fn read_key_file(op: Op, path: &Path) -> Result<(crate::secure_file::
 pub(crate) fn reveal_into(slot: &Slot, region: usize, service: &str, payload: &[u8]) -> Result<(), c_int> {
     #[cfg(any(test, hkdfguard_test_paths))]
     seam::REVEALS.fetch_add(1, Ordering::SeqCst);
+    #[cfg(any(test, hkdfguard_test_paths))]
+    if seam::PANIC_IN_REVEAL.load(Ordering::SeqCst) {
+        panic!("test seam: a reveal panicked");
+    }
     // SAFETY: the scratch and the staging region are written only by the
     // one reveal running for this slot (the caller), and nothing reads
     // them meanwhile; the active region, which calls read, is the other.
@@ -707,6 +743,8 @@ pub(crate) mod seam {
     pub(crate) static REVEALS: AtomicUsize = AtomicUsize::new(0);
     /// Every reveal after this is set yields a different DEK.
     pub(crate) static SUBSTITUTE_DEK: AtomicBool = AtomicBool::new(false);
+    /// Every reveal after this is set panics.
+    pub(crate) static PANIC_IN_REVEAL: AtomicBool = AtomicBool::new(false);
 }
 
 #[cfg(test)]
