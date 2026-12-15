@@ -1160,7 +1160,8 @@ taken out of one -- with the [GitHub CLI](https://cli.github.com/):
 sha256sum --check --ignore-missing SHA256SUMS
 gh attestation verify hkdfguard_0.9.3-1_amd64.deb \
     --repo runsecure/hkdfguard-native-linux \
-    --signer-workflow runsecure/hkdfguard-native-linux/.github/workflows/release.yml
+    --signer-workflow runsecure/hkdfguard-native-linux/.github/workflows/release.yml \
+    --source-ref refs/tags/v0.9.3
 ```
 
 Without network access to GitHub, pass the bundle from the release:
@@ -1251,7 +1252,9 @@ the job fails unless the signature then verifies). To verify one:
 
 ```sh
 gh attestation verify oci://ghcr.io/runsecure/hkdfguard-overlay:0.9.3 \
-    --repo runsecure/hkdfguard-native-linux
+    --repo runsecure/hkdfguard-native-linux \
+    --signer-workflow runsecure/hkdfguard-native-linux/.github/workflows/release.yml \
+    --source-ref refs/tags/v0.9.3
 # or the cosign signature, with cosign 3.0+:
 cosign verify ghcr.io/runsecure/hkdfguard-overlay:0.9.3 \
     --certificate-oidc-issuer https://token.actions.githubusercontent.com \
@@ -1270,7 +1273,8 @@ copying it out, then verifies against its own bundle:
 lib=/usr/lib/x86_64-linux-gnu/libhkdfguard.so.1
 gh attestation verify "$lib" --bundle "$lib.sigstore.json" \
     --repo runsecure/hkdfguard-native-linux \
-    --signer-workflow runsecure/hkdfguard-native-linux/.github/workflows/release.yml
+    --signer-workflow runsecure/hkdfguard-native-linux/.github/workflows/release.yml \
+    --source-ref refs/tags/v0.9.3
 # or, with cosign 2.4+:
 cosign verify-blob-attestation --new-bundle-format --bundle "$lib.sigstore.json" \
     --certificate-oidc-issuer https://token.actions.githubusercontent.com \

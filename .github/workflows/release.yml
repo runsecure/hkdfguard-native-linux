@@ -10,7 +10,10 @@
 # Attestations are signed through the public-good Sigstore instance (this
 # repository is public) and recorded in its transparency log. Verify a
 # download with:
-#   gh attestation verify <file> --repo runsecure/hkdfguard-native-linux
+#   gh attestation verify <file> --repo runsecure/hkdfguard-native-linux \
+#     --signer-workflow runsecure/hkdfguard-native-linux/.github/workflows/release.yml \
+#     --source-ref refs/tags/v<version>
+# (--repo alone accepts an attestation from any workflow on any branch.)
 #
 # Two rules are enforced here rather than left to repository settings: a
 # tag is released only if its commit is on main (the `on-main` job), and an
@@ -97,7 +100,8 @@ jobs:
         run: |
           version=${GITHUB_REF_NAME#v}
           # The Sigstore bundle, for verifying without the GitHub API:
-          #   gh attestation verify <file> --bundle hkdfguard-<version>.sigstore.json --repo <owner>/<repo>
+          #   gh attestation verify <file> --bundle hkdfguard-<version>.sigstore.json --repo <owner>/<repo> \
+          #     --signer-workflow <owner>/<repo>/.github/workflows/release.yml --source-ref refs/tags/v<version>
           cp "$BUNDLE" "release/assets/hkdfguard-$version.sigstore.json"
           prerelease=()
           case "$version" in *-*) prerelease=(--prerelease) ;; esac

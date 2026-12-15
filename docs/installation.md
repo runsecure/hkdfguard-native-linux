@@ -47,7 +47,9 @@ sha256sum --check --ignore-missing SHA256SUMS
 # Needs the GitHub CLI (https://cli.github.com). Works on a tarball, or on a
 # .deb, .rpm or binary taken out of one.
 gh attestation verify hkdfguard-0.9.3-ubuntu24.04-amd64.tar.gz \
-    --repo runsecure/hkdfguard-native-linux
+    --repo runsecure/hkdfguard-native-linux \
+    --signer-workflow runsecure/hkdfguard-native-linux/.github/workflows/release.yml \
+    --source-ref refs/tags/v0.9.3
 ```
 
 Without network access to GitHub, add
@@ -256,7 +258,9 @@ Things to know:
 
   ```sh
   gh attestation verify oci://ghcr.io/runsecure/hkdfguard-overlay:0.9.3 \
-      --repo runsecure/hkdfguard-native-linux
+      --repo runsecure/hkdfguard-native-linux \
+      --signer-workflow runsecure/hkdfguard-native-linux/.github/workflows/release.yml \
+      --source-ref refs/tags/v0.9.3
   ```
 
   Each image is also signed with cosign. To check that signature with
@@ -285,7 +289,8 @@ Things to know:
   lib=/usr/lib/x86_64-linux-gnu/libhkdfguard.so.1
   gh attestation verify "$lib" --bundle "$lib.sigstore.json" \
       --repo runsecure/hkdfguard-native-linux \
-      --signer-workflow runsecure/hkdfguard-native-linux/.github/workflows/release.yml
+      --signer-workflow runsecure/hkdfguard-native-linux/.github/workflows/release.yml \
+      --source-ref refs/tags/v0.9.3
   ```
 
 ## Building from source
