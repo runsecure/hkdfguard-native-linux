@@ -25,7 +25,7 @@ mod tests;
 
 use crate::audit::{self, Op};
 use crate::error::status;
-use cache::{LookupKey, Session, Status};
+use cache::{CallerIdentity, LookupKey, Session, Status};
 use format::Algorithm;
 use keys::Consumed;
 use std::os::raw::{c_char, c_int};
@@ -57,7 +57,8 @@ unsafe fn input<'a>(ptr: *const u8, len: c_int) -> Option<&'a [u8]> {
 
 /// Finds or opens the session, then runs `f` with the key `algorithm`
 /// uses, under the session's read lock (§4.4 steps 5-6, and decrypt's
-/// 6-7). An ended session (idle, or its file replaced, since the lookup)
+/// 6-7). `key` names the caller's identity as well as the pair (§5.1),
+/// so the session found is never another identity's. An ended session (idle, or its file replaced, since the lookup)
 /// is looked up again.
 fn with_key<R>(
     op: Op,
@@ -146,7 +147,12 @@ pub(crate) fn encrypt_impl(
         unsafe { *out_len = needed as c_int };
         return status::BUFFER_TOO_SMALL;
     }
-    let key = LookupKey::new(service, path);
+    // The session is the caller identity's own (§5.1).
+    let identity = match CallerIdentity::current() {
+        Ok(id) => id,
+        Err(code) => return fail(code),
+    };
+    let key = LookupKey::new(&identity, service, path);
     // SAFETY: `out` is non-NULL (cap > 0) and writable for `cap` bytes.
     let out_slice = unsafe { std::slice::from_raw_parts_mut(out, cap) };
 
@@ -239,7 +245,11 @@ pub(crate) fn decrypt_impl(
         unsafe { *out_len = needed as c_int };
         return status::BUFFER_TOO_SMALL;
     }
-    let key = LookupKey::new(service, path);
+    let identity = match CallerIdentity::current() {
+        Ok(id) => id,
+        Err(code) => return fail(code),
+    };
+    let key = LookupKey::new(&identity, service, path);
     let out_slice: &mut [u8] = if cap == 0 {
         &mut []
     } else {

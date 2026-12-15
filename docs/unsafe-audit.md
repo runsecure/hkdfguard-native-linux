@@ -262,6 +262,15 @@ of 192 bytes, block 0 a header, each other block one session's slot.
   and the staging region (see the slab rules above for why nothing else
   holds a reference to them); the refresher's comparison of the fresh DEK
   with the active one reads both under the key lock held for writing.
+- **The caller's identity** (`CallerIdentity::current`, ADR-0003 decision
+  9). `geteuid` and `getegid` take nothing. `getgroups` is given a
+  length and a pointer to a buffer of exactly that many `u32`s: first
+  the struct's 64-entry inline array, then, if the kernel answers
+  `EINVAL` (more groups than that), a `Vec` sized by a `getgroups(0,
+  NULL)` count. A count that grew in between gives `EINVAL` again and
+  the loop resizes and retries; any other error is `INTERNAL_ERROR`.
+  Only the returned count is read, once known non-negative; the kernel
+  never returns more entries than the length it was given.
 
 **Elsewhere.** `clock_gettime` (`src/aead/clock.rs`) writes one local
 `timespec`. The CLI's `decrypt` calls `isatty(STDOUT_FILENO)`, which
@@ -275,6 +284,17 @@ code: they write into `&mut` slices that point into the slab.
 a stack the parent allocates and keeps alive until the child has exited;
 each runs serially, and the child reports through `_exit`. The smaps
 tests read `/proc/self/smaps` with ordinary file I/O.
+`tests/aead_identity.rs` runs as root in its own process, one thread
+(`--test-threads=1`), and changes credentials with `setgroups`,
+`setresgid` and `setresuid`, passing integers and a pointer to a live
+local slice with its own length; it checks each return value and
+switches back before it ends. `tests/aead_unload.rs` `dlopen`s the
+built `libhkdfguard.so` through a NUL-terminated local path, checks the
+handle and the `dlsym` result for null before `transmute`ing the symbol
+to the `hkdfguard_encrypt` signature the header declares, and calls it
+only with live local buffers. After `dlclose` it calls the function
+again only through a fresh `dlopen(RTLD_NOLOAD)` handle, never through
+the old pointer.
 
 ### Calls with no preconditions
 

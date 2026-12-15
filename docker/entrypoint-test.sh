@@ -38,6 +38,15 @@ KEYS=$(as_ci mktemp -d /work/keys.XXXXXX)
 section "cargo build (default features: external-secret, ephemeral)"
 as_ci cargo build
 
+# ADR-0003 decision 10 (spec §5.10): dlclose must never unmap the library
+# once its session threads run. The shipped-binary check reads the flag
+# with od alone (the smoke test's images have no binutils); readelf, here,
+# confirms that reading.
+section "the shared library is linked with -z nodelete"
+packaging/check-shipped-binary.sh target/debug/libhkdfguard.so
+readelf -d target/debug/libhkdfguard.so | grep -E 'FLAGS_1.*NODELETE' \
+    || { echo "readelf finds no DF_1_NODELETE, though the shipped-binary check passed" >&2; exit 1; }
+
 section "cargo test (default features, as ci; tests that need their own policy are ignored without --cfg hkdfguard_test_paths)"
 as_ci cargo test
 
@@ -112,7 +121,27 @@ chown -R ci:ci "$HARNESS"
 export HKDFGUARD_POLICY_FILE="$HARNESS/policy.toml"
 
 section "cargo test --features tpm2 (test build: unit tests, plus the CLI and integration tests that need their own policy)"
+# `cargo test` does not leave libhkdfguard.so in $TEST_BIN; tests/aead_unload.rs
+# dlopens it from there, so build it first with the same flags.
+test_cargo build --features tpm2 --lib
 test_cargo test --features tpm2
+
+# ADR-0003 decision 9 (spec §5.1, §11.2 "Caller identity"): the one test
+# that must run as root, to change credentials for real. Built as ci like
+# every other test, then run as root, in a root-owned directory (a ci-owned
+# one is not trusted by root). It drops to ci and back by setresuid, keeping
+# the saved uid 0; HKDFGUARD_REQUIRE_ROOT_TESTS makes it fail, not skip, if
+# it isn't root.
+section "caller identity: a session opened as root is never another identity's, and stops when credentials change (as root)"
+test_cargo test --features tpm2 --test aead_identity --no-run
+IDENTITY_TEST=$(find "$TEST_BIN/deps" -maxdepth 1 -type f -executable -name 'aead_identity-*' -printf '%T@ %p\n' \
+    | sort -n | tail -n 1 | cut -d' ' -f2)
+[ -n "$IDENTITY_TEST" ] || { echo "the aead_identity test binary was not built" >&2; exit 1; }
+IDENTITY_TMP=$(mktemp -d /hkdfguard-identity.XXXXXX)
+HKDFGUARD_TEST_TMPDIR="$IDENTITY_TMP" HKDFGUARD_REQUIRE_ROOT_TESTS=1 \
+    HKDFGUARD_TEST_DROP_UID="$(id -u ci)" HKDFGUARD_TEST_DROP_GID="$(id -g ci)" \
+    "$IDENTITY_TEST" --test-threads=1
+rm -rf "$IDENTITY_TMP"
 
 section "cargo test --features tpm2 -- --ignored (against swtpm)"
 test_cargo test --features tpm2 -- --ignored --test-threads=1

@@ -716,8 +716,20 @@ int hkdfguard_open_secret_file(
  *   - a session unused for idle_seconds (default 900) is wiped; the next
  *     call reveals it again;
  *   - a process holds at most max_sessions (default 8) of them.
- * A session is identified by the service and the path exactly as passed:
- * two spellings of one file are two sessions, so use one spelling.
+ * A session is identified by the caller's identity (effective uid, effective
+ * gid and supplementary groups), the service and the path exactly as passed:
+ * two spellings of one file are two sessions, so use one spelling. A call
+ * made under other credentials never uses another identity's session: it
+ * opens its own, with every check made for it. The refresher runs with the
+ * process's credentials, so after a process changes them, the sessions it
+ * opened before stop refreshing and are suspended within
+ * refresh_seconds * (max_refresh_failures + 1). Per-thread credential
+ * changes made with raw system calls (setfsuid, a per-thread setresuid)
+ * are not supported with these calls.
+ *
+ * Once a process has encrypted or decrypted, the library's own threads run
+ * its code, so the library is linked with -z nodelete: dlclose never
+ * unmaps it.
  *
  * Values are bare base64 (the standard alphabet, padded, as .NET's
  * Convert.ToBase64String writes it) of nonce(12) | ciphertext | tag(16),

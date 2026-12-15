@@ -239,9 +239,27 @@ There is no handle and nothing to open or close. The first call for a
 would (the same provider walk, KEK fingerprint check and policy rules), and
 keeps it in protected memory: that is the pair's *session*. Later calls
 reuse it, reading no file and reaching no provider. A session is
-identified by the service (case-insensitively, as everywhere) and the path
-exactly as passed, so two spellings of one file are two sessions: use one
-spelling. Threads that make the first call at once wait for one reveal.
+identified by the caller's identity, the service (case-insensitively, as
+everywhere) and the path exactly as passed, so two spellings of one file
+are two sessions: use one spelling. Threads that make the first call at
+once wait for one reveal.
+
+**A session belongs to the identity that opened it**
+([ADR-0003](docs/adr/0003-native-aead-sessions.md) decision 9). Whether a
+key file is trusted and a KEK may be used depends on who is calling, so the
+identity is the effective uid, the effective gid and the supplementary
+groups, read on every call. A call under other credentials never uses
+another identity's session; it opens its own, with every check made for it,
+and counts against `max_sessions`. The refresher runs with the process's
+credentials: once they no longer match a session's identity, its refreshes
+fail without reading anything (event 2000, `result=KEK_ACCESS_DENIED`,
+`last_result=IDENTITY_CHANGED` in the 2009 that suspends it), so a daemon
+that drops privileges stops using the sessions it opened before within
+`refresh_seconds × (max_refresh_failures + 1)`. A process that switches its
+effective uid only briefly may see a refresh land in the switch and fail;
+it takes `max_refresh_failures` in a row to suspend. Per-thread credential
+changes made with raw system calls (`setfsuid`, a per-thread `setresuid`)
+are not supported with encrypt and decrypt.
 
 What keeps a cached key honest, all set in the policy's
 [`[session]`](#policy-file-reference) table:
@@ -275,7 +293,14 @@ What keeps a cached key honest, all set in the policy's
 
 Successful refreshes, idle evictions and session ends are not audited.
 Refresh failures are, once per attempt, as the failures of the calls they
-repeat (2003, 2004, 2005), with `op=session_refresh`.
+repeat (2000, 2003, 2004, 2005), with `op=session_refresh` and the
+session's identity as `session_euid` and `session_egid`: the refresher's
+own `uid` and `euid` are the process's.
+
+**The library is never unloaded.** Once a process encrypts or decrypts,
+the library's own threads run its code, so `libhkdfguard.so` is linked with
+`-z nodelete` ([ADR-0003](docs/adr/0003-native-aead-sessions.md) decision
+10): `dlclose`, or .NET's `NativeLibrary.Free`, leaves it mapped.
 
 **Encryption budget.** Both algorithms use random 96-bit nonces, so a key
 may encrypt at most 2^31 values per process (event 1011 at 2^28, then
@@ -1894,7 +1919,7 @@ src/
   aead/                     hkdfguard_encrypt / hkdfguard_decrypt (docs/specs/aead-sessions-v1.md)
     mod.rs                  The two calls, in the spec's check order
     format.rs               The value format: nonce | ciphertext | tag, strict base64; both ciphers
-    cache.rs                Implicit sessions: one per (service, key file), single-flight opens, fork
+    cache.rs                Implicit sessions: one per (caller identity, service, key file), single-flight opens, fork
     refresh.rs              The background refresher: re-reveal, suspend, resume
     slab.rs                 The session key slab: active and staging regions per session
     keys.rs                 DEK commitment and encryption budgets

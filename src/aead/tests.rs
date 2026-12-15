@@ -60,6 +60,7 @@ impl Drop for Env {
         refresh::seam::fail_with(0);
         cache::seam::SUBSTITUTE_DEK.store(false, Ordering::SeqCst);
         cache::seam::PANIC_IN_REVEAL.store(false, Ordering::SeqCst);
+        cache::seam::set_identity(None);
         keys::seam::set(None);
         crate::secure_pages::test_seams::set_mlock_fails(false);
         crate::secure_pages::test_seams::set_secretmem_unavailable(false);
@@ -542,6 +543,86 @@ fn key_file_refusals_carry_open_files_codes_and_audits() {
     let records = captured_containing("plain.key");
     assert!(records.iter().any(|r| r.contains("event=2006 op=hkdfguard_encrypt ")), "{records:?}");
     assert!(captured_containing("gw.key").iter().any(|r| r.contains("event=2003 op=hkdfguard_encrypt result=FILE_UNTRUSTED")));
+}
+
+#[test]
+#[serial]
+fn a_session_is_its_identitys_and_refreshes_only_while_the_process_runs_as_it() {
+    // (tests/aead_identity.rs does this with real credentials, as root.)
+    let e = env("refresh_seconds = 10\nmax_refresh_failures = 2\nidle_seconds = 3600\n");
+    let service = e.service("aead.test.identity");
+    let path = e.key_file(&service, &[30; 32], "identity.key");
+    let value = encrypt(&service, &path, AES, b"", b"mine").unwrap();
+    let me = session_of(&service, &path).identity.clone();
+    let other = cache::Identity { euid: me.euid + 1000, egid: me.egid + 1000, groups: vec![7, me.egid + 1000].into() };
+
+    // Another identity in the same process: never the first one's session.
+    // It opens its own, with every check run for it.
+    let opened = reveals();
+    cache::seam::set_identity(Some(other.clone()));
+    assert_eq!(decrypt(&service, &path, AES, b"", value.as_bytes()).unwrap(), b"mine");
+    assert_eq!(reveals(), opened + 1, "a reveal of its own");
+    assert_eq!(events("aead.test.identity", 1008).len(), 2);
+    let theirs = session_of(&service, &path);
+    cache::seam::set_identity(None);
+    let mine = session_of(&service, &path);
+    assert!(!std::sync::Arc::ptr_eq(&mine, &theirs));
+    assert_eq!((&mine.identity, &theirs.identity), (&me, &other));
+
+    // The process now runs as `other`: the first session's refreshes fail
+    // without reading anything, and it is suspended after F; the other
+    // identity's refresh as itself.
+    cache::seam::set_identity(Some(other.clone()));
+    let before = reads();
+    refresh_after(10);
+    refresh_after(10);
+    assert_eq!(reads() - before, 2, "only the matching identity's refreshes read the key file");
+    assert_eq!(mine.keys.read().unwrap().status, Status::Suspended);
+    assert_eq!(theirs.keys.read().unwrap().status, Status::Active);
+    let named = format!("session_euid={} session_egid={}", me.euid, me.egid);
+    let denied = events("aead.test.identity", 2000);
+    assert_eq!(denied.len(), 2, "each failed attempt is audited once: {denied:?}");
+    assert!(denied.iter().all(|r| r.contains("op=session_refresh result=KEK_ACCESS_DENIED(") && r.contains(&named)), "{denied:?}");
+    let suspended = events("aead.test.identity", 2009);
+    assert_eq!(suspended.len(), 1, "{suspended:?}");
+    assert!(suspended[0].contains("reason=refresh_failures failures=2 last_result=IDENTITY_CHANGED"), "{}", suspended[0]);
+    assert!(suspended[0].contains(&named), "{}", suspended[0]);
+
+    // Back as the first identity: suspended until a refresh, as itself,
+    // succeeds; then it resumes (1009).
+    cache::seam::set_identity(None);
+    assert_eq!(encrypt(&service, &path, AES, b"", b"x"), Err(status::SESSION_SUSPENDED));
+    refresh_after(10);
+    assert_eq!(decrypt(&service, &path, AES, b"", value.as_bytes()).unwrap(), b"mine");
+    assert_eq!(events("aead.test.identity", 1009).len(), 1);
+}
+
+#[test]
+#[serial] // the identity seam is process-wide
+fn identities_differ_by_each_part_and_read_sorted() {
+    let id = |euid, egid, groups: &[u32]| cache::Identity { euid, egid, groups: groups.into() };
+    let key = |i: &cache::Identity| {
+        cache::seam::set_identity(Some(i.clone()));
+        let c = cache::CallerIdentity::current().unwrap();
+        cache::seam::set_identity(None);
+        assert!(c.matches(i));
+        c
+    };
+    let a = key(&id(1, 1, &[1, 2]));
+    for other in [id(2, 1, &[1, 2]), id(1, 2, &[1, 2]), id(1, 1, &[1]), id(1, 1, &[1, 3])] {
+        assert!(!a.matches(&other), "{other:?}");
+    }
+    // The real identity reads, sorted and without duplicates.
+    let real = cache::CallerIdentity::current().unwrap();
+    // SAFETY: geteuid/getegid take no arguments and cannot fail.
+    let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    let mut groups = vec![0u32; 4096];
+    // SAFETY: `groups` is writable for its length.
+    let n = unsafe { libc::getgroups(groups.len() as c_int, groups.as_mut_ptr()) };
+    groups.truncate(n as usize);
+    groups.sort_unstable();
+    groups.dedup();
+    assert!(real.matches(&id(euid, egid, &groups)));
 }
 
 // ---------------------------------------------------------------------

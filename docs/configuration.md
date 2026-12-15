@@ -933,7 +933,7 @@ interval.
 | `max_refresh_failures` | 3 | 0–100 | Refreshes that may fail in a row before the keys are wiped and calls return `HKDFGUARD_ERR_SESSION_SUSPENDED` (event 2009). A session also counts as suspended once its last successful reveal is older than `refresh_seconds × (max_refresh_failures + 1)`, however the refresher is doing. `0` keeps the keys however many refreshes fail. |
 | `allow_fail_open` | false | bool | Must be `true` for `max_refresh_failures = 0`: fail-open has to be asked for twice. Every session then opened writes event 1010. |
 | `idle_seconds` | 900 | 1–86400 | A session unused this long is wiped; the next call reveals it again (one provider round trip). |
-| `max_sessions` | 8 | 1–64 | Most key files with a session in one process. A process normally uses a few. Lowering it ends no open session; new ones are refused (`HKDFGUARD_ERR_SESSION_LIMIT_REACHED`) until enough end. |
+| `max_sessions` | 8 | 1–64 | Most key files with a session in one process, counted per caller identity: a process that changes its credentials holds one session per identity for each key file. A process normally uses a few. Lowering it ends no open session; new ones are refused (`HKDFGUARD_ERR_SESSION_LIMIT_REACHED`) until enough end. |
 | `require_locked_memory` | true | bool | Refuse to open a session whose keys can't be locked in RAM (`HKDFGUARD_ERR_MEMORY_PROTECTION_FAILED`). `false` opens it unlocked and writes event 1012 once per process. |
 | `use_secretmem` | false | bool | Keep the keys in `memfd_secret(2)` memory, unmapped from the kernel's direct map; refuse to open a session if it isn't available. It prevents hibernation while mapped, and kernels before 6.5 need the `secretmem.enable` boot parameter. |
 

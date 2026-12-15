@@ -7,7 +7,7 @@
 //! The scheduler also ends idle sessions. Correctness never depends on it
 //! running on time: every call checks hard expiry and idleness itself.
 
-use super::cache::{self, Cache, Session, Status, RESULT_DEK_MISMATCH, RESULT_TIMEOUT};
+use super::cache::{self, Cache, Session, Status, RESULT_DEK_MISMATCH, RESULT_IDENTITY_CHANGED, RESULT_TIMEOUT};
 use super::clock::{self, NS_PER_SEC};
 use crate::audit::{self, Op};
 use crate::error::status;
@@ -122,10 +122,31 @@ enum Outcome {
     Failed(c_int),
 }
 
-/// One refresh attempt (§5.4 step 2), on its own thread.
+/// One refresh attempt (§5.4 step 2), on its own thread. Every record it
+/// writes names the session's identity.
 fn attempt(cache: &'static Cache, s: Arc<Session>, start: u64) {
+    s.clone().audit_as(|| attempt_as_session(cache, s, start));
+}
+
+fn attempt_as_session(cache: &'static Cache, s: Arc<Session>, start: u64) {
     let (settings, outcome) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         seam::maybe_hang();
+        // The attempt runs with the process's credentials, so it re-checks
+        // the session only while they are the session's own (§5.1, §5.4):
+        // otherwise it fails before reading the file or reaching a
+        // provider, and a process that changed credentials stops using
+        // the sessions it opened before within R x (F + 1).
+        if !cache::process_runs_as(&s.identity) {
+            log::error!(
+                "hkdfguard: session refresh for service \"{}\" skipped: the process no longer runs as the identity that \
+                 opened the session (euid {}, egid {})",
+                s.service,
+                s.identity.euid,
+                s.identity.egid
+            );
+            audit::operation_failed(Op::SessionRefresh, &s.service, status::KEK_ACCESS_DENIED);
+            return (None, Outcome::Failed(RESULT_IDENTITY_CHANGED));
+        }
         let _policy = policy::snapshot_for_call();
         match policy::session_settings() {
             Err(e) => {

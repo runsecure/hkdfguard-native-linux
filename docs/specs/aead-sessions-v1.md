@@ -1,6 +1,6 @@
 # Specification: native encrypt and decrypt with implicit key-file sessions, version 1
 
-**Status:** Draft for implementation · **Date:** 2026-12-14
+**Status:** Draft for implementation · **Date:** 2026-12-14, revised 2026-12-14 (caller identity, unloading, Windows details)
 **Decision record:** [ADR-0003](../adr/0003-native-aead-sessions.md)
 **Applies to:** hkdfguard-native-linux (reference), hkdfguard-native-mac, hkdfguard-native-windows
 **Canonical copy:** `hkdfguard-native-linux/docs/specs/aead-sessions-v1.md`. The Mac and Windows
@@ -58,7 +58,7 @@ match your implementation.
 |---|---|
 | DEK | The 32-byte data encryption key in a key file, revealed as `hkdfguard_unwrap_dek` reveals it. |
 | Key file | A file holding one wrapped DEK, as `hkdfguard wrap` writes and `hkdfguard_open_file` reads. |
-| Session | The library's private state for one (service, key file path) pair: the DEK and the ChaCha20-Poly1305 key in protected memory, plus the refresh schedule. Never visible to callers. |
+| Session | The library's private state for one (caller identity, service, key file path) triple (§5.1): the DEK and the ChaCha20-Poly1305 key in protected memory, plus the refresh schedule. Never visible to callers. |
 | Value | The output of `hkdfguard_encrypt` and the input of `hkdfguard_decrypt`: standard base64 text (§3.4). |
 | Reveal | A successful read of the key file and unwrap of its DEK. |
 | Refresh | A later reveal for the same session, to re-check the key file and the KEK. |
@@ -339,6 +339,13 @@ Both algorithms are REQUIRED everywhere. If a Windows host's CNG fails to open t
 ChaCha20-Poly1305 provider, that host is outside the support matrix: calls naming it
 return `ALGORITHM_UNSUPPORTED`, and the test suite treats that as a failure, not a skip.
 
+Windows 10 22H2 (build 19045) and Windows 10 Enterprise LTSC 2021 (build 19044) are
+expected to lack the CNG ChaCha20-Poly1305 provider, so encrypt and decrypt support
+Windows 11 and Windows Server 2022 and later only. The Windows agent MUST confirm this on a
+Windows 10 host (or record why it could not) and state the support matrix in the README.
+Windows 10 is outside that matrix for both algorithms: AES-256-GCM calls are not refused
+there, but they are neither tested nor supported.
+
 In Windows isolated mode (§7.5) the ciphers run inside a VBS enclave, using the subset of
 bcrypt available there. If that subset lacks an algorithm, calls naming it return
 `ALGORITHM_UNSUPPORTED` while the mode is on. The Windows agent records the actual enclave
@@ -355,8 +362,10 @@ CNG `BCRYPT_HMAC_SHA256_ALG_HANDLE`.
 
 ### 5.1 Identity
 
-A session is identified by the pair **(normalized service, key file path)**:
+A session is identified by the triple **(caller identity, normalized service, key file
+path)**:
 
+- the caller identity, below;
 - the service as `cstr_to_service` (or the platform's equivalent) normalizes it;
 - the path **exactly as passed**, byte for byte, with no canonicalization.
 
@@ -365,9 +374,24 @@ relative and an absolute path, a symlink) are two sessions, each counted against
 `max_sessions`, so callers SHOULD use one spelling. The same path under two services is
 two sessions; the wrong service simply fails to unwrap.
 
+**Caller identity** (ADR-0003 decision 9). Every check a reveal makes (key-file trust, KEK
+access, group rules) depends on who is calling, so a session is never shared across
+identities. A call from an identity that has no session for the (service, path) pair opens its own, with
+every check run for that identity. The identity is read on every call; it is not secret
+and is not stored in protected memory.
+
+| Platform | Identity | Notes |
+|---|---|---|
+| Linux | `(euid, egid, supplementary groups)`, the groups sorted, from `geteuid`, `getegid`, `getgroups` | Per-thread credential changes made with raw system calls (`setfsuid`, a per-thread `setresuid`) are not supported with encrypt and decrypt; the README says so. |
+| macOS | `(euid, egid)` | The keychain's access control follows the process's code identity, not the uid; the agent confirms that nothing else applies. |
+| Windows | The thread's effective token (the impersonation token if there is one, else the process token): its logon session (`TOKEN_STATISTICS.AuthenticationId`), user SID, integrity level, and whether it is restricted (`IsTokenRestricted`) or an AppContainer token (`TokenIsAppContainer`) | So a service impersonating its clients holds one session per client. Two tokens that differ only in ways this tuple can't see share a session; the agent confirms that each element above changes for the token variants the README names (elevated and filtered admin tokens, restricted tokens, AppContainers, other users). |
+
+A call whose identity can't be read (Windows: `OpenThreadToken` fails with anything but
+`ERROR_NO_TOKEN`) returns `INTERNAL_ERROR` and opens nothing.
+
 ### 5.2 Find or open
 
-A call looks up its pair:
+A call looks up its (identity, service, path) triple:
 
 1. **Found and usable** (ACTIVE): use it, and record the call time as its `last_used`.
 2. **Found but suspended**: `SESSION_SUSPENDED`. The call does not try a reveal itself;
@@ -386,12 +410,22 @@ A call looks up its pair:
       unchanged, and the staging region is wiped.
    6. Derive `K_chacha` (§3.2) into the slot. The DEK stays in the slot for the life of
       the session: it is the AES-256-GCM key.
-   7. Store the payload bytes, and (Linux, macOS) the file's device and inode, for change
-      detection (§5.4). They are not secret, but they are wiped when the session ends.
-   8. Register the session, schedule its first refresh at `now + R`, write audit event
+   7. Store the payload bytes and the file's identity, for change detection (§5.4): on
+      Linux and macOS its device and inode; on Windows its volume serial number and
+      128-bit file ID (`GetFileInformationByHandleEx(FileIdInfo)`, `FILE_ID_INFO`), read
+      from the handle the payload was read through. They are not secret, but they are
+      wiped when the session ends.
+   8. Store the caller identity (§5.1). On Windows, also keep a duplicate of the thread's
+      effective token (`DuplicateTokenEx`, `SecurityImpersonation`, `TokenImpersonation`)
+      for the refresher. If it can't be duplicated at impersonation level (for example a
+      client that allowed only identification), the open fails with `KEK_ACCESS_DENIED`,
+      since no refresh could ever re-check that identity. The handle is closed when the
+      session ends.
+   9. On Windows, pin the DLL the first time any session opens in the process (§5.10).
+   10. Register the session, schedule its first refresh at `now + R`, write audit event
       1008 (plus 1010 if F = 0), and carry on with the call.
 
-**Concurrent first use.** If several threads call with the same new pair at once, exactly
+**Concurrent first use.** If several threads call with the same new triple at once, exactly
 one opens the session; the others wait for it and use the result. If the open fails,
 each waiting call returns the same error, and nothing is cached: the next call tries again.
 
@@ -427,12 +461,24 @@ Each session has these fields:
    - **If an attempt is still in flight:** it counts as a failure (`consecutive_failures
      += 1`, apply step 4). Set `next_due += R`. Do **not** start another attempt.
    - **Otherwise:** start an attempt on a worker, never on the scheduler itself. The
-     deadline is `start + R`. Set `next_due = start + R`. The attempt:
+     deadline is `start + R`. Set `next_due = start + R`. The attempt runs as the
+     session's identity (§5.1):
+     - Windows: the worker impersonates the session's duplicated token
+       (`SetThreadToken`) for the whole attempt, and reverts (`RevertToSelf`) before it
+       returns to the pool, on every path. Failing to impersonate is a failed attempt
+       (`KEK_ACCESS_DENIED`).
+     - Linux and macOS: the worker runs with the process's credentials. If they differ
+       from the session's identity, the attempt fails with `KEK_ACCESS_DENIED` and
+       `last_result` `IDENTITY_CHANGED` (§10), without reading the file or reaching a
+       provider. A process that has dropped privileges therefore stops using the sessions
+       it opened before the drop within R × (F + 1).
+
+     The attempt then:
      1. reads the policy, and takes R, F and I from it for this session from now on. An
         unusable policy is a failed attempt (`POLICY_INVALID`);
      2. re-reads the key file with `hkdfguard_open_file`'s checks. Any refusal (gone,
         unreadable, untrusted) is a failed attempt with that code;
-     3. if the payload bytes, or the file's device or inode, differ from the stored ones,
+     3. if the payload bytes, or the file's identity (§5.2 step 3.7), differ from the stored ones,
         **ends the session** (§5.5): the key file now holds a different DEK, or a
         different file is at the path. Nothing is revealed. The next call opens a new
         session from the new file and writes a new 1008;
@@ -522,10 +568,22 @@ test builds (§11.3).
 |---|---|---|
 | Linux | One thread, `hkdfguard-refresh`, started lazily by the first session in a process (and again in a forked child, §6.3). It sleeps on a condition variable until the earliest `next_due` or idle deadline. | A short-lived `std::thread` per attempt (at most one in flight per session). |
 | macOS | One `DispatchSourceTimer` per session, on a private serial queue. | `DispatchQueue.global(qos: .utility)` |
-| Windows | One threadpool timer per session (`CreateThreadpoolTimer`), environment bound with `SetThreadpoolCallbackLibrary` to the DLL so it can't unload mid-callback. | `TrySubmitThreadpoolCallback` / threadpool work. Ending a session uses `SetThreadpoolTimer(NULL)` then `WaitForThreadpoolTimerCallbacks(timer, TRUE)`, never from inside a callback. |
+| Windows | One threadpool timer per session (`CreateThreadpoolTimer`), environment bound with `SetThreadpoolCallbackLibrary` to the DLL. That protects a callback already running; the pin of §5.10 protects pending timers. | `TrySubmitThreadpoolCallback` / threadpool work, impersonating the session's token (§5.4). Ending a session uses `SetThreadpoolTimer(NULL)` then `WaitForThreadpoolTimerCallbacks(timer, TRUE)`, never from inside a callback. |
 
 The scheduler never calls a provider or reads a file, so one slow TPM, HSM, keychain or
 filesystem stalls only its own session's attempt.
+
+### 5.10 Unloading (ADR-0003 decision 10)
+
+Refresher work runs library code on threads the caller doesn't own, so the library MUST
+NOT be unmapped while any can be pending. Nothing waits for that work in a
+`DllMain`/destructor (on Windows, waiting under the loader lock can deadlock).
+
+| Platform | Mechanism |
+|---|---|
+| Linux | The shared object is linked with `-z nodelete` (`cargo:rustc-cdylib-link-arg=-Wl,-z,nodelete`), so `dlclose` never unmaps it. A build check verifies the `DF_1_NODELETE` flag in the shipped `.so`. |
+| macOS | A dylib containing Swift code is not unloaded by `dlclose`. The agent confirms this with a test and, if it doesn't hold, pins the image (`dlopen` of itself with `RTLD_NODELETE`) when the first session opens. |
+| Windows | When the first session opens, `GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS \| GET_MODULE_HANDLE_EX_FLAG_PIN, …)` on an address in the DLL. From then on `FreeLibrary` never unloads it. A process that never opens a session can still unload the DLL as today. If pinning fails, the open fails with `INTERNAL_ERROR`. |
 
 ---
 
@@ -533,10 +591,11 @@ filesystem stalls only its own session's attempt.
 
 ### 6.1 The session cache
 
-- The cache maps (service, path) to a session. It is private to the library; nothing
-  about it crosses the ABI.
-- A lookup is a hash of the two strings. It MUST NOT allocate on the hit path where the
-  platform allows it, and MUST NOT hold a process-wide lock across a cipher operation.
+- The cache maps (caller identity, service, path) to a session (§5.1). It is private to
+  the library; nothing about it crosses the ABI.
+- A lookup is a hash of the identity and the two strings. It MUST NOT allocate on the hit
+  path where the platform allows it, and MUST NOT hold a process-wide lock across a cipher
+  operation.
 
 ### 6.2 Thread safety
 
@@ -552,6 +611,13 @@ filesystem stalls only its own session's attempt.
   pooled (as .NET's `AesGcmCryptoSession` pools `AesGcm`), unless the agent cites
   Microsoft documentation that concurrent `BCryptEncrypt`/`BCryptDecrypt` on one
   authenticated-mode key handle is safe.
+- **Windows pool bounds.** Each pooled handle's key object (`pbKeyObject`) is key material
+  and lives in locked memory (§7.1), so the pool is bounded: at most 4 handles per
+  algorithm per session, created lazily. A call that finds none free waits for one; it
+  never creates a key object in ordinary memory. Both regions of a refresh (§7.4) need
+  their own key objects, so a refresh creates the new pool in staging before the swap.
+  The agent records `BCRYPT_OBJECT_LENGTH` for each algorithm and the locked memory one
+  session needs at the bound (§7.2).
 
 ### 6.3 Fork (Linux, macOS)
 
@@ -608,6 +674,13 @@ filesystem stalls only its own session's attempt.
   written once per process.
 - A library MUST NOT raise the process's limits itself: no `setrlimit(RLIMIT_MEMLOCK)`,
   no `SetProcessWorkingSetSize`. That is the host's call; the docs say how.
+- **Windows sizing.** `VirtualLock` is limited by the process's minimum working set, which
+  by default is small, and CNG key objects (§6.2) make a Windows session much larger than
+  a Linux one. So on Windows the key-object area MAY grow in locked chunks as sessions
+  open, instead of being reserved at the 64-session ceiling; each chunk is locked when it
+  is allocated, and a chunk that can't be locked follows the `require_locked_memory` rule
+  above. `docs/admin-guide.md` gives the locked memory one session needs and how a host
+  raises its minimum working set for the `SessionMaxSessions` it sets.
 - What each session actually got is recorded in its event 1008 as `memory_protection`
   (§10), since there is no ABI call to ask.
 - Isolated memory is opt-in on both platforms that have it, because each has a cost:
@@ -634,7 +707,8 @@ made must be protected too. Each session's slot holds two key regions:
 - **active:** what encrypt and decrypt use;
 - **staging:** where every reveal, the first and each refresh, does all its work.
 
-Size the slab for two regions per session at the `max_sessions` ceiling (64).
+Size the slab for two regions per session at the `max_sessions` ceiling (64). (Windows
+key objects MAY instead grow in locked chunks: §7.2.)
 
 A reveal MUST:
 
@@ -676,7 +750,9 @@ Known ones to start from:
 | Linux, PKCS#11 | `C_Sign` output (`K_wrap`) in the cryptoki result `Vec` and the module's own buffers | Copy into staging and wipe the `Vec` immediately. The module is opaque. |
 | Linux, external-secret / ephemeral | HMAC inner and outer pad state on the stack | Already documented in `provider::software_prf`. |
 | macOS | ECDH / ML-KEM shared secret and the HKDF-derived wrapping key as CryptoKit `SymmetricKey`; `AES.GCM.open`'s returned `Data` | `SymmetricKey` can't be zeroed or placed. Copy the DEK out of the `Data` into staging and `secureZero` the `Data` at once (mind copy-on-write). |
-| Windows | Nothing expected: NCrypt/BCrypt key derivation and decryption write to caller-supplied buffers, and key objects take `pbKeyObject` | If any CNG call on the path allocates internally, list it. |
+| Windows, TPM (Platform Crypto Provider) | Version 2: the `NCryptSignHash` HMAC result (`K_wrap`). Version 1: the ECDH shared secret from `NCryptSecretAgreement` / `NCryptDeriveKey`. Both pass through the PCP KSP's and TBS's command and response buffers in this process before reaching the caller's buffer. | Opaque to HKDFGuard. Record what the agent can establish about their lifetime and wiping. |
+| Windows, Software KSP | The same values, computed in the key isolation service (LSA, `lsass.exe`) and returned over local RPC: the KSP's copy in `lsass`, and the RPC runtime's marshalling buffers in this process | Opaque to HKDFGuard. `lsass` is outside this process; record it as such. |
+| Windows, library-controlled state that MUST move into staging | The v1 HKDF's `BCryptCreateHash` hash objects (today `std::vector` on the heap in `src/ecdh_hkdf.cpp`), the shared secret and PRK buffers, the `K_wrap` output buffer, and the unwrap AES-GCM key object | Not uncontrolled: CNG accepts caller memory for all of them, so they are placed in staging. |
 | Windows, isolated mode | The DEK in the locked VTL0 staging region until it is passed into the enclave (§7.5) | Irreducible while the KEK is outside the enclave. |
 
 ### 7.5 Windows isolated mode: VBS enclave
@@ -783,14 +859,18 @@ the C function a call came through (`hkdfguard_encrypt`, `hkdfguard_decrypt`), o
 | 1010 | warning | Session opened fail-open (F = 0) | as 1008 |
 | 1011 | warning | A key reached its encryption warning threshold (2^28) | `service`, `key_file`, `algorithm`, `count`, `limit` |
 | 1012 | warning | Session key memory could not be locked and policy allowed it; once per process | `service`, `key_file`, `reason` (errno / GetLastError, symbolic) |
-| 2009 | error | Session suspended | `service`, `key_file`, `reason=refresh_failures\|expired`, `failures`, `last_result` (code name, or `TIMEOUT` for an attempt that outlived its deadline) |
+| 2009 | error | Session suspended | `service`, `key_file`, `reason=refresh_failures\|expired`, `failures`, `last_result` (code name, or `TIMEOUT` for an attempt that outlived its deadline, or `IDENTITY_CHANGED` for a Linux/macOS attempt whose process credentials no longer match the session's, §5.4) |
 | 2010 | error | A key reached its encryption limit; once per key per process | `service`, `key_file`, `algorithm`, `limit` |
 | 2011 | warning | Decrypt authentication failures, rate-limited | `service`, `key_file`, `algorithm`, `failures` (count since the last 2011 for this session). Written for the first failure in a session, then at most once per 60 s per session. |
 
 `algorithm` is written as `aesgcm256` or `chachapoly`.
 
-Refresh failures are audited with the existing failure events (2003, 2004, 2005) and
-`op=session_refresh`, at most once per attempt. Key-file refusals at open or refresh are
+Refresh failures are audited with the existing failure events (2000 for
+`KEK_ACCESS_DENIED`, including an `IDENTITY_CHANGED` attempt; 2003, 2004, 2005 for the
+rest) and `op=session_refresh`, at most once per attempt. They name the session's identity: on
+Windows the event's User field is the impersonated opener, as for any impersonating
+caller; on Linux and macOS the record adds `session_euid` and `session_egid`, since the
+refresher runs with the process's credentials. Key-file refusals at open or refresh are
 audited as `hkdfguard_open_file`'s are (2003 for `FILE_UNTRUSTED` and malformed files,
 2006 for a plaintext key). Successful refreshes, idle evictions and session ends are not
 audited. Caller mistakes (`INVALID_ARGUMENT`, `BUFFER_TOO_SMALL`, `INVALID_SERVICE_NAME`,
@@ -846,13 +926,37 @@ Load `docs/specs/aead-sessions-v1-vectors.json`. Its DEK is `00 01 … 1f`.
   NUL inside `value_len`, fails before any key file is read (use a path that doesn't
   exist and check that the code is still `CIPHERTEXT_MALFORMED`).
 - **Session identity and caching.**
-  - A second call with the same pair reads neither the file nor the provider (count both
+  - A second call with the same triple reads neither the file nor the provider (count both
     through seams).
   - The same file under two path spellings opens two sessions.
-  - 16 threads making their first call for one new pair at once cause exactly one open;
+  - 16 threads making their first call for one new triple at once cause exactly one open;
     a failing open makes all 16 return its error and caches nothing.
   - Key file errors (missing, untrusted owner, group-writable, plaintext key) give
     `hkdfguard_open_file`'s codes.
+- **Caller identity (§5.1).**
+  - Linux: a root test process opens a session, drops to another uid/gid
+    (`setresgid`/`setresuid`); its next call opens a new session (a new 1008), never the
+    root one, and the root session's next refresh fails with `IDENTITY_CHANGED` and
+    suspends after F attempts. Where the test can't run as root, an identity seam covers
+    the cache logic and the root test runs in the container job.
+  - Windows: a session opened under the process token is not used by a thread
+    impersonating a different identity (a restricted token from `CreateRestrictedToken`,
+    and a second local test account where CI has one); that thread opens its own. A
+    refresh for the impersonated session runs as it: removing that account's KEK access
+    (test policy override) suspends its session but not the process token's.
+  - Windows: an identification-level impersonation token makes the open fail with
+    `KEK_ACCESS_DENIED` and caches nothing.
+  - Windows: every refresh worker has reverted to the process token when it returns to
+    the pool (check the thread token in a pool callback queued afterwards).
+- **Unloading (§5.10).**
+  - Linux: a build check confirms `DF_1_NODELETE` in the `.so`; a test `dlopen`s it,
+    encrypts, `dlclose`s, waits past R, and the process neither crashes nor loses the
+    mapping (`dlopen(RTLD_NOLOAD)` still succeeds).
+  - Windows: `LoadLibrary`, encrypt, `FreeLibrary`, wait past R: no crash, and
+    `GetModuleHandleW` still finds the DLL. A process that only wraps and unwraps can
+    still unload it.
+- **Key file identity (Windows).** Replacing the key file with a byte-identical copy (a
+  new file ID) ends the session, as the new-inode case does on Linux.
 - **Limits.** Calls with `max_sessions` + 1 distinct key files → `SESSION_LIMIT_REACHED`.
   After the idle timeout the slot is free again.
 - **Idle eviction.** With the test clock: a session unused for I seconds is wiped
@@ -1037,6 +1141,13 @@ Resolved:
 - `max_sessions` defaults to 8, with a ceiling of 64 (§9).
 - Isolated memory exists where the OS offers it: Linux `memfd_secret`, Windows VBS
   enclaves (§7.5). macOS has no equivalent (§7.2).
+- Sessions belong to the caller identity that opened them, and refreshes re-check as that
+  identity (ADR-0003 decision 9, §5.1, §5.4).
+- The library pins itself against unloading once it has background work (ADR-0003
+  decision 10, §5.10).
+- Windows 10 is outside the support matrix for encrypt and decrypt, for both algorithms
+  (§4.6), pending the Windows agent's confirmation on a Windows 10 host that it lacks
+  ChaCha20-Poly1305.
 
 Still open:
 
@@ -1047,6 +1158,10 @@ Still open:
    (This is to be established by the Windows agent; see §4.6.)
 3. The defaults R = 60 s, F = 3 and I = 900 s are proposals. .NET has no default refresh
    interval; confirm these before release.
+4. A Windows service impersonating many clients needs one session per client (§5.1), and
+   `max_sessions` caps at 64. Is that ceiling enough for the impersonating deployments
+   the Windows README supports, or should the ceiling, or the default for such hosts,
+   change?
 
 ---
 

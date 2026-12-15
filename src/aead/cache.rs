@@ -41,11 +41,15 @@ use zeroize::Zeroizing;
 pub(crate) const RESULT_TIMEOUT: c_int = c_int::MIN;
 /// `last_result` for a refresh that revealed another DEK.
 pub(crate) const RESULT_DEK_MISMATCH: c_int = c_int::MIN + 1;
+/// `last_result` for a refresh attempt whose process credentials are no
+/// longer the session's identity (§5.4): failed as `KEK_ACCESS_DENIED`.
+pub(crate) const RESULT_IDENTITY_CHANGED: c_int = c_int::MIN + 2;
 
 pub(crate) fn result_name(code: c_int) -> &'static str {
     match code {
         RESULT_TIMEOUT => "TIMEOUT",
         RESULT_DEK_MISMATCH => "DEK_MISMATCH",
+        RESULT_IDENTITY_CHANGED => "IDENTITY_CHANGED",
         code => audit::result_name(code),
     }
 }
@@ -63,43 +67,187 @@ fn write<T>(l: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
 }
 
 // ---------------------------------------------------------------------
+// The caller's identity (spec §5.1, ADR-0003 decision 9).
+// ---------------------------------------------------------------------
+
+/// Supplementary groups read on the stack; more than this (rare) are read
+/// into a heap buffer instead.
+const INLINE_GROUPS: usize = 64;
+
+/// Who a session was opened for: every check a reveal makes (key-file
+/// trust, the KEK's provider rules, TPM authValue group access) depends on
+/// it, so a session is never used by another identity. Not secret.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Identity {
+    pub euid: u32,
+    pub egid: u32,
+    /// Sorted, without duplicates.
+    pub groups: Box<[u32]>,
+}
+
+/// The calling thread's identity, as read for one call: on the stack for
+/// up to [`INLINE_GROUPS`] groups, so a cache hit allocates nothing.
+pub(crate) struct CallerIdentity {
+    euid: u32,
+    egid: u32,
+    inline: [u32; INLINE_GROUPS],
+    heap: Vec<u32>, // used instead of `inline` when non-empty
+    count: usize,
+}
+
+impl CallerIdentity {
+    /// `(geteuid(), getegid(), getgroups())`, the groups sorted and
+    /// deduplicated. `INTERNAL_ERROR` if the groups can't be read.
+    pub(crate) fn current() -> Result<Self, c_int> {
+        #[cfg(any(test, hkdfguard_test_paths))]
+        if let Some(id) = seam::identity() {
+            return Ok(Self::of(&id));
+        }
+        // SAFETY: geteuid/getegid take no arguments and cannot fail.
+        let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        let mut id = CallerIdentity { euid, egid, inline: [0; INLINE_GROUPS], heap: Vec::new(), count: 0 };
+        // SAFETY: `inline` is writable for INLINE_GROUPS gid_t (u32) values.
+        let n = unsafe { libc::getgroups(INLINE_GROUPS as c_int, id.inline.as_mut_ptr()) };
+        if n >= 0 {
+            id.count = n as usize;
+        } else {
+            // More groups than fit inline (EINVAL); they may change between
+            // the size query and the read, so retry until a read fits.
+            loop {
+                // SAFETY: a size query: getgroups(0, NULL) writes nothing.
+                let want = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+                let want = usize::try_from(want).map_err(|_| status::INTERNAL_ERROR)?;
+                id.heap = vec![0; want.max(1)];
+                // SAFETY: `heap` is writable for its length in gid_t values.
+                let n = unsafe { libc::getgroups(id.heap.len() as c_int, id.heap.as_mut_ptr()) };
+                if n >= 0 {
+                    id.heap.truncate(n as usize);
+                    id.count = n as usize;
+                    break;
+                }
+                if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINVAL) {
+                    return Err(status::INTERNAL_ERROR);
+                }
+            }
+        }
+        let groups = if id.heap.is_empty() { &mut id.inline[..id.count] } else { &mut id.heap[..] };
+        groups.sort_unstable();
+        id.count = dedup_sorted(groups);
+        id.heap.truncate(id.count);
+        Ok(id)
+    }
+
+    fn groups(&self) -> &[u32] {
+        if self.heap.is_empty() {
+            &self.inline[..self.count]
+        } else {
+            &self.heap[..self.count]
+        }
+    }
+
+    pub(crate) fn matches(&self, id: &Identity) -> bool {
+        self.euid == id.euid && self.egid == id.egid && self.groups() == &id.groups[..]
+    }
+
+    #[cfg(any(test, hkdfguard_test_paths))]
+    fn of(id: &Identity) -> Self {
+        let mut c = CallerIdentity { euid: id.euid, egid: id.egid, inline: [0; INLINE_GROUPS], heap: Vec::new(), count: id.groups.len() };
+        if id.groups.len() <= INLINE_GROUPS {
+            c.inline[..id.groups.len()].copy_from_slice(&id.groups);
+        } else {
+            c.heap = id.groups.to_vec();
+        }
+        c
+    }
+}
+
+/// Moves the distinct values of a sorted slice to its front; returns how
+/// many there are.
+fn dedup_sorted(v: &mut [u32]) -> usize {
+    let mut kept = 0;
+    for i in 0..v.len() {
+        if kept == 0 || v[i] != v[kept - 1] {
+            v[kept] = v[i];
+            kept += 1;
+        }
+    }
+    kept
+}
+
+/// Whether the process's credentials still are `id`: a refresh attempt
+/// runs with them, so it may re-check the session only if they are (§5.4).
+/// An identity that can't be read is not a match.
+pub(crate) fn process_runs_as(id: &Identity) -> bool {
+    CallerIdentity::current().is_ok_and(|c| c.matches(id))
+}
+
+// ---------------------------------------------------------------------
 // The lookup key.
 // ---------------------------------------------------------------------
 
-const KEY_MAX: usize = crate::MAX_SERVICE_LEN + 1 + crate::MAX_PATH_BYTES;
+const IDENTITY_FIXED: usize = 12; // euid, egid, group count
+const KEY_INLINE: usize = IDENTITY_FIXED + 4 * INLINE_GROUPS + crate::MAX_SERVICE_LEN + 1 + crate::MAX_PATH_BYTES;
 
-/// `lowercase(service) || 0x00 || path`, on the stack. Neither part can
+/// `euid || egid || n || group[0..n] || lowercase(service) || 0x00 || path`
+/// (the integers 32-bit little-endian), on the stack unless the caller has
+/// more than [`INLINE_GROUPS`] groups. The identity has a fixed-size
+/// prefix that gives its length, and neither the service nor the path can
 /// hold a NUL, so the concatenation is unambiguous.
 pub(crate) struct LookupKey {
-    buf: [u8; KEY_MAX],
+    inline: [u8; KEY_INLINE],
+    heap: Vec<u8>, // used instead of `inline` when non-empty
     len: usize,
+    service_at: usize,
     service_len: usize,
 }
 
 impl LookupKey {
     /// `service` must already be valid (`cstr_service_bytes`), `path`
     /// non-empty and NUL-free (`cstr_path_bytes`).
-    pub(crate) fn new(service: &[u8], path: &[u8]) -> Self {
-        let mut key = LookupKey { buf: [0u8; KEY_MAX], len: 0, service_len: service.len() };
-        for (dst, src) in key.buf.iter_mut().zip(service) {
+    pub(crate) fn new(identity: &CallerIdentity, service: &[u8], path: &[u8]) -> Self {
+        let groups = identity.groups();
+        let service_at = IDENTITY_FIXED + 4 * groups.len();
+        let len = service_at + service.len() + 1 + path.len();
+        let mut key = LookupKey { inline: [0u8; KEY_INLINE], heap: Vec::new(), len, service_at, service_len: service.len() };
+        if len > KEY_INLINE {
+            key.heap = vec![0u8; len];
+        }
+        let buf = if key.heap.is_empty() { &mut key.inline[..len] } else { &mut key.heap[..] };
+        buf[0..4].copy_from_slice(&identity.euid.to_le_bytes());
+        buf[4..8].copy_from_slice(&identity.egid.to_le_bytes());
+        buf[8..12].copy_from_slice(&(groups.len() as u32).to_le_bytes());
+        for (i, g) in groups.iter().enumerate() {
+            buf[IDENTITY_FIXED + 4 * i..IDENTITY_FIXED + 4 * i + 4].copy_from_slice(&g.to_le_bytes());
+        }
+        for (dst, src) in buf[service_at..].iter_mut().zip(service) {
             *dst = src.to_ascii_lowercase();
         }
-        key.buf[service.len()] = 0;
-        key.buf[service.len() + 1..service.len() + 1 + path.len()].copy_from_slice(path);
-        key.len = service.len() + 1 + path.len();
+        buf[service_at + service.len()] = 0;
+        buf[service_at + service.len() + 1..].copy_from_slice(path);
         key
     }
 
     fn bytes(&self) -> &[u8] {
-        &self.buf[..self.len]
+        if self.heap.is_empty() {
+            &self.inline[..self.len]
+        } else {
+            &self.heap
+        }
+    }
+
+    fn identity(&self) -> Identity {
+        let b = self.bytes();
+        let word = |at: usize| u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
+        let n = (self.service_at - IDENTITY_FIXED) / 4;
+        Identity { euid: word(0), egid: word(4), groups: (0..n).map(|i| word(IDENTITY_FIXED + 4 * i)).collect() }
     }
 
     fn service(&self) -> String {
-        String::from_utf8_lossy(&self.buf[..self.service_len]).into_owned() // ASCII: validated
+        String::from_utf8_lossy(&self.bytes()[self.service_at..self.service_at + self.service_len]).into_owned() // ASCII: validated
     }
 
     fn path(&self) -> PathBuf {
-        PathBuf::from(std::ffi::OsStr::from_bytes(&self.buf[self.service_len + 1..self.len]))
+        PathBuf::from(std::ffi::OsStr::from_bytes(&self.bytes()[self.service_at + self.service_len + 1..]))
     }
 }
 
@@ -154,6 +302,8 @@ struct AuthAudit {
 }
 
 pub(crate) struct Session {
+    /// Who opened it (§5.1): its only user, and whom refreshes check for.
+    pub identity: Identity,
     pub service: String,
     pub path: PathBuf,
     map_key: Box<[u8]>,
@@ -211,14 +361,20 @@ impl Session {
         self.slot.wipe_region(k.active);
         k.status = Status::Suspended;
         drop(k);
-        audit::session_suspended(
+        self.audit_as(|| audit::session_suspended(
             op,
             &self.service,
             &self.path,
             audit::SuspendReason::Expired,
             self.failures.load(Ordering::Acquire),
             result_name(self.last_result.load(Ordering::Acquire)),
-        );
+        ));
+    }
+
+    /// Runs `f`, whose audit records are written on this session's behalf,
+    /// naming its identity (`session_euid`, `session_egid`; §10).
+    pub(crate) fn audit_as<R>(&self, f: impl FnOnce() -> R) -> R {
+        audit::with_session_identity(self.identity.euid, self.identity.egid, f)
     }
 
     /// A refresh failed with `code` (§5.4 steps 3-4): counted, and at F in
@@ -231,14 +387,16 @@ impl Session {
             self.slot.wipe_region(k.active);
             k.status = Status::Suspended;
             drop(k);
-            audit::session_suspended(
-                Op::SessionRefresh,
-                &self.service,
-                &self.path,
-                audit::SuspendReason::RefreshFailures,
-                failures,
-                result_name(code),
-            );
+            self.audit_as(|| {
+                audit::session_suspended(
+                    Op::SessionRefresh,
+                    &self.service,
+                    &self.path,
+                    audit::SuspendReason::RefreshFailures,
+                    failures,
+                    result_name(code),
+                )
+            });
         }
     }
 
@@ -507,7 +665,7 @@ impl Cache {
         // INTERNAL_ERROR), the claim must not outlive it: waiters would
         // block forever and the pair could never be opened again (§5.2).
         let claim = Claim { cache: self, map_key: key.bytes(), opening: &opening };
-        let result = self.reveal_new(op, service, key.path(), key.bytes().into(), &settings, start).map(Arc::new);
+        let result = self.reveal_new(op, key.identity(), service, key.path(), key.bytes().into(), &settings, start).map(Arc::new);
         std::mem::forget(claim); // returned normally: settled below
         {
             let mut entries = write(&self.entries);
@@ -524,9 +682,11 @@ impl Cache {
     }
 
     /// §5.2 steps 3-8 for a new session.
+    #[allow(clippy::too_many_arguments)]
     fn reveal_new(
         &'static self,
         op: Op,
+        identity: Identity,
         service: String,
         path: PathBuf,
         map_key: Box<[u8]>,
@@ -589,6 +749,7 @@ impl Cache {
             memory_protection,
         });
         Ok(Session {
+            identity,
             service,
             path,
             map_key,
@@ -745,6 +906,19 @@ pub(crate) mod seam {
     pub(crate) static SUBSTITUTE_DEK: AtomicBool = AtomicBool::new(false);
     /// Every reveal after this is set panics.
     pub(crate) static PANIC_IN_REVEAL: AtomicBool = AtomicBool::new(false);
+
+    /// The caller identity override (§11.2 "Caller identity", for tests
+    /// that can't change credentials): every call, and every refresh
+    /// attempt's check, sees this identity instead of the process's.
+    static IDENTITY: std::sync::Mutex<Option<super::Identity>> = std::sync::Mutex::new(None);
+
+    pub(crate) fn set_identity(id: Option<super::Identity>) {
+        *IDENTITY.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = id;
+    }
+
+    pub(super) fn identity() -> Option<super::Identity> {
+        IDENTITY.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
 }
 
 #[cfg(test)]
@@ -763,8 +937,10 @@ impl Cache {
     }
 
     /// The session for a pair, if open, without touching it.
+    /// (For the calling thread's identity, as a call would look it up.)
     pub(crate) fn peek_for_tests(&self, service: &str, path: &[u8]) -> Option<Arc<Session>> {
-        match read(&self.entries).get(LookupKey::new(service.as_bytes(), path).bytes()) {
+        let identity = CallerIdentity::current().expect("the caller's identity");
+        match read(&self.entries).get(LookupKey::new(&identity, service.as_bytes(), path).bytes()) {
             Some(Entry::Open(s)) => Some(s.clone()),
             _ => None,
         }

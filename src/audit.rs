@@ -668,9 +668,35 @@ fn emit_record(severity: Severity, event: u32, fields: &str, path: Option<&Path>
     emit_labelled(severity, event, fields, path.map(|p| ("path", p)), message);
 }
 
+thread_local! {
+    /// The identity of the encrypt/decrypt session this thread is writing
+    /// records for, if any: see [`with_session_identity`].
+    static SESSION_IDENTITY: std::cell::Cell<Option<(u32, u32)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f`, adding `session_euid` and `session_egid` to every record it
+/// writes on this thread (docs/specs/aead-sessions-v1.md §10). For records
+/// a session's refresher writes: it runs with the process's credentials,
+/// which `uid`/`euid` show, and those need not be the identity the session
+/// belongs to.
+pub(crate) fn with_session_identity<R>(euid: u32, egid: u32, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<(u32, u32)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SESSION_IDENTITY.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(SESSION_IDENTITY.with(|c| c.replace(Some((euid, egid)))));
+    f()
+}
+
 fn emit_labelled(severity: Severity, event: u32, fields: &str, path: Option<(&str, &Path)>, message: &str) {
     // SAFETY: getuid/geteuid take no arguments and cannot fail.
     let (uid, euid) = unsafe { (libc::getuid(), libc::geteuid()) };
+    let session = SESSION_IDENTITY
+        .with(std::cell::Cell::get)
+        .map(|(e, g)| format!(" session_euid={e} session_egid={g}"))
+        .unwrap_or_default();
     let exe = std::fs::read_link("/proc/self/exe")
         .map(|p| quote(p.as_os_str().as_bytes()))
         .unwrap_or_else(|_| "\"(unknown)\"".to_string());
@@ -688,7 +714,7 @@ fn emit_labelled(severity: Severity, event: u32, fields: &str, path: Option<(&st
         })
         .unwrap_or_default();
     let line = format!(
-        "event={event} {fields} uid={uid} euid={euid} pid={} exe={exe}{path} msg={}",
+        "event={event} {fields} uid={uid} euid={euid}{session} pid={} exe={exe}{path} msg={}",
         std::process::id(),
         quote(message.as_bytes())
     );

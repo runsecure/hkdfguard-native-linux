@@ -333,8 +333,8 @@ each one in full.
 ### Encrypt and decrypt
 
 `hkdfguard_encrypt` and `hkdfguard_decrypt` take the key file's path
-rather than a DEK. The first call for a (service, path) pair reads and
-unwraps the file and keeps the DEK in locked, dump-excluded memory; later
+rather than a DEK. The first call for a (service, path) pair, from a given
+caller identity (effective uid, gid and groups), reads and unwraps the file and keeps the DEK in locked, dump-excluded memory; later
 calls reuse it, refreshed in the background (the README's "Encrypt and
 decrypt" section has the full lifecycle, and
 [configuration.md](configuration.md#encrypt-and-decrypt-sessions) its
@@ -352,6 +352,13 @@ settings). Rules:
 - **On any failure but `BUFFER_TOO_SMALL`, `out` is zeroed** over its
   declared capacity, so a failed decrypt never leaves plaintext.
 - **Use one spelling of each path**: two spellings are two sessions.
+- **Sessions belong to the credentials that opened them.** After a
+  process changes its effective uid, gid or groups, its calls open new
+  sessions, and the old ones stop refreshing and are suspended. Don't
+  change credentials per thread with raw system calls while using these
+  calls.
+- **The library stays loaded** once a process encrypts or decrypts: it is
+  linked with `-z nodelete`, so `dlclose` doesn't unmap it.
 - **Run with enough `RLIMIT_MEMLOCK`** (24 KiB plus two pages for the
   library's keys, on top of anything else the process locks), or the first
   call fails with `HKDFGUARD_ERR_MEMORY_PROTECTION_FAILED`.

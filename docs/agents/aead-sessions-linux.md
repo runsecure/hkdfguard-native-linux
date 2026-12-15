@@ -95,7 +95,7 @@ changed. Check each piece against the spec before relying on it:
 | `src/reveal_probe.rs` | The test-only reveal-path probe (§11.3). |
 | `src/aead/mod.rs` | `encrypt_impl` / `decrypt_impl`: the normative check order of spec §4.4. |
 | `src/aead/format.rs` | §3: the ChaCha20-Poly1305 key, seal and open, base64, the test-only nonce seam. Pure functions. |
-| `src/aead/cache.rs` | The session cache: (service, path) → session, find-or-open with single-flight, idle eviction, fork reset. |
+| `src/aead/cache.rs` | The session cache: (caller identity, service, path) → session (spec §5.1), find-or-open with single-flight, idle eviction, fork reset. |
 | `src/aead/slab.rs` | Key slots (active and staging regions) in `SecurePages` chunks. |
 | `src/aead/keys.rs` | The commitment, the budget registry (§8). |
 | `src/aead/refresh.rs` | Scheduler thread, attempts, state machine (§5.4). |
@@ -195,6 +195,29 @@ Docs:
 
 - the README "Wrapping a key with the CLI" section, with a "Decrypting a value" subsection;
 - the man page installed through `debian/hkdfguard.manpages`.
+
+### 3c. Caller identity and unloading (spec revision of 2026-12-14)
+
+ADR-0003 decisions 9 and 10 were added after the first pass. Both are now implemented
+on Linux, as listed below. The identity code is in `CallerIdentity` and `LookupKey`
+(`src/aead/cache.rs`) and the refresh check in `src/aead/refresh.rs`. The unloading
+work is the `build.rs` link argument, the ELF check in `packaging/check-shipped-binary.sh`
+(run by `docker/entrypoint-test.sh`, cross-checked with `readelf`), and the tests
+`tests/aead_identity.rs` (root, in CI), `tests/aead_unload.rs` and the unit tests in
+`src/aead/tests.rs`:
+
+- **Caller identity (spec §5.1, §5.4).** `LookupKey` in `src/aead/cache.rs` holds only
+  the service and the path. Add the caller identity, `(geteuid(), getegid(), sorted
+  getgroups())`, read on every call and included in the key's bytes and hash. Store it in
+  the `Session`. In `refresh.rs`, an attempt first compares the process's credentials
+  with the session's; a mismatch is a failed attempt (`KEK_ACCESS_DENIED`, `last_result`
+  `IDENTITY_CHANGED`) that reads nothing. Add `session_euid` and `session_egid` to
+  `op=session_refresh` records. Keep the hit path allocation-free: read the groups into a
+  fixed-size stack array (fall back to a heap buffer only past `NGROUPS_MAX`).
+- **Unloading (spec §5.10).** Add `cargo:rustc-cdylib-link-arg=-Wl,-z,nodelete` to
+  `build.rs`, and a build or CI check that the shipped `.so` carries `DF_1_NODELETE`
+  (`readelf -d`).
+- The tests are in spec §11.2 under "Caller identity" and "Unloading".
 
 ### 4. Tests
 
