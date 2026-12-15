@@ -75,7 +75,6 @@ use crate::secure_pages::{MapError, Options, SecurePages}; // the protected page
 use std::collections::HashMap; // service name -> slot index
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock}; // guards the store so concurrent calls don't race
-use zeroize::Zeroizing;
 
 const KEY_LEN: usize = KEK_LEN; // one HMAC-SHA-256 key
 
@@ -231,9 +230,12 @@ impl KeyStore {
         self.pages[n / per_page].slot(n % per_page)
     }
 
-    fn load(&mut self, service: &str) -> Option<Zeroizing<[u8; KEY_LEN]>> {
+    fn load(&mut self, service: &str) -> Option<crate::provider::HeldKek> {
         let n = *self.index.get(service)?;
-        let key = Zeroizing::new(*self.slot(n));
+        // Copied straight into the allocation the handle will own, never
+        // through a value on the stack (see `HeldKek`).
+        let mut key = crate::provider::held_kek();
+        key.copy_from_slice(self.slot(n));
         // No generated key is all zeroes: this would be a page the kernel
         // wiped (`MADV_WIPEONFORK`) that `forget_if_forked` didn't catch.
         // It checks every page's marker first, so nothing should get here;
@@ -248,7 +250,7 @@ impl KeyStore {
     }
 
     /// Generates and stores a key for `service`, which has none yet.
-    fn create(&mut self, service: &str) -> Result<Zeroizing<[u8; KEY_LEN]>> {
+    fn create(&mut self, service: &str) -> Result<crate::provider::HeldKek> {
         // A key is only ever created in a hardened process.
         if crate::harden_process_impl(0) != crate::status::OK {
             return Err(Error::Provider(
@@ -270,7 +272,8 @@ impl KeyStore {
         let n = self.used;
         // Generated straight into its slot: no other copy is ever made.
         getrandom::fill(&mut self.slot(n)[..]).map_err(|_| Error::Provider("the OS random number generator failed".into()))?;
-        let key = Zeroizing::new(*self.slot(n));
+        let mut key = crate::provider::held_kek();
+        key.copy_from_slice(self.slot(n));
         self.used += 1;
         self.index.insert(service.to_string(), n);
         Ok(key)
@@ -335,7 +338,7 @@ impl Default for EphemeralProvider {
 // of the service's key (zeroed on drop) for the duration of one call.
 struct EphemeralHandle {
     key_id: Vec<u8>,                // diagnostic-only tag, embedded in the wrapped payload
-    key: Zeroizing<[u8; KEY_LEN]>, // the actual key material for this service
+    key: crate::provider::HeldKek, // the actual key material for this service
 }
 
 impl KekHandle for EphemeralHandle {
@@ -497,7 +500,7 @@ mod tests {
     fn store_with_key(service: &str) -> (KeyStore, [u8; KEY_LEN]) {
         let mut store = KeyStore::default();
         store.forget_if_forked();
-        let key = *store.create(service).unwrap();
+        let key = **store.create(service).unwrap();
         (store, key)
     }
 
@@ -506,7 +509,7 @@ mod tests {
         let service = "com.company.fork-test";
         let (mut store, parents_key) = store_with_key(service);
         store.forget_if_forked();
-        assert_eq!(*store.load(service).unwrap(), parents_key, "the owning process keeps its keys");
+        assert_eq!(**store.load(service).unwrap(), parents_key, "the owning process keeps its keys");
 
         // What a forked child sees: pages the kernel wiped, under an index
         // that still lists every service.
@@ -515,11 +518,11 @@ mod tests {
         assert!(store.load(service).is_none(), "a child must not have the parent's key, nor a zeroed one");
         assert!(store.index.is_empty() && store.pages.is_empty() && store.used == 0);
 
-        let childs_key = *store.create(service).unwrap();
+        let childs_key = **store.create(service).unwrap();
         assert_ne!(childs_key, parents_key);
         assert_ne!(childs_key, [0u8; KEY_LEN]);
         store.forget_if_forked();
-        assert_eq!(*store.load(service).unwrap(), childs_key, "the child keeps the key it created");
+        assert_eq!(**store.load(service).unwrap(), childs_key, "the child keeps the key it created");
     }
 
     // What MADV_WIPEONFORK does to a forked child's copy of every page.
@@ -556,7 +559,7 @@ mod tests {
         let (mut store, key) = store_with_key(service);
         store.owner += 1;
         store.forget_if_forked();
-        assert_eq!(*store.load(service).unwrap(), key);
+        assert_eq!(**store.load(service).unwrap(), key);
 
         // The same id with the pages wiped: a forked descendant given the
         // id its ancestor had. It has no keys.

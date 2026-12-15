@@ -60,6 +60,21 @@ pub const KEK_LEN: usize = 32;
 /// never returned across the FFI boundary.
 pub type PrfOutput = Zeroizing<[u8; 32]>;
 
+/// A KEK this process holds in software for one call (the external-secret
+/// and ephemeral providers): on the heap, at an address that never
+/// changes, zeroized before it is freed. Filled in place, and handed on by
+/// pointer -- never returned or moved by value, which would copy the key
+/// and leave the bytes it was copied from behind in a dead stack frame,
+/// where nothing wipes them.
+#[cfg(any(feature = "external-secret", feature = "ephemeral"))]
+pub(crate) type HeldKek = Box<Zeroizing<[u8; KEK_LEN]>>;
+
+/// An all-zero [`HeldKek`], for its one owner to fill.
+#[cfg(any(feature = "external-secret", feature = "ephemeral"))]
+pub(crate) fn held_kek() -> HeldKek {
+    Box::new(Zeroizing::new([0u8; KEK_LEN]))
+}
+
 /// A fresh random key of the size providers use, as an operator would
 /// provision an external secret.
 #[cfg(test)]

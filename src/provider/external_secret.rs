@@ -93,7 +93,6 @@ use crate::payload::FINGERPRINT_LEN;
 use crate::provider::{Backend, KekHandle, KekProvider, ProviderType, KEK_LEN}; // traits/types this module implements
 use crate::secure_file::{open_checked, FileRequirements, Owner, SecretBuffer, FORBID_GROUP_OTHER_ACCESS}; // descriptor-based trust checks and a self-wiping read buffer
 use std::fs::File;
-use zeroize::Zeroizing;
 use std::path::{Path, PathBuf}; // filesystem path types
 
 // Conventional mount points used by common secret-injection mechanisms,
@@ -159,7 +158,7 @@ impl Default for ExternalSecretProvider {
 // mounted secret file.
 struct ExternalSecretHandle {
     key_id: Vec<u8>,          // diagnostic-only tag embedded in the wrapped payload
-    key: Zeroizing<[u8; KEK_LEN]>, // the key loaded from the externally provisioned file
+    key: crate::provider::HeldKek, // the key loaded from the externally provisioned file
 }
 
 impl KekHandle for ExternalSecretHandle {
@@ -269,7 +268,7 @@ impl KekProvider for ExternalSecretProvider {
 /// (escapes the mount, wrong owner, too broad a mode, not a regular file),
 /// unreadable, or not exactly [`KEK_LEN`] bytes is an error, never "not
 /// provisioned".
-fn read_key(mount: &Path, service: &str, pins: &Pins) -> Result<Option<Zeroizing<[u8; KEK_LEN]>>> {
+fn read_key(mount: &Path, service: &str, pins: &Pins) -> Result<Option<crate::provider::HeldKek>> {
     let rejected = |e: std::io::Error| format!("external secret for this service rejected: {e}");
     // First under the rule every mount must meet, whatever the model:
     // nobody but root and this process's user could have written here.
@@ -503,7 +502,7 @@ fn check_reader_group(meta: &std::fs::Metadata) -> std::io::Result<()> {
 
 // Accepts exactly KEK_LEN raw bytes. Any other length is refused with a
 // hint at the usual cause, never trimmed or decoded into some other key.
-fn parse_secret_key(bytes: &[u8]) -> Result<Zeroizing<[u8; KEK_LEN]>> {
+fn parse_secret_key(bytes: &[u8]) -> Result<crate::provider::HeldKek> {
     if bytes.len() != KEK_LEN {
         return Err(Error::Provider(format!(
             "external secret is {} bytes; it must be exactly {KEK_LEN} raw random bytes (head -c {KEK_LEN} /dev/urandom), \
@@ -526,7 +525,10 @@ fn parse_secret_key(bytes: &[u8]) -> Result<Zeroizing<[u8; KEK_LEN]>> {
              base64 form of a shorter key. Provision raw random bytes (head -c {KEK_LEN} /dev/urandom)"
         )));
     }
-    let mut key = Zeroizing::new([0u8; KEK_LEN]);
+    // Copied once, straight into the allocation the handle will own (see
+    // `HeldKek`): returning the key by value would leave a copy of it on
+    // the stack.
+    let mut key = crate::provider::held_kek();
     key.copy_from_slice(bytes);
     Ok(key)
 }

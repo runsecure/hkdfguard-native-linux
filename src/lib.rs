@@ -1175,16 +1175,19 @@ fn unwrap_impl(
     let wrapped_slice = wrapped_copy.as_slice(); // the caller's buffer is not read again
 
     let _policy = policy::snapshot_for_call(); // one read of the policy file serves the whole call
-    let mut dek = match crypto::unwrap(&service_str, wrapped_slice) {
-        Ok(dek) => dek, // recovered plaintext DEK, in a self-zeroizing local
-        Err(e) => {
-            log::error!("hkdfguard: unwrap failed for service \"{service_str}\": {e}"); // log the reason, never the key material
-            zero_out_buffer();
-            let code = e.status_code();
-            audit::operation_failed(audit::Op::Unwrap, &service_str, code);
-            return code;
-        }
-    };
+    // Decrypted in place in this frame's own self-wiping buffers, which
+    // the provider and the cipher write through references: a DEK returned
+    // by value would be copied on the way back, and the bytes it was
+    // copied from left in a dead stack frame that nothing wipes.
+    let mut prf_out = zeroize::Zeroizing::new([[0u8; 32]; 2]); // the KEK fingerprint and the wrapping key
+    let mut dek = zeroize::Zeroizing::new([0u8; crypto::DEK_LEN]);
+    if let Err(e) = crypto::unwrap_into(&service_str, wrapped_slice, &mut prf_out, &mut dek) {
+        log::error!("hkdfguard: unwrap failed for service \"{service_str}\": {e}"); // log the reason, never the key material
+        zero_out_buffer();
+        let code = e.status_code();
+        audit::operation_failed(audit::Op::Unwrap, &service_str, code);
+        return code;
+    }
 
     // Unless policy turns it off (audit.unwrap_success = false): who
     // unwrapped, and the same payload hash its wrap record carries. Before
@@ -1362,8 +1365,11 @@ fn unwrap_secret_impl(
     let wrapped_slice = wrapped_copy.as_slice(); // the caller's buffer is not read again
 
     let _policy = policy::snapshot_for_call();
-    let secret = match crypto::unwrap_secret(&service_str, &name, wrapped_slice) {
-        Ok(s) => s, // the padded block, on the stack, scrubbed on drop
+    // In place in this frame's own self-wiping buffers, as in `unwrap_impl`.
+    let mut prf_out = zeroize::Zeroizing::new([[0u8; 32]; 2]);
+    let mut block = zeroize::Zeroizing::new([0u8; crypto::SECRET_BLOCK_LEN]);
+    let secret_len = match crypto::unwrap_secret_into(&service_str, &name, wrapped_slice, &mut prf_out, &mut block) {
+        Ok(len) => len,
         Err(e) => {
             log::error!("hkdfguard: unwrap_secret failed for service \"{service_str}\", secret \"{name}\": {e}");
             zero_out_buffer();
@@ -1379,14 +1385,14 @@ fn unwrap_secret_impl(
         audit::secret_operation(audit::Op::UnwrapSecret, &service_str, &name, wrapped_slice);
     }
 
-    let bytes = secret.as_bytes();
+    let bytes = &block[2..2 + secret_len]; // length checked by `unwrap_secret_into`
     // SAFETY: out is non-null and writable for capacity >= SECRET_MAX_LEN
-    // >= bytes.len(). `secret` is our own copy, so it never overlaps `out`.
+    // >= bytes.len(). `block` is our own copy, so it never overlaps `out`.
     unsafe {
         ptr::copy_nonoverlapping(bytes.as_ptr(), out, bytes.len());
         *out_len = bytes.len() as c_int;
     }
-    drop(secret); // scrubbed now rather than at scope exit
+    block.zeroize(); // scrubbed now rather than at scope exit
     status::OK
 }
 

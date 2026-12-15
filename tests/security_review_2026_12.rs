@@ -13,7 +13,9 @@
 mod common_aead;
 
 use common_aead::{decrypt, encrypt, AES};
-use hkdfguard::{hkdfguard_create_kek, hkdfguard_kek_exists, hkdfguard_unwrap_dek, hkdfguard_wrap_dek, status};
+use hkdfguard::{
+    hkdfguard_create_kek, hkdfguard_kek_exists, hkdfguard_unwrap_dek, hkdfguard_unwrap_secret, hkdfguard_wrap_dek, hkdfguard_wrap_secret, status,
+};
 use serial_test::serial;
 use std::ffi::CString;
 use std::os::raw::c_int;
@@ -203,59 +205,95 @@ fn stack_holds(needles: &[&[u8]]) -> Vec<bool> {
     needles.iter().map(|n| copy.windows(n.len()).any(|w| w == *n)).collect()
 }
 
-/// Finding: after hkdfguard_unwrap_dek returns, the library's dead stack
-/// frames still hold the DEK and (software providers) the HMAC pad block,
-/// which is the KEK XOR a constant. Prints what it finds; the assertion is
-/// on the control only, since residue depends on code generation.
+/// Fixed finding (regression test): after a wrap or an unwrap returned,
+/// the library's dead stack frames still held the DEK (returned by value
+/// on its way to the caller) and the external-secret KEK (moved by value
+/// into its handle). Checks what this build leaves behind: the compiler
+/// may copy values as it likes, so run it optimised as well
+/// (CARGO_PROFILE_TEST_OPT_LEVEL=3 CARGO_PROFILE_DEV_OPT_LEVEL=3).
 #[test]
 #[serial]
-fn unwrap_leaves_key_material_in_dead_stack_frames() {
+fn wrap_and_unwrap_leave_no_key_material_in_dead_stack_frames() {
     // Run on a thread with a big stack so the scan range is all mapped.
     std::thread::Builder::new()
         .stack_size(8 << 20)
         .spawn(|| {
             let dir = test_tmp::private_tempdir();
             let service = CString::new("com.review.stack").unwrap();
+            let name = CString::new("review-secret").unwrap();
             let kek = random(32);
             setup(dir.path(), "com.review.stack", &kek, "", REQUIRE_EXTERNAL, "");
+            // Everything secret the test itself holds is on the heap.
             let dek = random(32);
+            let secret = random(48);
             let ipad: Vec<u8> = kek.iter().map(|b| b ^ 0x36).collect();
             let opad: Vec<u8> = kek.iter().map(|b| b ^ 0x5c).collect();
+            let needles: [&[u8]; 5] = [&dek, &kek, &ipad, &opad, &secret];
+            const NAMES: [&str; 5] = ["DEK", "KEK", "KEK^ipad", "KEK^opad", "secret"];
             let wrapped = wrap(&service, &dek).unwrap();
+            let mut wrapped_secret = vec![0u8; 1024];
+            let mut len = wrapped_secret.len() as c_int;
+            assert_eq!(
+                hkdfguard_wrap_secret(service.as_ptr(), name.as_ptr(), secret.as_ptr(), secret.len() as c_int, wrapped_secret.as_mut_ptr(), &mut len),
+                status::OK
+            );
+            wrapped_secret.truncate(len as usize);
 
+            // The scan finds what is there: a copy planted at the depth the
+            // calls below run at.
+            scrub_stack();
+            deep(|| plant(&dek));
+            assert!(stack_holds(&[&dek])[0], "the scan sees a planted copy");
             scrub_stack();
             let _ = deep(|| 0);
-            let control = stack_holds(&[&dek, &kek, &ipad, &opad]);
-            assert_eq!(control, [false; 4], "the scrub leaves nothing to find");
+            assert_eq!(stack_holds(&needles), [false; 5], "the scrub leaves nothing to find");
+
+            let check = |what: &str| {
+                let found = stack_holds(&needles);
+                let left: Vec<&str> = NAMES.iter().zip(&found).filter(|(_, f)| **f).map(|(n, _)| *n).collect();
+                eprintln!("STACK RESIDUE after {what} ({}): {left:?}", if cfg!(debug_assertions) { "debug" } else { "optimised" });
+                assert!(left.is_empty(), "{what} left {left:?} in its dead stack frames");
+            };
 
             scrub_stack();
             let out = deep(|| unwrap(&service, &wrapped)).unwrap();
-            let found = stack_holds(&[&dek, &kek, &ipad, &opad]);
+            check("hkdfguard_unwrap_dek");
             assert_eq!(out, dek);
-            eprintln!(
-                "STACK RESIDUE after hkdfguard_unwrap_dek ({}): DEK={} KEK={} KEK^ipad={} KEK^opad={}",
-                if cfg!(debug_assertions) { "debug" } else { "release" },
-                found[0],
-                found[1],
-                found[2],
-                found[3]
-            );
 
             scrub_stack();
             let _ = deep(|| wrap(&service, &dek)).unwrap();
-            let found = stack_holds(&[&dek, &kek, &ipad, &opad]);
-            eprintln!(
-                "STACK RESIDUE after hkdfguard_wrap_dek ({}): DEK={} KEK={} KEK^ipad={} KEK^opad={}",
-                if cfg!(debug_assertions) { "debug" } else { "release" },
-                found[0],
-                found[1],
-                found[2],
-                found[3]
-            );
+            check("hkdfguard_wrap_dek");
+
+            scrub_stack();
+            let mut out = vec![0u8; 512];
+            let mut len = out.len() as c_int;
+            let rc = deep(|| {
+                hkdfguard_unwrap_secret(service.as_ptr(), name.as_ptr(), wrapped_secret.as_ptr(), wrapped_secret.len() as c_int, out.as_mut_ptr(), &mut len)
+            });
+            check("hkdfguard_unwrap_secret");
+            assert_eq!(rc, status::OK);
+            assert_eq!(&out[..len as usize], &secret[..]);
+
+            scrub_stack();
+            let mut again = vec![0u8; 1024];
+            let mut len = again.len() as c_int;
+            let rc = deep(|| {
+                hkdfguard_wrap_secret(service.as_ptr(), name.as_ptr(), secret.as_ptr(), secret.len() as c_int, again.as_mut_ptr(), &mut len)
+            });
+            check("hkdfguard_wrap_secret");
+            assert_eq!(rc, status::OK);
         })
         .unwrap()
         .join()
         .unwrap();
+}
+
+/// Leaves a copy of `bytes` in this frame, as a by-value return would.
+#[inline(never)]
+fn plant(bytes: &[u8]) {
+    let mut copy = [0u8; 32];
+    copy.copy_from_slice(bytes);
+    std::hint::black_box(&copy);
 }
 
 /// Finding: the CLI exits 0 though nothing could be written to stdout.

@@ -1879,7 +1879,13 @@ on) rather than its default.
   including the wrapping key (`Zeroizing<[u8; 32]>` throughout), the AES
   key schedule built from it (aes-gcm's `zeroize` feature), the SHA-256
   states keyed with a software KEK (sha2's `zeroize` feature), and the
-  external-secret and ephemeral providers' copies of their KEKs. What stays
+  external-secret and ephemeral providers' copies of their KEKs. None of
+  these is returned or moved by value on its way: a DEK being unwrapped,
+  the wrapping key and a software-held KEK are each written through a
+  reference into the one self-wiping buffer that holds them, because a
+  value returned by value is copied, and the bytes it was copied from stay
+  in a dead stack frame nothing wipes
+  (`tests/security_review_2026_12.rs` scans the stack for them). What stays
   out of reach is stack residue inside the RustCrypto crates themselves:
   the HMAC pad blocks `hmac` 0.13 derives from a software-held KEK (it has
   no zeroize support) and compression-function temporaries.
