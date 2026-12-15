@@ -1,6 +1,6 @@
 # Audit of `unsafe` code
 
-**Date:** 2026-12-14 · **Version:** 0.9.3 · **Scope:** every `unsafe` block in `src/` and `src/bin/`
+**Date:** 2026-12-15 · **Version:** 0.9.3 · **Scope:** every `unsafe` block in `src/` and `src/bin/`
 
 First done for 0.9.1 (2026-10-29). Re-reviewed for 0.9.2: the secret ABI
 functions, the ephemeral provider's fork handling, the TPM key directory
@@ -10,6 +10,8 @@ the same invariants. Re-reviewed for 0.9.3: `hkdfguard_encrypt` and
 `src/secure_pages.rs`, the protected-page mapping they share with the
 ephemeral provider, whose own page code moved onto it, are new; so is
 the CLI's `isatty` check for `decrypt`. See "Encrypt and decrypt (0.9.3)".
+Updated on 2026-12-15 for the changes the December security review led to:
+see "After the 0.9.3 security review".
 
 This records what each kind of `unsafe` code relies on, how that was
 checked, and what the checks could not reach. Re-run it after any change
@@ -32,8 +34,9 @@ comments and its own accommodations.
 ## Method
 
 1. **Inventory.** Every `unsafe` block, `unsafe impl` and `unsafe fn` in
-   the crate. At 0.9.3: 176 blocks (129 at 0.9.2), five `unsafe fn`s and
-   two `unsafe impl`s, all in the 0.9.3 code and listed below.
+   the crate. At 0.9.3: 188 blocks (176 before the December review, 129
+   at 0.9.2), six `unsafe fn`s and two `unsafe impl`s, all in the 0.9.3
+   code and listed below.
 2. **Documentation.** `cargo clippy -- -W clippy::undocumented_unsafe_blocks`
    reports no block without a safety comment.
 3. **Review.** Each comment's claim checked against the surrounding code:
@@ -46,30 +49,34 @@ comments and its own accommodations.
 
 ### C ABI entry points (`src/lib.rs`)
 
-The fourteen `extern "C"` functions read and write caller memory through
+The sixteen `extern "C"` functions read and write caller memory through
 raw pointers. 0.9.2 added `hkdfguard_wrap_secret`,
 `hkdfguard_unwrap_secret` and `hkdfguard_open_secret_file`, which follow
-the DEK functions' pattern line for line.
+the DEK functions' pattern line for line; 0.9.3 added `hkdfguard_encrypt`
+and `hkdfguard_decrypt` (see "Encrypt and decrypt").
 
 | Invariant | Where it is established |
 |---|---|
-| A pointer is dereferenced only after a null check | The first lines of every `*_impl` function; `out_len` and `out` are checked before any read or write |
+| A pointer is dereferenced only after a null check | The first lines of every `*_impl` function; `out_len` and `out` are checked before any read or write. The one read outside an `*_impl` is `declared_capacity`, in each wrapper that zeroes on a caught panic: it reads `*out_len` once, after its own null check, before `catch_unwind` |
 | A length is used as `usize` only once known non-negative | `capacity < 0` and `wrapped_len < 0` refused first |
 | A C string is read only up to its bound | `cstr_to_service`, `cstr_to_secret_name`, `cstr_to_principal` and `cstr_to_path` scan byte by byte and stop at 129, 65, 16 and 4096 bytes |
+| A service or secret name is validated as the bytes that are then used | `CallerName::read` (an `unsafe fn`: its contract is a non-NULL, readable, NUL-terminated string) copies it onto the stack, each byte read once and volatile, and everything after reads the copy. A caller whose buffer changes mid-call gets one consistent string or a refusal, never a name that passed the check as one thing and was used as another |
 | A caller's buffer is read only for its declared length | `secret` is read for `secret_len` only after `1 <= secret_len <= 256` is checked; `wrapped` for `wrapped_len` only after `wrapped_len >= 0` |
 | `out` is written only within the declared capacity | Every copy follows a `capacity >= len` check; `zero_caller_buffer` writes exactly `capacity` bytes |
 | A panic never crosses into C | Every entry point runs its body under `catch_unwind`; `report_caught_panic` is itself wrapped |
 
 **In-place unwrap.** `hkdfguard_unwrap_dek` allows `out` to be the
-caller's `wrapped` buffer. The function borrows `wrapped` as a slice, and
-the slice's last use comes before the DEK is written through `out`, so no
-live shared reference is invalidated. On failure the zeroing likewise
-follows the slice's last use. Miri confirmed this:
+caller's `wrapped` buffer. The function borrows `wrapped` as a slice only
+long enough to take its own copy of the payload (`copy_of_payload`), and
+works from that copy: the caller's buffer is not read again, so nothing
+written through `out`, on success or failure, invalidates a live shared
+reference. Miri confirmed this:
 `unwrap_in_place_recovers_the_dek_and_audits_the_payload_not_the_dek`
 passes under it. `hkdfguard_unwrap_secret` allows the same and is built
-the same way: its audit record, the last use of the `wrapped` slice, is
-written before the secret is copied out, and the secret is the library's
-own copy, so the final `copy_nonoverlapping` never overlaps.
+the same way. In both, the DEK or secret is decrypted in a self-wiping
+buffer in the function's own frame (through `crypto::unwrap_into` and
+`unwrap_secret_into`, which contain no `unsafe` code), so the final
+`copy_nonoverlapping` never overlaps.
 `hkdfguard_wrap_secret` reads `secret` only inside `crypto::wrap_secret`,
 before anything is written to `out`.
 
@@ -176,7 +183,7 @@ functions' pattern, with these additions:
 | `out` never overlaps an input | `aead::overlaps` compares the address ranges as integers, forming no reference, before any slice of `out` exists; an overlap returns with nothing written. So the `&mut` slice of `out` never aliases the shared slices of `aad`, `plaintext` or `value` |
 | `BUFFER_TOO_SMALL` writes only `*out_len` | The capacity check precedes the creation of the `out` slice |
 | Every other failure zeroes `out` exactly over its declared capacity | `zero_caller_buffer`, as for unwrap |
-| The C strings are bounded | `cstr_service_bytes` and `cstr_path_bytes`, the scans `cstr_to_service` and `cstr_to_path` use, borrowed rather than copied |
+| The C strings are bounded | `cstr_service_bytes` (a stack copy: see `CallerName` above) and `cstr_path_bytes`, the scan `cstr_to_path` uses, borrowed rather than copied. The path is copied once, into the lookup key, and `LookupKey::path_is_whole` then refuses a copy that holds a NUL the scan didn't see |
 
 **`src/secure_pages.rs`** maps the pages that hold keys: the session
 slab, and (moved here from `provider/ephemeral.rs`) the ephemeral KEKs.
@@ -190,6 +197,17 @@ slab, and (moved here from `provider/ephemeral.rs`) the ephemeral KEKs.
   is `ftruncate`d to the usable length and mapped `MAP_FIXED` over exactly
   the usable range of the reservation this call made, then closed on every
   path (the mapping keeps the file alive).
+- **The secretmem fork window.** A shared mapping is neither copied nor
+  wiped by `fork`, and is kept out of a child only once it is
+  `MADV_DONTFORK`. Between the `mmap` and that advice, the range's address
+  and length sit in two atomics, and a `pthread_atfork` child handler
+  (`unmap_pending_secretmem_in_child`) unmaps it: the handler reads the
+  two atomics and calls `munmap`, all async-signal-safe, on a range that
+  is this process's own reservation either way (the inaccessible pages, or
+  the secretmem mapping). One secretmem mapping is made at a time (a
+  mutex), so one pending range is enough; if the handler can't be
+  registered, secretmem is refused. A test forks in the window and has the
+  child ask `msync` whether the range is mapped.
 - **`madvise`, `mlock`** take the usable range of the object's own
   mapping. `locked` is set only after `mlock` succeeds; `munlock` in
   `Drop` runs only if it is set.
@@ -253,11 +271,12 @@ of 192 bytes, block 0 a header, each other block one session's slot.
   `MADV_WIPEONFORK`, is a second check: it catches a child made with a
   raw `clone` syscall, which runs no atfork handler, and covers a failed
   `pthread_atfork` registration. A secretmem slab's marker can't serve,
-  since the child has nothing mapped there. So a process whose only slab
-  is secretmem (`use_secretmem = true`), cloned by a raw `clone` syscall
-  without `CLONE_VM` (not `fork()`, not `posix_spawn`), would fault on its
-  first encrypt or decrypt: a crash, not a disclosure, because the keys
-  were never mapped in it. Recorded as a known limit.
+  since the child has nothing mapped there; it doesn't need to, because
+  the ordinary slab is always mapped first (its header holds the process
+  keys) and it is that slab's marker `cache()` reads.
+- **A relative path's key** (`working_directory_id`) calls `stat(".")`
+  with a NUL-terminated literal and a zeroed `stat`, which is plain data;
+  the two fields are read only when the call returns 0.
 - **Reveal and DEK check.** `reveal_into` takes `&mut` to the scratch
   and the staging region (see the slab rules above for why nothing else
   holds a reference to them); the refresher's comparison of the fresh DEK
@@ -274,7 +293,11 @@ of 192 bytes, block 0 a header, each other block one session's slot.
 
 **Elsewhere.** `clock_gettime` (`src/aead/clock.rs`) writes one local
 `timespec`. The CLI's `decrypt` calls `isatty(STDOUT_FILENO)`, which
-takes only a descriptor number. `reveal_probe` (tests only) records
+takes only a descriptor number; it `mlock`s its two plaintext buffers
+over exactly the `Vec` allocations it has just made (never unlocked: the
+process exits once they are wiped); and it, like every command's standard
+output, writes with `write(2)` on descriptor 1, given a live slice's
+pointer and length and advanced by the count returned. `reveal_probe` (tests only) records
 addresses and lengths as integers and never dereferences them. The
 providers' new `prf_into` and `crypto::unwrap_into` contain no `unsafe`
 code: they write into `&mut` slices that point into the slab.
@@ -295,6 +318,26 @@ to the `hkdfguard_encrypt` signature the header declares, and calls it
 only with live local buffers. After `dlclose` it calls the function
 again only through a fresh `dlopen(RTLD_NOLOAD)` handle, never through
 the old pointer.
+
+### After the 0.9.3 security review
+
+The December 2026 review's fixes added twelve `unsafe` blocks, each
+described where its kind is above:
+
+- `CallerName::read`, the stack copy of a service or secret name (C ABI
+  entry points);
+- the secretmem fork window's `pthread_atfork` handler and its `munmap`
+  (`src/secure_pages.rs`), and the test seam that forks there;
+- `stat(".")` for a relative path's lookup key (`src/aead/cache.rs`);
+- the CLI's `write(2)` on descriptor 1 and its `mlock` of `decrypt`'s
+  plaintext buffers;
+- in tests, `setxattr` on a directory (the PKCS#11 PIN state directory's
+  ACL check) and `setrlimit` in a child before `exec`
+  (`tests/security_review_2026_12.rs`).
+
+The same fixes removed by-value returns of key material (`crypto::unwrap`
+and its relatives are now test-only); that code has no `unsafe` in it, and
+its check is the stack scan in `tests/security_review_2026_12.rs`.
 
 ### Calls with no preconditions
 

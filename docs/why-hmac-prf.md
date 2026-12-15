@@ -186,7 +186,7 @@ deployment on validated devices. The construction itself would not change.
   DEKs arrive from a pipeline and are wrapped on the host that will use
   them.
 - **One-shot HMAC only, on a TPM.** Every input fits one `TPM2_HMAC`
-  command (at most 352 bytes, against the 1024 the PC Client profile
+  command (at most 419 bytes -- a secret's label is the longest -- against the 1024 the PC Client profile
   guarantees), so the provider never uses the `TPM2_HMAC_Start` sequence.
   On one Intel PTT firmware, that sequence put the TPM into failure mode
   until the next reboot.

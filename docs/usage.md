@@ -362,7 +362,10 @@ settings). Rules:
   change credentials per thread with raw system calls while using these
   calls.
 - **The library stays loaded** once a process encrypts or decrypts: it is
-  linked with `-z nodelete`, so `dlclose` doesn't unmap it.
+  linked with `-z nodelete`, so `dlclose` doesn't unmap it. If you link the
+  static library into a shared object of your own (a plugin) that can be
+  unloaded, link that object with `-Wl,-z,nodelete` too: the library's
+  refresher threads would otherwise be left running unmapped code.
 - **Run with enough `RLIMIT_MEMLOCK`** (24 KiB plus two pages for the
   library's keys, on top of anything else the process locks), or the first
   call fails with `HKDFGUARD_ERR_MEMORY_PROTECTION_FAILED`.

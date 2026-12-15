@@ -723,9 +723,20 @@ pub(crate) fn harden_process_impl(flags: c_uint) -> c_int {
         log::error!("hkdfguard: hkdfguard_harden_process_with_flags: unknown flag bits {:#x}", flags & !harden_flags::ALL);
         return status::INVALID_ARGUMENT;
     }
-    // REQUIRE_PROTECTED_SIGNATURE needs nothing more here: on Linux the
-    // non-dumpable flag below is what stops same-user debuggers, and it is
-    // applied (or this fails) either way.
+    // REQUIRE_PROTECTED_SIGNATURE: on Linux the non-dumpable flag below is
+    // what stops a same-user debugger attaching, and it is applied (or
+    // this fails) either way. It does nothing about one attached already,
+    // so with the flag that is looked for first, before anything is
+    // changed: a tracer reads whatever this process does.
+    if flags & harden_flags::REQUIRE_PROTECTED_SIGNATURE != 0 && !cfg!(miri) {
+        if let Some(tracer) = tracer_pid() {
+            log::error!(
+                "hkdfguard: hkdfguard_harden_process_with_flags: process {tracer} is already tracing this one (a \
+                 debugger or strace), and can read its memory whatever is done now"
+            );
+            return status::PROCESS_HARDENING_FAILED;
+        }
+    }
 
     // Under Miri, which can't make these system calls, the same steps run
     // with nothing to change.
@@ -750,6 +761,15 @@ pub(crate) fn harden_process_impl(flags: c_uint) -> c_int {
     #[cfg(not(target_os = "linux"))]
     let dumpable_calls: Option<DumpableCalls> = None;
     harden_steps(dumpable_calls, &no_core)
+}
+
+/// The process tracing this one (`TracerPid` in /proc/self/status), if
+/// any. `None` too when that can't be read (no /proc): there is then no
+/// way to tell, and hardening is not refused for it.
+fn tracer_pid() -> Option<u32> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let pid = status.lines().find_map(|line| line.strip_prefix("TracerPid:"))?.trim().parse::<u32>().ok()?;
+    (pid != 0).then_some(pid)
 }
 
 /// The dumpable flag's getter and setter (Linux's `prctl`), for
@@ -829,52 +849,74 @@ fn generate_and_wrap_impl(
 // resolve to the exact same KEK, on both the wrap and unwrap side, since
 // both go through this same function.
 fn cstr_to_service(ptr: *const c_char) -> Result<String, c_int> {
-    let bytes = cstr_service_bytes(ptr)?;
+    let name = cstr_service_bytes(ptr)?;
     // Valid UTF-8 (pure ASCII, in fact): `cstr_service_bytes` checked it.
-    Ok(normalize_service(std::str::from_utf8(bytes).map_err(|_| status::INVALID_SERVICE_NAME)?))
+    Ok(normalize_service(std::str::from_utf8(name.as_bytes()).map_err(|_| status::INVALID_SERVICE_NAME)?))
+}
+
+/// A short C string of the caller's, copied out of the caller's memory:
+/// up to `N` bytes on the stack, each read exactly once. What is
+/// validated is then what is used. Checking the caller's buffer in place
+/// and reading it again to make the copy would let a caller whose buffer
+/// another thread (or another process, through shared memory) can write
+/// change the string between the two: a service name that passed the
+/// check as `com.example.orders` could reach a provider, where it becomes
+/// a file name, as `../../../tmp/x`.
+pub(crate) struct CallerName<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> CallerName<N> {
+    /// Copies the NUL-terminated string at `ptr`, reading at most `N + 1`
+    /// bytes and nothing past the terminator. `None` when no NUL is found
+    /// within them: longer than `N` bytes, or unterminated.
+    ///
+    /// # Safety
+    /// `ptr` is non-NULL and points to a readable, NUL-terminated string.
+    unsafe fn read(ptr: *const c_char) -> Option<Self> {
+        let mut name = CallerName { buf: [0u8; N], len: 0 };
+        loop {
+            // SAFETY: per the contract; each read is at offset `len` <= N,
+            // and the loop stops at the first NUL, so no byte beyond the
+            // terminator -- and never more than N + 1 in total -- is read.
+            // Bounded and byte by byte, rather than `CStr::from_ptr`, which
+            // would read until it found a NUL, however far away, before
+            // any length rule could apply. Volatile: one read per byte, of
+            // memory something else may be writing.
+            let byte = unsafe { ptr.add(name.len).cast::<u8>().read_volatile() };
+            if byte == 0 {
+                return Some(name);
+            }
+            if name.len == N {
+                return None;
+            }
+            name.buf[name.len] = byte;
+            name.len += 1;
+        }
+    }
+
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
 }
 
 /// The caller's service string, validated as [`cstr_to_service`] validates
-/// it but neither copied nor normalized: what the encrypt and decrypt hot
-/// path reads, so that finding an open session allocates nothing.
-pub(crate) fn cstr_service_bytes<'a>(ptr: *const c_char) -> Result<&'a [u8], c_int> {
+/// it and copied onto the stack (see [`CallerName`]), but not normalized
+/// and not on the heap: what the encrypt and decrypt hot path reads, so
+/// that finding an open session allocates nothing.
+pub(crate) fn cstr_service_bytes(ptr: *const c_char) -> Result<CallerName<MAX_SERVICE_LEN>, c_int> {
     if ptr.is_null() {
         return Err(status::INVALID_SERVICE_NAME); // no service string supplied at all
     }
-    // Bounded scan for the terminator, rather than `CStr::from_ptr`, which
-    // would read until it found a NUL -- however far away that was --
-    // *before* the length rule below could apply. A caller that passes an
-    // unterminated buffer is violating the contract either way, but this
-    // reads at most MAX_SERVICE_LEN + 1 bytes and then fails safe, instead
-    // of over-reading until it happens to hit a zero byte. Byte-by-byte,
-    // so a correctly terminated short string never has anything past its
-    // own NUL touched.
-    let mut len = 0usize;
-    loop {
-        if len > MAX_SERVICE_LEN {
-            return Err(status::INVALID_SERVICE_NAME); // no NUL within 129 bytes: either over the limit or unterminated; reject without reading further
-        }
-        // SAFETY: caller contract (see function-level Safety docs)
-        // guarantees `ptr` points to a readable, NUL-terminated string. Each
-        // read is at offset `len` <= MAX_SERVICE_LEN, and the loop stops at
-        // the first NUL, so no byte beyond the terminator -- and never more
-        // than MAX_SERVICE_LEN + 1 bytes in total -- is ever read.
-        if unsafe { *ptr.add(len) } == 0 {
-            break;
-        }
-        len += 1;
-    }
-    if len == 0 {
-        return Err(status::INVALID_SERVICE_NAME); // a service string was supplied, but it's empty
-    }
-    // SAFETY: the loop above established that `len` bytes starting at `ptr`
-    // are readable and non-NUL. The caller's string outlives the call.
-    let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) };
-    let s = std::str::from_utf8(bytes).map_err(|_| status::INVALID_SERVICE_NAME)?; // reject non-UTF-8 byte sequences
+    // SAFETY: caller contract (see function-level Safety docs): a
+    // readable, NUL-terminated string.
+    let name = unsafe { CallerName::<MAX_SERVICE_LEN>::read(ptr) }.ok_or(status::INVALID_SERVICE_NAME)?; // over the limit, or unterminated
+    let s = std::str::from_utf8(name.as_bytes()).map_err(|_| status::INVALID_SERVICE_NAME)?; // reject non-UTF-8 byte sequences
     if service_name_problem(s).is_some() {
-        return Err(status::INVALID_SERVICE_NAME);
+        return Err(status::INVALID_SERVICE_NAME); // empty, or a character or shape the rule refuses
     }
-    Ok(bytes)
+    Ok(name)
 }
 
 // What is wrong with `s` as a service name, if anything: the one rule, for
@@ -1218,22 +1260,10 @@ fn cstr_to_secret_name(ptr: *const c_char) -> Result<String, c_int> {
     if ptr.is_null() {
         return Err(status::INVALID_ARGUMENT);
     }
-    let mut len = 0usize;
-    loop {
-        if len > crypto::SECRET_NAME_MAX_LEN {
-            return Err(status::INVALID_ARGUMENT); // no NUL within the limit: too long, or unterminated
-        }
-        // SAFETY: caller contract guarantees a readable, NUL-terminated
-        // string; each read is at offset len <= SECRET_NAME_MAX_LEN and the
-        // loop stops at the first NUL, so nothing past it is read.
-        if unsafe { *ptr.add(len) } == 0 {
-            break;
-        }
-        len += 1;
-    }
-    // SAFETY: the loop established that `len` bytes at `ptr` are readable.
-    let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) };
-    match std::str::from_utf8(bytes) {
+    // Copied before it is checked, as a service name is (see `CallerName`).
+    // SAFETY: caller contract guarantees a readable, NUL-terminated string.
+    let name = unsafe { CallerName::<{ crypto::SECRET_NAME_MAX_LEN }>::read(ptr) }.ok_or(status::INVALID_ARGUMENT)?; // too long, or unterminated
+    match std::str::from_utf8(name.as_bytes()) {
         Ok(name) if crypto::is_valid_secret_name(name) => Ok(name.to_owned()),
         _ => Err(status::INVALID_ARGUMENT),
     }

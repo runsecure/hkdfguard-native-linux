@@ -424,6 +424,14 @@ fn take_value(arg: &str, long_name: &str, args: &mut impl Iterator<Item = String
         return Err(format!("{long_name} must not be empty"));
     }
     if value.starts_with('-') {
+        if long_name == "--value" {
+            // An encrypted value is never echoed, even one that can't be
+            // one (spec 15.2): no valid value starts with "-".
+            return Err(format!(
+                "{arg} requires a value, but the next argument starts with \"-\", which no encrypted value does \
+                 (the standard base64 alphabet has no \"-\")"
+            ));
+        }
         return Err(format!(
             "{arg} requires a value, but the next argument is {value:?}; a value can't start with \"-\" (write a path like that as ./{value})"
         ));
@@ -2388,9 +2396,36 @@ fn run(command: Command) -> Result<(), String> {
     }
 }
 
-// The name of a status code, as the header spells it after HKDFGUARD_ERR_.
+// The name of a status code, as the header spells it after HKDFGUARD_ERR_:
+// every code the Linux library returns (`every_status_has_its_name` holds
+// this list to the library's). "ERROR" only for a code it never does.
 fn status_name(code: c_int) -> &'static str {
     match code {
+        status::INVALID_ARGUMENT => "INVALID_ARGUMENT",
+        status::BUFFER_TOO_SMALL => "BUFFER_TOO_SMALL",
+        status::PROVIDER_UNAVAILABLE => "PROVIDER_UNAVAILABLE",
+        status::PROVIDER_ERROR => "PROVIDER_ERROR",
+        status::CRYPTO_ERROR => "CRYPTO_ERROR",
+        status::INTERNAL_ERROR => "INTERNAL_ERROR",
+        status::INVALID_SERVICE_NAME => "INVALID_SERVICE_NAME",
+        status::POLICY_INVALID => "POLICY_INVALID",
+        status::PAYLOAD_MALFORMED => "PAYLOAD_MALFORMED",
+        status::PAYLOAD_AUTH_FAILED => "PAYLOAD_AUTH_FAILED",
+        status::PAYLOAD_UNSUPPORTED => "PAYLOAD_UNSUPPORTED",
+        status::KEK_FINGERPRINT_MISMATCH => "KEK_FINGERPRINT_MISMATCH",
+        status::KEK_NOT_FOUND => "KEK_NOT_FOUND",
+        status::KEK_ACCESS_DENIED => "KEK_ACCESS_DENIED",
+        status::KEK_INVALID => "KEK_INVALID",
+        status::PROCESS_HARDENING_FAILED => "PROCESS_HARDENING_FAILED",
+        status::FILE_NOT_FOUND => "FILE_NOT_FOUND",
+        status::FILE_ACCESS_DENIED => "FILE_ACCESS_DENIED",
+        status::FILE_IO => "FILE_IO",
+        status::FILE_TOO_SHORT => "FILE_TOO_SHORT",
+        status::FILE_TOO_LONG => "FILE_TOO_LONG",
+        status::FILE_PLAINTEXT_KEY => "FILE_PLAINTEXT_KEY",
+        status::FILE_MALFORMED => "FILE_MALFORMED",
+        status::FILE_UNTRUSTED => "FILE_UNTRUSTED",
+        status::LINUX_GROUP_INVALID => "LINUX_GROUP_INVALID",
         status::SESSION_SUSPENDED => "SESSION_SUSPENDED",
         status::SESSION_LIMIT_REACHED => "SESSION_LIMIT_REACHED",
         status::ENCRYPTION_LIMIT_REACHED => "ENCRYPTION_LIMIT_REACHED",
@@ -2398,22 +2433,6 @@ fn status_name(code: c_int) -> &'static str {
         status::CIPHERTEXT_MALFORMED => "CIPHERTEXT_MALFORMED",
         status::CIPHERTEXT_AUTH_FAILED => "CIPHERTEXT_AUTH_FAILED",
         status::MEMORY_PROTECTION_FAILED => "MEMORY_PROTECTION_FAILED",
-        status::POLICY_INVALID => "POLICY_INVALID",
-        status::KEK_NOT_FOUND => "KEK_NOT_FOUND",
-        status::KEK_FINGERPRINT_MISMATCH => "KEK_FINGERPRINT_MISMATCH",
-        status::PAYLOAD_AUTH_FAILED => "PAYLOAD_AUTH_FAILED",
-        status::FILE_NOT_FOUND => "FILE_NOT_FOUND",
-        status::FILE_ACCESS_DENIED => "FILE_ACCESS_DENIED",
-        status::FILE_UNTRUSTED => "FILE_UNTRUSTED",
-        status::FILE_PLAINTEXT_KEY => "FILE_PLAINTEXT_KEY",
-        status::FILE_MALFORMED => "FILE_MALFORMED",
-        status::FILE_TOO_SHORT => "FILE_TOO_SHORT",
-        status::FILE_TOO_LONG => "FILE_TOO_LONG",
-        status::FILE_IO => "FILE_IO",
-        status::PROVIDER_UNAVAILABLE => "PROVIDER_UNAVAILABLE",
-        status::PROVIDER_ERROR => "PROVIDER_ERROR",
-        status::INVALID_SERVICE_NAME => "INVALID_SERVICE_NAME",
-        status::INVALID_ARGUMENT => "INVALID_ARGUMENT",
         _ => "ERROR",
     }
 }
@@ -2437,7 +2456,7 @@ fn read_value(source: &ValueSource, buf: &mut zeroize::Zeroizing<Vec<u8>>) -> Re
             // a final symlink, only a regular file, and a bounded read.
             let mut file = OpenOptions::new()
                 .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
                 .open(path)
                 .map_err(|e| format!("--value-file {path}: {e}"))?;
             let meta = file.metadata().map_err(|e| format!("--value-file {path}: {e}"))?;
@@ -2747,6 +2766,28 @@ mod tests {
             assert!(!describe_status(code).starts_with("unknown"), "status {code} has no description");
         }
         assert_eq!(describe_status(status::MAC_KEYCHAIN_READ_FAILED), "unknown status code -100");
+    }
+
+    // `decrypt` names the code in its message (spec 15.6): never the
+    // placeholder, for any code the library can return.
+    #[test]
+    fn every_status_has_its_name() {
+        for code in -128..0 {
+            if !describe_status(code).starts_with("unknown") {
+                assert_ne!(status_name(code), "ERROR", "status {code} has a description but no name");
+            }
+        }
+        assert_eq!(status_name(status::PAYLOAD_MALFORMED), "PAYLOAD_MALFORMED");
+        assert_eq!(status_name(status::MAC_KEYCHAIN_READ_FAILED), "ERROR");
+    }
+
+    #[test]
+    fn a_value_starting_with_a_dash_is_refused_without_being_echoed() {
+        let mut rest = vec!["-AAAAsecretlookingvalue".to_string()].into_iter();
+        let err = take_value("-v", "--value", &mut rest).unwrap_err();
+        assert!(!err.contains("AAAA"), "{err}");
+        let mut rest = vec!["-name".to_string()].into_iter();
+        assert!(take_value("-kf", "--key-file-path", &mut rest).unwrap_err().contains("./-name"));
     }
 
     // Only this user can write to it, whatever the umask, and not under the

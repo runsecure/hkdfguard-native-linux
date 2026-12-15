@@ -150,7 +150,11 @@ extern "C" {
  * calls prctl(PR_SET_DUMPABLE, 0), which also stops other non-root
  * processes of the same user from ptrace-attaching or reading
  * /proc/<pid>/mem. Keys and DEKs that pass through this library then
- * can't be recovered from a crash dump or a same-user debugger.
+ * can't be recovered from a crash dump, or by a same-user process that
+ * tries to attach from then on. It revokes nothing already held: a
+ * debugger attached before the call, or a descriptor on /proc/<pid>/mem
+ * opened before it, keeps its access -- so call it before the process
+ * runs anything else of the user's.
  *
  * It changes process-wide state, so debuggers and crash reporters stop
  * working for the process -- hence opt-in. Call once, early in startup,
@@ -190,8 +194,11 @@ int hkdfguard_harden_process(void);
  *         still succeeds, so unsigned development hosts (python, dotnet,
  *         Xcode Debug builds) work; pass it in release builds of a signed
  *         app to make a weak signature a startup failure.
- *       Linux: PR_SET_DUMPABLE already guarantees it whatever the binary,
- *         so the flag is accepted and adds no further check.
+ *       Linux: PR_SET_DUMPABLE prevents attaching from then on,
+ *         whatever the binary. With the flag, the call also fails -- before
+ *         changing anything -- if a process is tracing this one already
+ *         (TracerPid in /proc/self/status: a debugger, strace). A
+ *         descriptor on /proc/<pid>/mem opened earlier can't be detected.
  */
 #define HKDFGUARD_HARDEN_REQUIRE_PROTECTED_SIGNATURE 0x1u
 
@@ -734,8 +741,11 @@ int hkdfguard_open_secret_file(
  * are not supported with these calls.
  *
  * Once a process has encrypted or decrypted, the library's own threads run
- * its code, so the library is linked with -z nodelete: dlclose never
- * unmaps it.
+ * its code, so the shared library is linked with -z nodelete: dlclose
+ * never unmaps it. That flag is the shared library's own. A shared object
+ * of yours that links libhkdfguard.a into itself, and may be dlclose()d,
+ * must be linked with -Wl,-z,nodelete as well, or those threads are left
+ * running unmapped code.
  *
  * Values are bare base64 (the standard alphabet, padded, as .NET's
  * Convert.ToBase64String writes it) of nonce(12) | ciphertext | tag(16),

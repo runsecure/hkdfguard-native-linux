@@ -263,6 +263,17 @@ impl LookupKey {
         key
     }
 
+    /// Whether the path copied into the key is the NUL-free string that
+    /// was measured: the copy is the second read of the caller's buffer
+    /// (`cstr_path_bytes` scanned it for its terminator), and a NUL
+    /// written into it in between would end the path early for the file
+    /// calls while the key still held the rest. Everything after this
+    /// reads the key's copy.
+    pub(crate) fn path_is_whole(&self) -> bool {
+        let path_at = self.service_at + self.service_len + 1;
+        !self.bytes()[path_at..path_at + self.path_len].contains(&0)
+    }
+
     fn bytes(&self) -> &[u8] {
         if self.heap.is_empty() {
             &self.inline[..self.len]

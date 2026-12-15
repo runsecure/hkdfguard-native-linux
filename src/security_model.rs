@@ -412,6 +412,34 @@ fn lookup_uid(name: &[u8]) -> std::io::Result<Option<libc::uid_t>> {
     }
 }
 
+/// Refuses a secret file its group can read when that group is an
+/// over-broad one (see [`over_broad_reader_group`]). Group read is allowed
+/// only on a root-owned file, as `root:<service-group> 0440` -- and a file
+/// that came out `root:users 0440` instead is one every account on the
+/// host can read, which the mode alone doesn't show. For every secret this
+/// crate lets a group read: an external-secret KEK, the PKCS#11 PIN file.
+#[cfg_attr(not(any(feature = "external-secret", feature = "pkcs11")), allow(dead_code))]
+pub(crate) fn check_reader_group(meta: &std::fs::Metadata) -> std::io::Result<()> {
+    use std::io::{Error as IoError, ErrorKind};
+    use std::os::unix::fs::MetadataExt;
+    if meta.mode() & 0o040 == 0 {
+        return Ok(());
+    }
+    let denied = |what: String| IoError::new(ErrorKind::PermissionDenied, what);
+    match over_broad_reader_group(meta.gid()) {
+        Ok(None) => Ok(()),
+        Ok(Some(group)) => Err(denied(format!(
+            "readable by group \"{group}\" (gid {}), which covers far more than one service's accounts; give it to \
+             the service's own group, or make it 0400",
+            meta.gid()
+        ))),
+        Err(e) => Err(denied(format!(
+            "readable by its group (gid {}), and whether that is an over-broad group could not be looked up: {e}",
+            meta.gid()
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -608,33 +636,5 @@ mod tests {
         let deployers = [DeployerGroup { gid: 5000, members: vec![vec![0xff, b'x']] }];
         assert!(is_deployer_by(&deployers, 1001, &[0xff, b'x'], 100, |_| Some(1001)));
         assert!(!is_deployer_by(&deployers, 1001, &[0xfe, b'x'], 100, |_| Some(1001)));
-    }
-}
-
-/// Refuses a secret file its group can read when that group is an
-/// over-broad one (see [`over_broad_reader_group`]). Group read is allowed
-/// only on a root-owned file, as `root:<service-group> 0440` -- and a file
-/// that came out `root:users 0440` instead is one every account on the
-/// host can read, which the mode alone doesn't show. For every secret this
-/// crate lets a group read: an external-secret KEK, the PKCS#11 PIN file.
-#[cfg_attr(not(any(feature = "external-secret", feature = "pkcs11")), allow(dead_code))]
-pub(crate) fn check_reader_group(meta: &std::fs::Metadata) -> std::io::Result<()> {
-    use std::io::{Error as IoError, ErrorKind};
-    use std::os::unix::fs::MetadataExt;
-    if meta.mode() & 0o040 == 0 {
-        return Ok(());
-    }
-    let denied = |what: String| IoError::new(ErrorKind::PermissionDenied, what);
-    match over_broad_reader_group(meta.gid()) {
-        Ok(None) => Ok(()),
-        Ok(Some(group)) => Err(denied(format!(
-            "readable by group \"{group}\" (gid {}), which covers far more than one service's accounts; give it to \
-             the service's own group, or make it 0400",
-            meta.gid()
-        ))),
-        Err(e) => Err(denied(format!(
-            "readable by its group (gid {}), and whether that is an over-broad group could not be looked up: {e}",
-            meta.gid()
-        ))),
     }
 }

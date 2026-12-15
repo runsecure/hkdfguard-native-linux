@@ -152,7 +152,13 @@ pub(crate) fn encrypt_impl(
         Ok(id) => id,
         Err(code) => return fail(code),
     };
-    let key = LookupKey::new(&identity, service, path);
+    let key = LookupKey::new(&identity, service.as_bytes(), path);
+    if !key.path_is_whole() {
+        // The path changed under the call, between being measured and
+        // being copied into the key: only a caller writing its own
+        // argument mid-call gets here.
+        return fail(status::INVALID_ARGUMENT);
+    }
     // SAFETY: `out` is non-NULL (cap > 0) and writable for `cap` bytes.
     let out_slice = unsafe { std::slice::from_raw_parts_mut(out, cap) };
 
@@ -249,7 +255,13 @@ pub(crate) fn decrypt_impl(
         Ok(id) => id,
         Err(code) => return fail(code),
     };
-    let key = LookupKey::new(&identity, service, path);
+    let key = LookupKey::new(&identity, service.as_bytes(), path);
+    if !key.path_is_whole() {
+        // The path changed under the call, between being measured and
+        // being copied into the key: only a caller writing its own
+        // argument mid-call gets here.
+        return fail(status::INVALID_ARGUMENT);
+    }
     let out_slice: &mut [u8] = if cap == 0 {
         &mut []
     } else {
