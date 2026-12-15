@@ -571,32 +571,47 @@ fn attribute(provider_type: ProviderType, e: Error) -> Error {
     }
 }
 
-/// Walks the policy-allowed priority chain (TPM2 -> PKCS#11 -> External
-/// Secret -> Ephemeral, or whatever subset/order the policy configures)
-/// and creates (or reuses, if one already exists) a persistent
-/// KEK for `service` on the first reachable, allowed provider. This is
-/// the *only* path that ever creates a KEK -- `wrap`/`unwrap` (via
-/// [`select_existing`]) only ever load one. Backs `hkdfguard_create_kek`.
+/// Ensures `service` has a persistent KEK, and returns it. Backs
+/// `hkdfguard_create_kek`, and is the *only* path that ever creates a KEK:
+/// `wrap`/`unwrap` (via [`select_existing`]) only ever load one.
+///
+/// A service that already has a KEK on any policy-allowed provider keeps
+/// it: the key [`select_existing`] finds -- the one `wrap` uses and
+/// [`kek_exists`] reports -- is returned, and nothing is created, even
+/// when a provider earlier in the order is present and holds no key for
+/// the service. Creating one there would move the service to it, and
+/// everything wrapped under the key it has would stop unwrapping
+/// ([`for_unwrap`]). Only when no allowed provider holds a key does this
+/// walk the chain (TPM2 -> PKCS#11 -> External Secret -> Ephemeral, or
+/// whatever subset/order the policy configures) and create one on the
+/// first present provider that can.
 ///
 /// Fails with the error of the first provider that is present but failing
 /// (see [`walk_chain`]), or [`Error::NoProviderAvailable`] if every allowed
 /// provider is absent or declined.
 pub fn create_kek(service: &str) -> Result<(Arc<dyn KekProvider>, Box<dyn KekHandle>)> {
-    walk_chain(service, |_| true, Error::NoProviderAvailable)
+    match select_existing(service) {
+        Err(Error::KekNotFound) => walk_chain(service, |_| true, Error::NoProviderAvailable),
+        found_or_failed => found_or_failed,
+    }
 }
 
 /// [`create_kek`] for a process the security model doesn't let create
-/// persistent KEKs (production, not root): the same walk, but only the
-/// Ephemeral provider -- whose KEK lives and dies in this process, so only
-/// this process can make it -- may create one; every other provider only
-/// loads an existing KEK. An application calling `hkdfguard_create_kek` at
-/// startup for a KEK an administrator provisioned therefore still
-/// succeeds. Fails with [`Error::AccessDenied`] if the walk finds none --
-/// or, when no allowed provider is present at all, with
-/// [`Error::NoProviderAvailable`], as [`create_kek`] would: root couldn't
-/// create one either.
+/// persistent KEKs (production, not root): an existing KEK is returned as
+/// [`create_kek`] returns it, and when there is none only the Ephemeral
+/// provider -- whose KEK lives and dies in this process, so only this
+/// process can make it -- may create one. An application calling
+/// `hkdfguard_create_kek` at startup for a KEK an administrator
+/// provisioned therefore still succeeds. Fails with
+/// [`Error::AccessDenied`] if the walk finds none -- or, when no allowed
+/// provider is present at all, with [`Error::NoProviderAvailable`], as
+/// [`create_kek`] would: root couldn't create one either.
 pub fn create_kek_unprivileged(service: &str) -> Result<(Arc<dyn KekProvider>, Box<dyn KekHandle>)> {
-    match walk_chain(service, |provider_type| provider_type == ProviderType::Ephemeral, Error::KekNotFound) {
+    let created = match select_existing(service) {
+        Err(Error::KekNotFound) => walk_chain(service, |provider_type| provider_type == ProviderType::Ephemeral, Error::KekNotFound),
+        found_or_failed => found_or_failed,
+    };
+    match created {
         Err(Error::KekNotFound) => Err(Error::AccessDenied(
             "no KEK exists for this service, and under the production security model only root creates one \
              (run `hkdfguard provision` as root)",
@@ -902,6 +917,43 @@ mod tests {
         assert!(matches!(crate::crypto::unwrap("com.company.orders", &below), Err(Error::Provider(_))));
     }
 
+    // A service keeps the KEK it has: `create_kek` agrees with `kek_exists`
+    // and `wrap` about where that is, and makes no second key on an earlier
+    // provider that is present and holds none for the service. (It used
+    // to, moving the service there: everything already wrapped was then
+    // refused, and nothing recorded a creation.)
+    #[test]
+    #[serial]
+    #[cfg(all(feature = "external-secret", feature = "ephemeral"))]
+    fn create_kek_leaves_a_service_on_the_later_provider_that_holds_its_kek() {
+        let _order = write_policy("preferred_order = [\"ephemeral\", \"external-secret\"]\n[selection]\nmode = \"prefer\"\n");
+        let service = "com.company.stayshome";
+        let mount = crate::secure_file::private_tempdir();
+        let _secret_mount = crate::policy::test_support::secret_mount(mount.path());
+        let secret = mount.path().join(service);
+        std::fs::write(&secret, random_kek_for_tests()).unwrap();
+        std::fs::set_permissions(&secret, <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o600)).unwrap();
+        let dek = [7u8; crate::crypto::DEK_LEN];
+        let before = crate::crypto::wrap(service, &dek).unwrap();
+
+        assert!(kek_exists(service).unwrap());
+        for created in [create_kek(service), create_kek_unprivileged(service)] {
+            let (provider, handle) = created.unwrap();
+            assert_eq!(provider.provider_type(), ProviderType::ExternalSecret);
+            assert_eq!(handle.key_id(), format!("external:{service}").as_bytes());
+        }
+        let ephemeral = construct_provider(ProviderType::Ephemeral).unwrap();
+        assert!(!ephemeral.kek_exists(service).unwrap(), "no key was made on the earlier provider");
+        assert_eq!(*crate::crypto::unwrap(service, &before).unwrap(), dek);
+        let after = crate::crypto::wrap(service, &dek).unwrap();
+        assert_eq!(crate::payload::Payload::from_bytes(&after).unwrap().provider_type, ProviderType::ExternalSecret);
+
+        // A service with no KEK anywhere is still created on the first
+        // provider that can.
+        let (provider, _) = create_kek("com.company.stayshome.new").unwrap();
+        assert_eq!(provider.provider_type(), ProviderType::Ephemeral);
+    }
+
     #[test]
     #[serial]
     #[cfg(all(feature = "external-secret", feature = "ephemeral"))]
@@ -923,7 +975,10 @@ mod tests {
         // planted on Ephemeral takes the service's wraps.
         let planted = {
             let _unpinned = write_policy(ORDER);
-            let (provider, _) = create_kek(service).unwrap();
+            // Placed there directly, as its maker would: `create_kek` itself
+            // leaves a service that has a KEK where it is.
+            construct_provider(ProviderType::Ephemeral).unwrap().load_kek(service, true).unwrap();
+            let (provider, _) = select_existing(service).unwrap();
             assert_eq!(provider.provider_type(), ProviderType::Ephemeral);
             crate::crypto::wrap(service, &dek).unwrap()
         };

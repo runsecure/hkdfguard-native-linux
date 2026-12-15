@@ -213,6 +213,10 @@ int hkdfguard_harden_process_with_flags(unsigned int flags);
  * strongest available, policy-allowed provider) if it does not already.
  * Idempotent: safe to call again for a `service` that already has one --
  * this just confirms it's still there, doesn't rotate or recreate it.
+ * That holds wherever the KEK is: a service whose KEK is on a provider
+ * later in the policy order keeps it, and no second KEK is made on an
+ * earlier provider that holds none for it (which would move the service
+ * there, and leave everything already wrapped unable to unwrap).
  *
  * This is the *only* way a KEK ever gets created: hkdfguard_wrap_dek and
  * hkdfguard_generate_and_wrap_dek both return HKDFGUARD_ERR_KEK_NOT_FOUND
