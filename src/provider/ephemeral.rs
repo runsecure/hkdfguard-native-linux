@@ -83,13 +83,19 @@ static PROCESS_KEYS: OnceLock<Arc<Mutex<KeyStore>>> = OnceLock::new();
 /// Set by [`refuse_in_this_process`].
 static REFUSED: AtomicBool = AtomicBool::new(false);
 
-/// Makes this provider refuse to create a key in this process from now on
-/// (see the module docs). Asked only for an existing key, `load_kek`
-/// answers "none here", as `kek_exists` does, so a policy that lists a
-/// persistent provider ahead of this one keeps working: `create_kek`
-/// looks for an existing key along the whole chain before creating one.
+/// Makes this provider refuse every `load_kek` in this process from now on,
+/// saying why (see the module docs). `kek_exists` still answers "no", and
+/// `create_kek` passes this provider over when it looks for an existing
+/// key ([`refused_in_this_process`]), so a policy that lists a persistent
+/// provider ahead of this one keeps working.
 pub fn refuse_in_this_process() {
     REFUSED.store(true, Ordering::SeqCst);
+}
+
+/// Whether [`refuse_in_this_process`] has been called: if so, this process
+/// has never created an ephemeral key, and holds none.
+pub(crate) fn refused_in_this_process() -> bool {
+    REFUSED.load(Ordering::SeqCst)
 }
 
 /// What every key page starts with ([`KeyPage::intact`]). No byte of it is
@@ -373,26 +379,10 @@ impl KekProvider for EphemeralProvider {
     }
 
     fn load_kek(&self, service: &str, create_if_missing: bool) -> Result<Box<dyn KekHandle>> {
-        self.load_kek_unless_refused(service, create_if_missing, REFUSED.load(Ordering::SeqCst))
-    }
-}
-
-impl EphemeralProvider {
-    // `load_kek`, with whether this process refuses ephemeral keys passed in
-    // so a test can ask without turning the provider off for its process.
-    //
-    // A refused process never creates a key, so it never holds one: a
-    // lookup alone is answered "none here" (`KeyNotProvisioned`), as
-    // `kek_exists` answers it. Refusing that too would stop the chain at
-    // `create_kek`'s first pass, which looks for an existing key before any
-    // provider creates one -- and a persistent provider ahead of this one
-    // in the policy order would never get to create the service's key.
-    // Only being asked to create one is refused.
-    fn load_kek_unless_refused(&self, service: &str, create_if_missing: bool, refused: bool) -> Result<Box<dyn KekHandle>> {
-        if refused {
-            if !create_if_missing {
-                return Err(Error::KeyNotProvisioned("ephemeral keys are not used by this process"));
-            }
+        // A lookup is refused too, not answered "none here": `wrap` in the
+        // CLI must say why it can't use this provider, not send the user to
+        // provision a key it would then refuse to create.
+        if REFUSED.load(Ordering::SeqCst) {
             return Err(Error::Provider(
                 "ephemeral keys exist only inside the process that creates them, so a key created here would \
                  be gone when this command exits and could never unwrap anything for the application. Wrap \
@@ -432,26 +422,6 @@ mod tests {
     use super::*; // bring `EphemeralProvider`, `KekHandle`, etc. into scope
     use std::sync::Arc;
     use std::thread;
-
-    #[test]
-    fn a_refusing_process_declines_a_lookup_and_refuses_only_a_create() {
-        // The CLI's case: `create_kek` first walks the chain for an existing
-        // key (create_if_missing = false). The answer must be "none here",
-        // or a PKCS#11 or TPM provider ahead in the order never gets the
-        // second pass in which it creates the key.
-        let provider = EphemeralProvider::new();
-        let service = "com.example.ephemeral.refusing";
-        assert!(matches!(
-            provider.load_kek_unless_refused(service, false, true),
-            Err(Error::KeyNotProvisioned(_))
-        ));
-        match provider.load_kek_unless_refused(service, true, true) {
-            Err(Error::Provider(msg)) => assert!(msg.contains("exist only inside the process"), "{msg}"),
-            Err(e) => panic!("a create must be refused with the reason, got {e:?}"),
-            Ok(_) => panic!("a create must be refused"),
-        }
-        assert!(!provider.kek_exists(service).unwrap(), "nothing was created");
-    }
 
     #[test]
     fn probe_and_provider_type() {
