@@ -159,12 +159,16 @@ the CRB repository (`sudo dnf config-manager --set-enabled crb`).
 ```sh
 tar -xzf hkdfguard-0.9.4-sles16-amd64.tar.gz
 cd hkdfguard-0.9.4-sles16-amd64
-sudo zypper install --allow-unsigned-rpm ./libhkdfguard1-*.rpm ./hkdfguard-0*.rpm
+sudo rpm --import https://raw.githubusercontent.com/runsecure/hkdfguard-native-linux/main/packaging/repo/hkdfguard-signing-key.asc
+sudo zypper install ./libhkdfguard1-*.rpm ./hkdfguard-0*.rpm
 ```
 
-The packages in a release are not signed individually; their integrity comes
-from the attestation and checksums you verified above, so zypper needs
-`--allow-unsigned-rpm` for these local files.
+From 0.9.4 the RPMs are signed with the project's package signing key,
+[packaging/repo/hkdfguard-signing-key.asc](../packaging/repo/hkdfguard-signing-key.asc),
+and zypper refuses them until that key is imported. The signature is added
+before the release is attested, so the attestation and checksums you
+verified above cover the signed files. The `.deb` packages are not signed
+individually.
 
 **Check the installation**
 

@@ -82,6 +82,16 @@ jobs:
       - name: Install the toolchain pinned in rust-toolchain.toml
         run: rustup toolchain install
 
+      # Before the assets are assembled and attested, so the signed RPM is
+      # the attested one, and the one package-repos.yml later publishes.
+      - name: Sign the RPMs
+        env:
+          PACKAGE_SIGNING_KEY: ${{ secrets.PACKAGE_SIGNING_KEY }}
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends rpm gnupg
+          packaging/sign-rpms.sh release/artifacts
+
       - name: Assemble release assets
         run: |
           cargo fetch --locked
