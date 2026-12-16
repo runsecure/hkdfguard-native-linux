@@ -1,7 +1,7 @@
 # Specification: native encrypt and decrypt with implicit key-file sessions, version 1
 
-**Status:** Draft for implementation · **Date:** 2026-12-14, revised 2026-12-14 (caller identity, unloading, Windows details)
-**Decision record:** [ADR-0003](../adr/0003-native-aead-sessions.md)
+**Status:** Draft for implementation · **Date:** 2026-12-14, revised 2026-12-14 (caller identity, unloading, Windows details), amended 2026-12-16 (wrapped-key sessions, §16; DEK age and re-wrapping, §17)
+**Decision records:** [ADR-0003](../adr/0003-native-aead-sessions.md); [ADR-0005](../adr/0005-wrapped-key-sessions.md) for wrapped-key sessions, DEK age and re-wrapping (§16, §17)
 **Applies to:** hkdfguard-native-linux (reference), hkdfguard-native-mac, hkdfguard-native-windows
 **Canonical copy:** `hkdfguard-native-linux/docs/specs/aead-sessions-v1.md`. The Mac and Windows
 repositories carry byte-identical copies. Change the canonical copy first, then copy it.
@@ -29,7 +29,11 @@ In scope:
 - memory protection (§7);
 - encryption budgets (§8);
 - policy settings (§9), audit events (§10), testing (§11) and documentation (§12);
-- the `hkdfguard decrypt` command in each platform's CLI (§15).
+- the `hkdfguard decrypt` command in each platform's CLI (§15);
+- wrapped-key sessions: three more functions that encrypt and decrypt with a DEK whose
+  wrapped payload the caller passes in memory instead of a key file (§16, ADR-0005);
+- the DEK's creation time in every payload, policy age limits, and re-wrapping a DEK under
+  the current KEK (§17, ADR-0005).
 
 Out of scope for v1:
 
@@ -67,6 +71,8 @@ match your implementation.
 | I | The policy's `idle_seconds`. |
 | Suspended | The session's keys are wiped; calls fail until a refresh succeeds. |
 | Boot clock | A monotonic clock that keeps counting while the machine sleeps (§5.8). |
+
+The terms of wrapped-key sessions (payload, payload fingerprint) are in §16.1.
 
 ---
 
@@ -180,8 +186,9 @@ types and layouts. On Windows every function carries `HKDFGUARD_API`. Both funct
 boundary: a caught one returns `HKDFGUARD_ERR_INTERNAL_ERROR`, with `out` zeroed as for
 any failure.
 
-These are the only new exports. Sessions are internal; nothing opens, closes, refreshes
-or inspects one through the ABI.
+These are the only new exports for key-file sessions. Sessions are internal; nothing
+opens, closes, refreshes or inspects one through the ABI. Wrapped-key sessions add three
+more (§16.2).
 
 ### 4.1 Constants
 
@@ -217,8 +224,12 @@ every header.
 #define HKDFGUARD_ERR_CIPHERTEXT_MALFORMED      (-116) /* the value is not strict, padded, standard base64, or decodes to fewer than 28 bytes */
 #define HKDFGUARD_ERR_CIPHERTEXT_AUTH_FAILED    (-117) /* tag check failed: tampered, truncated, wrong AAD, wrong algorithm, or another DEK */
 #define HKDFGUARD_ERR_MEMORY_PROTECTION_FAILED  (-118) /* key memory could not be locked, or put in isolated memory (secretmem / VBS enclave), and the policy requires it */
-/* -119..-127 reserved. */
+#define HKDFGUARD_ERR_KEY_ROTATION_REQUIRED     (-119) /* §17.4 */
+#define HKDFGUARD_ERR_PAYLOAD_EXPIRED           (-120) /* §17.4 */
+/* -121..-127 reserved. */
 ```
+
+-119 and -120 enforce the DEK age limits of §17; their full comments are in §17.4.
 
 Either function can also return, on the call that opens a session:
 
@@ -326,6 +337,7 @@ provider.
 - All three libraries move to version **0.9.3** together. The Windows `VERSIONINFO` and
   the Mac `DYLIB_CURRENT_VERSION` let .NET's loaders require 0.9.3 before binding the
   new symbols.
+- The wrapped-key functions come later, in 0.9.5 (§16.2.6).
 
 ### 4.6 Algorithm availability by platform
 
@@ -714,7 +726,8 @@ made must be protected too. Each session's slot holds two key regions:
 - **staging:** where every reveal, the first and each refresh, does all its work.
 
 Size the slab for two regions per session at the `max_sessions` ceiling (64). (Windows
-key objects MAY instead grow in locked chunks: §7.2.)
+key objects MAY instead grow in locked chunks: §7.2.) Wrapped-key sessions have
+their own slots, in locked chunks that grow as sessions open (§16.8).
 
 A reveal MUST:
 
@@ -813,6 +826,7 @@ neither the process nor the normal (VTL0) kernel can read it.
   key per process). The increment that reaches exactly 2^28 writes event 1011.
 - Not counted across processes or hosts. The docs say so, and say that rotating the DEK is
   the remedy.
+- Wrapped-key sessions share this registry with key-file sessions (§16.9).
 
 ---
 
@@ -846,6 +860,8 @@ headroom. 64 is the hard ceiling, and the protected slab is sized for it.
 - A policy change takes effect for an open session at its next refresh attempt (§5.4).
   Lowering `max_sessions` below the number open evicts nothing; new opens are refused
   until enough end.
+- Wrapped-key sessions add `[session] max_wrapped_sessions` (§16.7), and DEK age limits
+  add a `[payloads]` table (§17.3).
 
 ---
 
@@ -871,6 +887,10 @@ the C function a call came through (`hkdfguard_encrypt`, `hkdfguard_decrypt`), o
 
 `algorithm` is written as `aesgcm256` or `chachapoly`.
 
+Wrapped-key sessions write these events with `key_source=payload` and `payload_sha256`
+in place of `key_file` (§16.10). Events 1008 and 1010 add `dek_created_at`, and §17.7
+adds events 1016 and 2014.
+
 Refresh failures are audited with the existing failure events (2000 for
 `KEK_ACCESS_DENIED`, including an `IDENTITY_CHANGED` attempt; 2003, 2004, 2005 for the
 rest) and `op=session_refresh`, at most once per attempt. They name the session's identity: on
@@ -887,7 +907,8 @@ audited. Caller mistakes (`INVALID_ARGUMENT`, `BUFFER_TOO_SMALL`, `INVALID_SERVI
 ## 11. Testing requirements
 
 A platform's implementation is not done until all of these pass in its normal test run
-and CI.
+and CI. Wrapped-key sessions add the tests of §16.11, and DEK age and re-wrapping those
+of §17.8.
 
 ### 11.1 Known-answer tests (vectors)
 
@@ -1108,6 +1129,7 @@ Record the numbers, and the cost of the first (opening) call per provider, in th
   `examples/encrypt_decrypt.c`; Windows and macOS follow their existing example
   conventions.
 - **ADR-0003:** Linux holds it. Mac and Windows add a one-paragraph ADR that points to it.
+- **Wrapped-key sessions:** §16.12. **DEK age and re-wrapping:** §17.9.
 
 ---
 
@@ -1154,6 +1176,15 @@ Resolved:
 - Windows 10 is outside the support matrix for encrypt and decrypt, for both algorithms
   (§4.6), pending the Windows agent's confirmation on a Windows 10 host that it lacks
   ChaCha20-Poly1305.
+- Keys not held in files (ADR-0005, §16): the caller holds the wrapped payload and
+  passes it on each call; the session is found by the payload's fingerprint and
+  refreshed like a key file's; the caller owns rotation; no new status codes;
+  `max_wrapped_sessions` defaults to 16 with a ceiling of 256; the CLI's `decrypt` takes
+  key files only.
+- DEK age (ADR-0005 decisions 11–12, §17): every payload carries an authenticated
+  `dek_created_at`, set only by the library on first wrap; optional encrypt and use age
+  limits; `hkdfguard_rewrap_dek` and CLI `rewrap` keep the age. The version 1 format
+  changes in place.
 
 Still open:
 
@@ -1168,6 +1199,12 @@ Still open:
    `max_sessions` caps at 64. Is that ceiling enough for the impersonating deployments
    the Windows README supports, or should the ceiling, or the default for such hosts,
    change?
+5. How applications learn a DEK's age before a limit refuses it (ADR-0005). Read-only
+   functions returning a payload's authenticated `dek_created_at`
+   (`hkdfguard_wrapped_key_info`, `hkdfguard_key_file_info`) were considered and are not
+   part of this specification. The alternative is the audit trail only, where event 2014
+   (§17.7) records a DEK refused or ended by an age limit. Until this is decided,
+   applications learn of it from `KEY_ROTATION_REQUIRED` and `PAYLOAD_EXPIRED`.
 
 ---
 
@@ -1350,3 +1387,721 @@ authentication failure.
   process and to `/proc/<pid>/environ`, so prefer piping `--raw` straight into the
   consumer.
 - The CLI man page where one exists (Linux `debian/hkdfguard.manpages`).
+
+---
+
+## 16. Wrapped-key sessions (ADR-0005)
+
+This section specifies [ADR-0005](../adr/0005-wrapped-key-sessions.md): encrypt and
+decrypt with a DEK whose wrapped payload the caller holds in memory and passes on every
+call, instead of a key file. The library reveals the DEK into a session exactly as it does
+for a key file, and the caller never sees it. Everything in §1–§15 applies to these
+sessions unless this section says otherwise; where it does, the difference is that the
+payload takes the key file's place.
+
+### 16.1 Terms
+
+| Term | Meaning |
+|---|---|
+| Payload | A wrapped DEK, as `hkdfguard_generate_and_wrap_dek` or `hkdfguard_wrap_dek` returns it and a key file holds it: at most `HKDFGUARD_WRAPPED_MAX_LEN` bytes. Not secret: it opens only through the service's KEK. |
+| Wrapped-key session | A session (§2) whose DEK was revealed from a payload passed by the caller. Identified by (caller identity, service, payload) (§16.3). |
+| Key-file session | A session of §5, identified by (caller identity, service, key file path). |
+| Payload fingerprint | SHA-256 of the payload bytes. The session cache's index for wrapped-key sessions, and the `payload_sha256` of their audit events. |
+
+### 16.2 C ABI
+
+Added to each platform's `hkdfguard.h` with the same names, numbers and types, with
+`HKDFGUARD_API` on Windows, `extern "C"`, returning `int`, and with the panic and
+exception rule of §4.
+
+```c
+int hkdfguard_encrypt_wrapped(
+    const char* service,
+    const uint8_t* payload, int payload_len,
+    int algorithm,
+    const uint8_t* aad, int aad_len,
+    const uint8_t* plaintext, int plaintext_len,
+    char* out, int* out_len);
+
+int hkdfguard_decrypt_wrapped(
+    const char* service,
+    const uint8_t* payload, int payload_len,
+    int algorithm,
+    const uint8_t* aad, int aad_len,
+    const char* value, int value_len,
+    uint8_t* out, int* out_len);
+
+int hkdfguard_wrapped_key_release(
+    const char* service,
+    const uint8_t* payload, int payload_len);
+```
+
+The value format is §3's, unchanged: a value sealed by `hkdfguard_encrypt_wrapped`
+decrypts with `hkdfguard_decrypt` given a key file holding the same DEK, and the reverse.
+No function is added that returns a DEK. Keys are generated with the existing
+`hkdfguard_generate_and_wrap_dek`, which returns only the payload.
+
+#### 16.2.1 Buffer conventions
+
+§4.3 applies to the AEAD functions, with these additions for `payload`:
+
+- `payload` is a pointer input that is never NULL and `payload_len` is at least 1
+  (`INVALID_ARGUMENT` otherwise). `payload_len` above `HKDFGUARD_WRAPPED_MAX_LEN` is
+  `PAYLOAD_MALFORMED`, as `hkdfguard_unwrap_dek` refuses it, before any of it is parsed.
+- `out` MUST NOT overlap `payload` (`INVALID_ARGUMENT`, nothing written).
+- The payload is read, never modified, and the library keeps its own copy (§16.4). The
+  caller may free or reuse its buffer as soon as the call returns.
+
+#### 16.2.2 `hkdfguard_encrypt_wrapped`
+
+The order of checks is normative:
+
+1. Arguments (§4.3, §16.2.1) → `INVALID_ARGUMENT`.
+2. `algorithm` not 1 or 2 → `ALGORITHM_UNSUPPORTED`.
+3. `service` invalid → `INVALID_SERVICE_NAME`, with the rules of wrap and unwrap.
+4. `payload_len > HKDFGUARD_WRAPPED_MAX_LEN` → `PAYLOAD_MALFORMED`.
+5. Capacity `< HKDFGUARD_AEAD_VALUE_LEN(plaintext_len) + 1` → `BUFFER_TOO_SMALL` with that
+   size. A size probe never looks up or opens a session.
+6. Find or open the session (§16.3, §16.4). Its failures are returned unchanged.
+7. Suspended, or past its hard expiry (§5.6) → `SESSION_SUSPENDED`.
+8. Consume one unit of budget (§8). At the limit → `ENCRYPTION_LIMIT_REACHED`.
+9. Encrypt (§3.5). An RNG or cipher failure → `CRYPTO_ERROR`; the unit is not refunded.
+
+Once the session is open, encrypt never reaches a provider, never reads the policy, never
+blocks on a refresh, and writes no audit record except events 1011 and 2010.
+
+#### 16.2.3 `hkdfguard_decrypt_wrapped`
+
+1. Arguments (§4.3, §16.2.1) → `INVALID_ARGUMENT`.
+2. `algorithm` not 1 or 2 → `ALGORITHM_UNSUPPORTED`.
+3. `service` invalid → `INVALID_SERVICE_NAME`.
+4. `payload_len > HKDFGUARD_WRAPPED_MAX_LEN` → `PAYLOAD_MALFORMED`.
+5. The value (§3.4, §3.5 steps 1–2) → `CIPHERTEXT_MALFORMED`. A malformed value never
+   opens a session.
+6. Capacity `< decoded length − 28` → `BUFFER_TOO_SMALL` with that size.
+7. Find or open the session (§16.3, §16.4).
+8. Suspended or expired → `SESSION_SUSPENDED`.
+9. Decrypt. A failed tag check → `CIPHERTEXT_AUTH_FAILED`, with event 2011.
+
+Decrypt never uses budget. Once the session is open it never reaches a provider.
+
+#### 16.2.4 `hkdfguard_wrapped_key_release`
+
+1. `payload` NULL or `payload_len < 1` → `INVALID_ARGUMENT`.
+2. `service` invalid → `INVALID_SERVICE_NAME`.
+3. `payload_len > HKDFGUARD_WRAPPED_MAX_LEN` → `PAYLOAD_MALFORMED`.
+4. If this is a forked child, forget the inherited cache first (§6.3).
+5. Look up the caller's session for (identity, service, payload) (§16.3). If there is
+   none, return `OK`.
+6. End it (§16.6): remove it from the cache, take it exclusively (waiting for encrypt and
+   decrypt calls already using it), wipe it, and abandon any refresh attempt in flight.
+   Return `OK`.
+
+Release never reads the policy, never reaches a provider and never waits for a refresh
+attempt. It is idempotent: releasing twice, or releasing a payload never used, is `OK`. It
+ends only the calling identity's session. A later call with the payload opens a new
+session, with a new reveal and a new event 1008.
+
+#### 16.2.5 Status codes
+
+No codes of their own. The three functions return the codes of `hkdfguard_encrypt` and
+`hkdfguard_decrypt` (§4.2, §4.4) with the same meanings, except that every code
+`hkdfguard_open_file` returns for a key file (`FILE_*`, `LINUX_GROUP_INVALID`) is
+replaced by the payload's codes from `hkdfguard_unwrap_dek`: `PAYLOAD_MALFORMED`,
+`PAYLOAD_UNSUPPORTED` and `PAYLOAD_AUTH_FAILED` (wrong service, a tampered payload, or a
+payload made under another KEK), with the meanings unwrap gives them. The DEK age codes
+of §17.4 (`KEY_ROTATION_REQUIRED`, `PAYLOAD_EXPIRED`) apply to them as to key-file
+sessions.
+
+#### 16.2.6 Exports and versions
+
+- The three functions are added to Linux `debian/libhkdfguard1.symbols` as `@Base 0.9.5`,
+  to the Windows export list, and to the Mac dylib's exported symbols.
+- They first ship in **0.9.5** on all three platforms. A binding requires 0.9.5, or probes
+  `hkdfguard_encrypt_wrapped` (for .NET on Linux, with `NativeLibrary.TryGetExport`),
+  before binding them.
+
+### 16.3 Session identity
+
+A wrapped-key session is identified by **(caller identity, normalized service, payload
+bytes)**:
+
+- the caller identity exactly as §5.1 defines and reads it, on every call;
+- the service as `cstr_to_service` (or the platform's equivalent) normalizes it;
+- the payload's bytes, all of them.
+
+The lookup indexes by the payload fingerprint (SHA-256 of the payload) with the identity
+and service, then MUST compare the stored payload with the argument byte for byte before
+using the session. A lookup touches neither the filesystem nor a provider and MUST NOT
+allocate on the hit path where the platform allows it. Computing the fingerprint on every
+call is expected; §16.11 measures it.
+
+Consequences, which the docs state:
+
+- Two payloads wrapping the same DEK (re-wrapped, or wrapped under a rotated KEK) are two
+  sessions, each counted against `max_wrapped_sessions`. They share the DEK's budget
+  (§16.9).
+- A payload passed here and the same payload in a key file are two sessions, one of each
+  kind, and also share the budget.
+- The same payload under another service is another session, and its open fails with
+  `PAYLOAD_AUTH_FAILED`.
+- Another identity presenting the same payload opens its own session, with every check
+  run for it; it never uses another identity's (§5.1).
+
+Wrapped-key sessions and key-file sessions live in one cache (§6.1) or two, at the
+implementation's choice, but a lookup of one kind never finds a session of the other.
+
+### 16.4 Opening
+
+§5.2 applies, with step 3 replaced by:
+
+1. Read the policy once (§9). Unusable → `POLICY_INVALID`.
+2. At `max_wrapped_sessions` open wrapped-key sessions (§16.7) → `SESSION_LIMIT_REACHED`.
+   A session past its idle timeout is evicted first, as §5.5 says.
+3. Parse the payload with every structural check `hkdfguard_unwrap_dek` makes, before any
+   provider is reached → `PAYLOAD_MALFORMED` or `PAYLOAD_UNSUPPORTED`.
+4. Allocate the key slot in protected memory (§7, §16.8). Locked memory required and
+   unavailable → `MEMORY_PROTECTION_FAILED`.
+5. Reveal: run every check `hkdfguard_unwrap_dek(service, payload, …)` runs (the same
+   provider walk, fingerprint check, policy and lower-provider rules), on the protected
+   reveal path of §7.4. Any error is returned unchanged, and staging is wiped.
+6. Derive `K_chacha` into the slot.
+7. Store a copy of the payload and its fingerprint, for lookups and refresh. They are not
+   secret and live in ordinary memory, and are wiped when the session ends.
+8. Store the caller identity, and on Windows the duplicated token, as §5.2 step 3.8 does,
+   with the same refusal if it can't be duplicated at impersonation level.
+9. On Windows, pin the DLL if no session has done so yet (§5.10).
+10. Register the session, schedule its first refresh at `now + R`, and write event 1008
+    (plus 1010 if F = 0) with `key_source=payload` (§16.10).
+
+Concurrent first use, failed opens and their auditing are §5.2's, with
+`op=hkdfguard_encrypt_wrapped` or `op=hkdfguard_decrypt_wrapped`.
+
+### 16.5 Refresh and suspension
+
+§5.3, §5.4 and §5.6–§5.9 apply unchanged, except that §5.4 step 2's attempt is:
+
+1. read the policy, and take R, F and I from it for this session from now on (an unusable
+   policy is a failed attempt, `POLICY_INVALID`);
+2. re-run the reveal of §16.4 step 5 on the stored payload, into staging.
+
+There is no file to re-read and no change detection: §5.4 step 2.2 and 2.3 don't apply,
+and a wrapped-key session never ends because its key changed. The identity check of §5.4
+(Linux and macOS `IDENTITY_CHANGED`; Windows impersonation of the stored token) applies.
+The DEK commitment check of §5.6 applies: a reveal of the stored payload that produces a
+different DEK is a failure, audited as event 2003.
+
+So a revoked KEK, a removed provider key or a policy that no longer allows the provider
+suspends a wrapped-key session within `R × (F + 1)`, as it does a key-file session, and a
+later successful refresh resumes it.
+
+### 16.6 Ending a session
+
+A wrapped-key session ends, and is wiped and removed, when:
+
+- **it has been idle** for more than I seconds, as §5.5 says;
+- **the caller releases it** (§16.2.4);
+- **the process forked** and this is the child (§6.3).
+
+Ending is not audited, as §5.5 says. An attempt in flight when its session ends is
+abandoned, its output is wiped when it returns, and the slot is not reused until then.
+
+Ending a wrapped-key session loses nothing: the caller still holds the payload, and its
+next call opens the session again. The docs say so, and that ending a session is not
+destroying a key: a key is gone only when every copy of its payload is gone, or the
+service's KEK can no longer unwrap it.
+
+### 16.7 Policy
+
+One new setting, beside the others of §9:
+
+| Meaning | Default | Range | Linux `/etc/hkdfguard/policy.toml` | macOS policy plist key | Windows `HKLM\Software\Policies\HkdfGuard` value |
+|---|---|---|---|---|---|
+| Most wrapped-key sessions per process | 16 | 1–256 | `[session] max_wrapped_sessions` | `SessionMaxWrappedSessions` (integer) | `SessionMaxWrappedSessions` (REG_DWORD) |
+
+- It is counted as `max_sessions` counts key-file sessions, and separately from them, so
+  neither kind can take the other's places. A value out of range makes the whole policy
+  invalid, as §9 says.
+- Every other `[session]` setting (R, F, `allow_fail_open`, I, `require_locked_memory`,
+  `use_secretmem` / `SessionUseVbsEnclave`) applies to wrapped-key sessions as to
+  key-file sessions.
+- Lowering it below the number open evicts nothing; new opens are refused until enough
+  end.
+- Administrators set it like any other policy value. On Linux,
+  `packaging/policy.toml.example`, `packaging/overlay/policy.dev.toml` and the `[session]`
+  examples in `docs/configuration.md` show it with its default and range
+  (`max_wrapped_sessions = 16   # 1..256`). The parser rejects unknown keys, so they show it
+  only from the release that implements it.
+
+There is no setting that enables or restricts wrapped-key sessions per service: they grant
+nothing `hkdfguard_unwrap_dek` doesn't (ADR-0005 decision 9), and the KEK checks of every
+reveal are their access control.
+
+### 16.8 Memory
+
+§7 applies unchanged, including the protected reveal path (§7.4), with these additions:
+
+- **Slab.** Wrapped-key sessions have their own slots, two regions each, separate from
+  the 64 key-file sessions. Their part of the slab is not reserved at the ceiling (256): it
+  grows in locked chunks as sessions open, each chunk locked when it is allocated, and a
+  chunk that can't be locked follows the `require_locked_memory` rule of §7.2. Chunks are
+  never moved, so a session's slot keeps its address for its life; freed slots are reused
+  before a new chunk is allocated. A process that never uses wrapped-key sessions maps none.
+  The admin docs give the locked memory one session needs, so a host can size
+  `RLIMIT_MEMLOCK` (Windows: the minimum working set) for the `max_wrapped_sessions` it
+  sets.
+- **§7.1.** The stored payload copy, like a key file's payload, is not secret. The DEK and
+  `K_chacha` are **MUST**, as for every session.
+- **The caller's payload buffer** is the caller's. The library never writes it.
+
+### 16.9 Encryption budget
+
+§8 applies unchanged. The registry counts per DEK and algorithm, so every session holding
+one DEK, of either kind, shares one count, and the count survives idle eviction, release
+and reopening. At the limit, `ENCRYPTION_LIMIT_REACHED`: the remedy for a wrapped key is a
+new payload from `hkdfguard_generate_and_wrap_dek`. The docs say so.
+
+### 16.10 Audit
+
+Wrapped-key sessions write the events of §10 under the same conditions as key-file
+sessions, with these field changes:
+
+- `key_source=payload` is added;
+- `key_file` is omitted, and `payload_sha256` (the payload fingerprint) identifies the
+  session instead: 1008 and 1010 already carry it, and 1009, 1011, 1012, 2009, 2010 and
+  2011 carry it in place of `key_file`;
+- `op=` is `hkdfguard_encrypt_wrapped` or `hkdfguard_decrypt_wrapped`, or
+  `session_refresh` for the refresher.
+
+Key-file sessions' events are unchanged; a record without `key_source` is a key-file
+session's. Release is not audited, as no session end is (§5.5). Opening and refresh
+failures are audited as the matching unwrap failure (2000, 2003, 2004, 2005).
+
+### 16.11 Testing
+
+Each platform adds these to §11; they are part of its definition of done.
+
+**Vectors.** Wrap the vectors' DEK with `hkdfguard_wrap_dek` under a test service and pass
+the payload directly: every `valid[]` value decrypts with `hkdfguard_decrypt_wrapped`,
+every `invalid[]` value fails with its `expect` code, and every plaintext round-trips
+through `hkdfguard_encrypt_wrapped`. Values cross-decrypt with `hkdfguard_decrypt` given a
+key file holding the same payload, in both directions.
+
+**Behaviour:**
+
+- **Round trips.** Both algorithms, the plaintext lengths of §11.2, with and without AAD,
+  with payloads from `hkdfguard_generate_and_wrap_dek` on every provider the platform can
+  test.
+- **Arguments.** The §11.2 buffer cases. A NULL `payload` or `payload_len` 0 →
+  `INVALID_ARGUMENT`; `out` overlapping `payload` → `INVALID_ARGUMENT`, nothing written;
+  `payload_len = HKDFGUARD_WRAPPED_MAX_LEN + 1` → `PAYLOAD_MALFORMED` with no provider
+  call; a size probe opens no session (provider counter at 0). The caller's payload buffer
+  is unchanged after every call (checksum it).
+- **Payload errors.** A truncated payload, one with an unknown version, and one with a
+  flipped byte → `PAYLOAD_MALFORMED`, `PAYLOAD_UNSUPPORTED` and `PAYLOAD_AUTH_FAILED`, and
+  nothing cached (the next call tries again). The right payload under the wrong service →
+  `PAYLOAD_AUTH_FAILED`.
+- **Session identity.**
+  - A second call with the same payload makes no provider call and writes no 1008.
+  - A copy of the payload in a different buffer finds the same session.
+  - A payload differing in one byte opens (and fails) separately.
+  - Through a fingerprint seam that maps two payloads to one index, the byte comparison
+    keeps them apart.
+  - Two payloads of one DEK (wrap the same DEK twice) are two sessions and share one
+    budget.
+  - A payload passed here and the same payload in a key file are two sessions, sharing one
+    budget, and each decrypts the other's values.
+  - 16 threads making their first call with one new payload cause exactly one open.
+- **Caller identity.** The §11.2 identity tests, with a payload in place of the key file:
+  Linux after `setresuid`/`setresgid`, a new session and a new 1008; Windows impersonation
+  of a restricted token, its own session.
+- **Release.**
+  - Release then encrypt: a new reveal and a new 1008.
+  - Release of a payload never used, and a second release: `OK`.
+  - Release by another identity doesn't end the caller's session.
+  - The slot reads as zeroes once release has returned (slot probe).
+  - 16 threads encrypting while another releases and re-uses the payload: every call
+    returns `OK`, every value decrypts, no sanitizer report.
+  - Release during a hung refresh returns without waiting; the slot is reused only after
+    the attempt returns.
+- **Limits.** `max_wrapped_sessions` + 1 distinct payloads → `SESSION_LIMIT_REACHED`; a
+  release or an idle eviction frees a place; key-file sessions and wrapped-key sessions
+  don't count against each other.
+- **Idle eviction.** With the test clock, a session unused for I is wiped and the next call
+  reopens it from the payload (a new 1008), and values made before still decrypt.
+- **Refresh and suspension.** The §11.2 refresh cases against a wrapped-key session: F
+  failures → `SESSION_SUSPENDED` with the keys wiped and 2009; a success resumes with 1009;
+  hard expiry; fail-open; a DEK-substitution seam is a 2003 failure. No refresh attempt
+  reads a file (filesystem seam or `strace` on Linux).
+- **Revocation, end to end**, as §11.2, with a payload in place of the key file: after
+  R × (F + 1), encrypt returns `SESSION_SUSPENDED`.
+- **Fork.** The child's first call with an inherited payload opens its own session (a new
+  1008 with the child's pid) and never uses the parent's keys; the child's view of the old
+  slot reads as zeroes (Linux).
+- **Memory protection and reveal path.** The §11.2 cases for 1008's `memory_protection`,
+  `smaps`, memlock limits, isolated memory and the reveal-path probe, for wrapped-key
+  sessions. A process that never uses them maps no wrapped-key slab.
+- **Audit.** Every event, checked field by field: `key_source=payload`, `payload_sha256`,
+  no `key_file`; key-file events unchanged.
+
+**Seams** (test builds only, §11.3): a fingerprint override, to force index collisions;
+the existing seams applied to wrapped-key sessions.
+
+**Fuzzing** (§11.4), added to the smoke run:
+
+| Target | What it does | Must hold |
+|---|---|---|
+| `decrypt_wrapped` | The input supplies the payload bytes, the algorithm, AAD and value text, with a fixed test KEK. | No crash. Results are in the documented sets; `out` is zeroed on failure; `OK` only for a payload the harness wrapped and a value it encrypted. |
+| `wrapped_threads` | Encrypts, decrypts and releases over several payloads from several threads, with idle evictions and refreshes driven by the harness. | No crash, hang or sanitizer report. |
+
+**Benchmarks** (§11.6): encrypt and decrypt of 64 B, 1 KiB and 64 KiB with a wrapped-key
+session, against the same with a key-file session. They SHOULD be within 1.1× of each
+other at 1 KiB; record the fingerprint's cost per call. Record the cost of an open per
+provider.
+
+### 16.12 Documentation
+
+Each platform adds, to the list of §12:
+
+- **Header:** doc comments for the three functions, as thorough as the others: the
+  payload as the key, that it isn't secret but opens only through the KEK, that ending a
+  session doesn't destroy the key, and that rotation is the caller's.
+- **README:** an "Encrypt and decrypt with a wrapped key" section: when to use it instead
+  of a key file; an example (generate, encrypt, decrypt, release); session identity by
+  payload; refresh, suspension and revocation; rotation by the caller; how long data lives
+  (as long as a payload copy and the KEK both exist); the ephemeral provider for keys that
+  must end with the process. The status-code, audit and policy tables.
+- **Admin documentation** for `max_wrapped_sessions`, and the locked memory the
+  wrapped-key slab needs.
+- **Security assumptions:** Linux `docs/unsafe-audit.md` re-audited for every new `unsafe`
+  block; Windows `SecurityAssumptions.md` and the macOS README updated likewise.
+- **An example program:** Linux `examples/wrapped_key.c` (generate a payload, encrypt,
+  decrypt, rotate to a new payload, release); Windows and macOS by their conventions.
+- **ADR-0005:** Linux holds it. Mac and Windows add a one-paragraph ADR that points to it.
+
+### 16.13 Downstream
+
+For the bindings (§13), recorded so nothing in the native work blocks them:
+
+- a wrapped-key object holding the payload bytes, created by
+  `hkdfguard_generate_and_wrap_dek` or from existing payload bytes, with encrypt and
+  decrypt, and a dispose (`IDisposable`, `Close`, a context manager, `close()`) that calls
+  `hkdfguard_wrapped_key_release` and drops the payload;
+- rotation helpers are the binding's choice: for example a key ring that makes a new
+  payload on a schedule and keeps the old ones for decryption for as long as the
+  application says;
+- their docs say that a payload kept only in memory makes the data ephemeral, and that a
+  payload stored anywhere makes it recoverable for as long as the KEK exists;
+- `ENCRYPTION_LIMIT_REACHED` means "generate a new payload";
+- require library 0.9.5 (§16.2.6).
+
+### 16.14 The CLI
+
+The CLI gains nothing for wrapped-key sessions. `hkdfguard decrypt` (§15) decrypts with a
+key file only, and MUST NOT accept a payload by argument, file or stdin.
+
+---
+
+## 17. DEK creation time, age limits and re-wrapping (ADR-0005 decisions 11–12)
+
+This section specifies ADR-0005 decisions 11 and 12. Unlike §16 it changes more than
+encrypt and decrypt: the wrapped-payload format, `hkdfguard_unwrap_dek`, every wrap
+function and the CLI. The library is pre-release, so the version 1 format changes in
+place.
+
+### 17.1 The payload field
+
+**Layout.** `dek_created_at` is inserted into the version 1 payload after the nonce and
+before `ciphertext_len`. On Linux (`src/payload.rs`), with N the KEK `key_id` length and M
+the ciphertext length including its tag:
+
+```text
+offset  size  field
+0       1     version            (1)
+1       1     provider_type
+2       2     key_id_len (u16)
+4       N     key_id
+4+N     32    salt
+36+N    12    nonce
+48+N    8     dek_created_at     (u64, seconds since the Unix epoch, UTC)   <- new
+56+N    4     ciphertext_len (u32)
+60+N    M     ciphertext
+60+N+M  32    fingerprint
+```
+
+All integers stay little-endian. `dek_created_at` is part of the header, so it is in the
+wrapping key's KDF context (`Payload::header_bytes`) and in the AEAD's associated data
+(`Payload::authenticated_bytes`): a payload whose `dek_created_at` was changed fails
+unwrap with `PAYLOAD_AUTH_FAILED`. macOS and Windows add the same 8-byte field to their own
+payload formats, in place, inside their header's authenticated and KDF-bound bytes.
+
+**Sizes.** Every payload grows by 8 bytes:
+
+| Constant or limit | Was | Becomes |
+|---|---|---|
+| `HKDFGUARD_WRAPPED_MAX_LEN` | 276 | 284 |
+| `HKDFGUARD_SECRET_WRAPPED_MAX_LEN` | 502 | 510 |
+| Smallest DEK payload (`hkdfguard_open_file`'s documented range) | 132 | 140 |
+
+Payloads made by earlier builds no longer parse and fail with `PAYLOAD_MALFORMED`. No
+code reads the old layout. The release notes say every key file must be wrapped again.
+
+**Who sets it.** Only the library, only on a DEK's first wrap, from the wall clock (§17.2):
+
+| Operation | `dek_created_at` |
+|---|---|
+| `hkdfguard_generate_and_wrap_dek` | now |
+| `hkdfguard_wrap_dek` (caller-supplied plaintext DEK) | now: the library can't know a plaintext DEK's real age |
+| CLI `wrap`, from any DEK source | now |
+| A DEK wrapped from a delivery envelope (ADR-0004) | now: the envelope's `created_at` is not used |
+| `hkdfguard_wrap_secret` | now (it records when the secret was first wrapped) |
+| `hkdfguard_rewrap_dek`, CLI `rewrap` (§17.5, §17.6) | copied unchanged from the authenticated original |
+
+No function argument, CLI flag, policy setting, environment variable or envelope field
+supplies or alters it. Test builds MAY override the clock (§11.3); shipped builds MUST
+NOT have that seam.
+
+**Reading it.** The library reads `dek_created_at` only from a payload that has
+authenticated (after the AEAD tag check), never from an unauthenticated header.
+
+### 17.2 The clock
+
+| Platform | Source |
+|---|---|
+| Linux | `clock_gettime(CLOCK_REALTIME)`, truncated to whole seconds |
+| macOS | `clock_gettime(CLOCK_REALTIME)` |
+| Windows | `GetSystemTimePreciseAsFileTime`, converted from 100 ns intervals since 1601 to seconds since 1970 |
+
+**An unset clock.** A wrap whose clock reads before 2026-01-01T00:00:00Z (1767225600)
+fails with `INTERNAL_ERROR`, logged as "the host's clock is not set", and produces no
+payload. Otherwise a host that boots with its clock at 1970 would stamp DEKs that every
+age limit then treats as decades old.
+
+The age checks of §17.4 use the same wall clock, not the boot clock of §5.8, because
+`dek_created_at` is a wall-clock time. A clock that is changed moves every age with it;
+the docs say so.
+
+### 17.3 Policy
+
+A new table, `[payloads]`, read wherever the policy is read today (every wrap and unwrap,
+every session open and refresh):
+
+| Meaning | Default | Range | Linux `[payloads]` key | macOS policy plist key | Windows `HKLM\Software\Policies\HkdfGuard` value |
+|---|---|---|---|---|---|
+| A DEK older than this can't encrypt; it still decrypts | absent (no limit) | 60–315360000 | `encrypt_max_age_seconds` | `PayloadEncryptMaxAgeSeconds` (integer) | `PayloadEncryptMaxAgeSeconds` (REG_DWORD) |
+| A DEK older than this can't be used at all | absent (no limit) | 60–315360000 | `max_age_seconds` | `PayloadMaxAgeSeconds` (integer) | `PayloadMaxAgeSeconds` (REG_DWORD) |
+
+Each of these makes the whole policy invalid (`POLICY_INVALID`): an unknown key (Linux), a
+wrong type, a value out of range, or `encrypt_max_age_seconds` greater than
+`max_age_seconds` when both are set.
+
+The limits apply to DEK payloads only: key files, wrapped-key sessions,
+`hkdfguard_unwrap_dek` and `hkdfguard_rewrap_dek`. They never apply to secret payloads
+(`hkdfguard_unwrap_secret`).
+
+On Linux the shipped `packaging/policy.toml.example`, `packaging/overlay/policy.dev.toml`
+and `docs/configuration.md` gain the table, commented out with example values, in the
+release that implements it.
+
+### 17.4 Enforcement
+
+Let `age = now − dek_created_at`, with `now` from §17.2.
+
+- **Future dates.** When either limit is set, a payload whose `dek_created_at` is more
+  than 300 seconds after `now` is refused everywhere `max_age_seconds` is enforced, with
+  `PAYLOAD_EXPIRED`, so a payload dated ahead can't escape the limits. With no limit set,
+  the value is recorded and reported, never checked.
+- **`max_age_seconds`:** `age > max_age_seconds` → `PAYLOAD_EXPIRED`, at each of:
+  - `hkdfguard_unwrap_dek`, after the payload authenticates and before the DEK is
+    written to `out` (which is zeroed, as on every failure);
+  - opening a session of either kind (§5.2 step 3.5, §16.4 step 5), after the reveal,
+    with staging wiped and nothing cached;
+  - every encrypt and decrypt on an open session (below);
+  - `hkdfguard_rewrap_dek` (§17.5).
+- **`encrypt_max_age_seconds`:** `age > encrypt_max_age_seconds` →
+  `KEY_ROTATION_REQUIRED`, from `hkdfguard_encrypt` and `hkdfguard_encrypt_wrapped` only.
+  Decrypt, unwrap and re-wrap are not affected. `hkdfguard_unwrap_dek` can't apply this
+  limit, because the library doesn't know what the caller does with the DEK; the header
+  and README say so.
+
+**Sessions.** At open and after every successful refresh, a session stores two wall-clock
+deadlines from `dek_created_at` and the policy just read: `encrypt_deadline` and
+`use_deadline` (each absent when its limit is). The check orders gain these steps, which
+are normative:
+
+- `hkdfguard_encrypt` (§4.4) and `hkdfguard_encrypt_wrapped` (§16.2.2), after the
+  suspended check and before the budget:
+  1. `now > use_deadline` → end the session (§5.5, §16.6) and return `PAYLOAD_EXPIRED`;
+  2. `now > encrypt_deadline` → `KEY_ROTATION_REQUIRED`.
+- `hkdfguard_decrypt` (§4.4) and `hkdfguard_decrypt_wrapped` (§16.2.3), after the
+  suspended check: `now > use_deadline` → end the session and return `PAYLOAD_EXPIRED`.
+- A refresh attempt (§5.4, §16.5) that finds the DEK past `max_age_seconds` under the
+  policy it just read ends the session instead of counting a failure. A policy change
+  reaches an open session at its next refresh, as every setting does.
+
+A session ended this way is reopened by the next call like any other, and that open fails
+with `PAYLOAD_EXPIRED` (§5.2), so no expired DEK is ever cached. The ending is audited by
+event 2014 (§17.7).
+
+**Error codes.** In the band of §4.2:
+
+```c
+#define HKDFGUARD_ERR_KEY_ROTATION_REQUIRED  (-119) /* the DEK is older than the policy's encrypt_max_age_seconds: encrypt with a new DEK; decryption still works */
+#define HKDFGUARD_ERR_PAYLOAD_EXPIRED        (-120) /* the DEK is older than the policy's max_age_seconds (or dated in the future while a limit is set) and can't be used */
+```
+
+`hkdfguard_unwrap_dek` and `hkdfguard_rewrap_dek` return `PAYLOAD_EXPIRED` although they
+aren't encrypt or decrypt functions; the header documents it on them. The CLI's status
+descriptions gain both codes. `PAYLOAD_EXPIRED`'s message says which limit, or that the
+payload is future-dated, and the payload's `dek_created_at`.
+
+### 17.5 `hkdfguard_rewrap_dek`
+
+```c
+int hkdfguard_rewrap_dek(
+    const char* service,
+    const uint8_t* payload, int payload_len,
+    uint8_t* out, int* out_len);
+```
+
+It moves a DEK to the service's current KEK, without the DEK leaving the library and
+without changing its age. The order of checks is normative:
+
+1. `payload` NULL, `payload_len < 1`, `out_len` NULL, a negative capacity, `out` NULL with
+   a positive capacity, or `out` overlapping `payload` → `INVALID_ARGUMENT`.
+2. `service` invalid → `INVALID_SERVICE_NAME`.
+3. Capacity `< HKDFGUARD_WRAPPED_MAX_LEN` → `BUFFER_TOO_SMALL`, with
+   `HKDFGUARD_WRAPPED_MAX_LEN` as the capacity to retry with. Nothing is parsed and no
+   provider is reached.
+4. `payload_len > HKDFGUARD_WRAPPED_MAX_LEN`, or a payload that fails
+   `hkdfguard_unwrap_dek`'s structural checks → `PAYLOAD_MALFORMED` /
+   `PAYLOAD_UNSUPPORTED`.
+5. Read the policy. Unusable → `POLICY_INVALID`.
+6. Unwrap on the protected reveal path (§7.4), with every check `hkdfguard_unwrap_dek`
+   makes, into a protected buffer with the properties of §7.2 that is wiped before the
+   function returns. Any error is returned unchanged.
+7. `max_age_seconds` and the future-date rule (§17.4) → `PAYLOAD_EXPIRED`.
+8. Wrap the DEK under the service's current KEK, with `hkdfguard_wrap_dek`'s provider
+   selection, policy rules and checks, a new salt and a new nonce, and
+   `dek_created_at` copied from step 6's authenticated payload. Its failures are returned
+   unchanged.
+9. Wipe the DEK and every intermediate, write the new payload to `out`, set `*out_len` to
+   its exact length, write event 1016, and return `OK`.
+
+On any failure after step 3, `out` is zeroed across its whole capacity and nothing else
+is written. A failure is audited as the matching unwrap or wrap failure, with
+`op=hkdfguard_rewrap_dek`. Caller mistakes are not audited.
+
+The new payload differs from the old except in the header's fixed fields, and opens to the
+same DEK. Re-wrapping under the KEK that already wraps the payload is allowed, and is
+pointless; the docs say re-wrapping is for KEK rotation and provider migration, after
+which `retire_kek` makes the old payloads stop opening.
+
+It is exported as `@Base 0.9.5` with the functions of §16.2.6.
+
+### 17.6 CLI `rewrap`
+
+```text
+hkdfguard rewrap
+    --key-file-path | -kf <path>     required: the key file to re-wrap in place
+    --service-name  | -sn <name>     required
+    --help | -h
+```
+
+The flag rules of §15.1 apply: every flag at most once, no value starting with `-`,
+unknown flags and other commands' flags refused.
+
+1. **Harden and authorize as `wrap` does:** harden the process with the strict flag, lock
+   memory, refuse ephemeral providers, and under the production security model require
+   root or a deployer. Refuse to run otherwise.
+2. Read the key file with every check `hkdfguard_open_file` makes.
+3. Call `hkdfguard_rewrap_dek` with a buffer of `HKDFGUARD_WRAPPED_MAX_LEN`.
+4. **Replace the file atomically,** under the directory, ownership and mode rules `wrap`
+   applies to a key file it writes: create a temporary file in the same directory with
+   `O_CREAT | O_EXCL | O_NOFOLLOW` and mode 0600 (or `wrap`'s group mode when the key
+   file's group is a deployer group), write the payload, `fsync` it, give it the original
+   file's owner and group, `rename` it over the original, and `fsync` the directory. A
+   failure at any step removes the temporary file and leaves the original untouched.
+5. Zero every buffer, print one line to stdout (the key file, the old and new KEK
+   fingerprints, and `dek_created_at` in RFC 3339 UTC), and exit 0.
+
+Exit 1 for any failure after parsing, 2 for a usage error, with `error: ` messages naming
+the `HKDFGUARD_ERR_*` code as §15.6 does. The CLI adds `key_file` to the library's event
+1016. Open key-file sessions see the new bytes at their next refresh (§5.4) and reopen to
+the same DEK; the encryption budget, counted per DEK, carries on.
+
+`decrypt` (§15) is unchanged and still takes key files only (§16.14).
+
+### 17.7 Audit
+
+| ID | Severity | When | Extra fields |
+|---|---|---|---|
+| 1008, 1010 | (as §10) | Session opened | add `dek_created_at` (Unix seconds) |
+| 1016 | info | DEK re-wrapped | `service`, `old_payload_sha256`, `payload_sha256`, `old_kek_fingerprint`, `kek_fingerprint`, `provider`, `dek_created_at`, and `key_file` when the CLI re-wrapped a key file |
+| 2014 | warning | A DEK refused, or a session ended, by an age limit | `service`, `key_file` or `payload_sha256`, `dek_created_at`, `limit` (`encrypt` or `max`), `future=true` for a future-dated payload. Written once per payload and limit per process. |
+
+The event 1002 that records a first wrap, and 1015 for an envelope delivery, add
+`dek_created_at`.
+
+### 17.8 Testing
+
+Each platform adds these; they are part of its definition of done.
+
+- **Format.** A payload's `dek_created_at` sits at the offset of §17.1. Flipping any of
+  its bits makes unwrap fail with `PAYLOAD_AUTH_FAILED`. A payload in the old layout (no
+  field) fails with `PAYLOAD_MALFORMED`. The size constants and the smallest DEK payload
+  are those of §17.1, and a buffer of `HKDFGUARD_WRAPPED_MAX_LEN` fits every provider's
+  longest payload.
+- **First wrap.** With the clock seam, every operation in §17.1's table marked "now"
+  stamps the seam's time. A delivery envelope with a `created_at` years earlier still
+  yields "now". A clock before 2026-01-01 makes every wrap fail with `INTERNAL_ERROR` and
+  produce nothing. No public function or CLI flag accepts a time (checked against the
+  header and the CLI's usage text).
+- **Re-wrap.**
+  - `hkdfguard_rewrap_dek` keeps `dek_created_at`, changes salt, nonce and ciphertext, and
+    the new payload unwraps to the same DEK.
+  - With two KEKs (provision, rotate the KEK, retire the old one after re-wrapping): the
+    new payload names the current KEK, opens after `retire_kek`, and the old one doesn't.
+  - Every check order step of §17.5, including `BUFFER_TOO_SMALL` with no provider call,
+    overlap, and `out` zeroed on every failure.
+  - A DEK past `max_age_seconds` → `PAYLOAD_EXPIRED`; past only the encrypt limit →
+    `OK`, age kept.
+  - The reveal-path probe: the DEK is only ever in protected memory during a re-wrap.
+  - Event 1016, field by field.
+- **CLI `rewrap`.** Usage errors exit 2. A non-deployer is refused under production. The
+  file is replaced atomically: injected failures at each step of §17.6 step 4 leave the
+  original byte-identical and no temporary file behind; owner, group and mode are kept. A
+  process with an open session on the file keeps encrypting across the re-wrap, reopening
+  at its next refresh, and the budget count continues.
+- **Age limits,** with the clock seam:
+  - `encrypt_max_age_seconds`: encrypt (both kinds) succeeds at the limit and returns
+    `KEY_ROTATION_REQUIRED` one second after, while decrypt still works.
+  - `max_age_seconds`: one second after, unwrap, open, encrypt and decrypt all return
+    `PAYLOAD_EXPIRED`; an open session is ended (slot probe reads zeroes) at the first
+    call past the deadline, not at the next refresh.
+  - A payload dated 301 s in the future is refused with a limit set and accepted without.
+  - Every validation rule of §17.3.
+  - Secret payloads are never limited.
+  - Event 2014 once per payload and limit.
+- **Fuzzing.** The payload fuzz target's corpus is regenerated in the new layout. A CLI
+  argument fuzzer dictionary gains `rewrap` and its flags.
+
+### 17.9 Documentation
+
+Each platform updates, in the same change as the implementation (not before, since they
+describe the code's behaviour):
+
+- the payload format: Linux `src/payload.rs`'s layout comment and the README's "Wire format
+  version 1" paragraph; macOS and Windows their equivalents;
+- the header: the new size constants, `dek_created_at` in the wrap functions' docs (set
+  once, never by the caller), `PAYLOAD_EXPIRED` on `hkdfguard_unwrap_dek`, the two codes,
+  and full doc comments for `hkdfguard_rewrap_dek`;
+- the README: "DEK age and re-wrapping": what `dek_created_at` is and what it proves (an
+  authenticated claim from the host's clock, not a trusted timestamp), the two limits and
+  how they differ, KEK rotation with `rewrap` then `retire_kek`, and that re-wrapping is
+  not DEK rotation. The status-code, audit and policy tables;
+- `docs/configuration.md`: `[payloads]`, with examples;
+- `docs/troubleshooting.md`: `KEY_ROTATION_REQUIRED`, `PAYLOAD_EXPIRED`, the unset-clock
+  error, and old-layout key files failing as `PAYLOAD_MALFORMED` after upgrading;
+- the CLI usage text and man page for `rewrap`;
+- the release notes: every key file must be wrapped again.
