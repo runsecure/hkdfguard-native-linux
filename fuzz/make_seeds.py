@@ -691,6 +691,25 @@ def aead_threads():
     }
 
 
+# ---- envelope delivery ----
+
+
+def envelope():
+    """The spec's envelope vectors (docs/specs/dek-delivery-v1-vectors.json),
+    as they are: the target takes raw bytes. Every valid envelope, and
+    every invalid one with the reason it is refused for in its name."""
+    import json
+
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "docs", "specs", "dek-delivery-v1-vectors.json")
+    with open(path) as f:
+        vectors = json.load(f)
+    seeds = {f"valid-{case['name']}": bytes.fromhex(case["envelope"]) for case in vectors["valid"]}
+    for case in vectors["invalid"]:
+        seeds[f"{case['reason'].lower()}-{case['name']}"] = bytes.fromhex(case["envelope"])
+    seeds["unsigned"] = bytes.fromhex(vectors["valid"][0]["unsigned_envelope"])
+    return seeds
+
+
 TARGETS = {
     "unwrap_dek": unwrap_dek,
     "unwrap_secret": unwrap_secret,
@@ -703,10 +722,15 @@ TARGETS = {
     "decrypt": decrypt,
     "encrypt_round_trip": encrypt_round_trip,
     "aead_threads": aead_threads,
+    "envelope": envelope,
 }
 
 # libFuzzer's default: a longer input is never run.
 MAX_SEED_LEN = 4096
+# Targets whose inputs are longer, and are run with this -max_len
+# (fuzz/campaign.sh and fuzz/replay-seeds.sh pass it): an envelope is up
+# to 9047 bytes, and one byte more is the first length that is too long.
+MAX_SEED_LEN_FOR = {"envelope": 9100}
 # Below an `Input`'s smallest encoding the harness skips the input unseen;
 # trailing zeros decode to nothing, so every seed is padded past it.
 MIN_SEED_LEN = 64
@@ -718,7 +742,8 @@ def write(root):
         directory = os.path.join(root, target)
         os.makedirs(directory)
         for name, data in build().items():
-            assert len(data) <= MAX_SEED_LEN, f"{target}/{name}: {len(data)} bytes, over libFuzzer's default -max_len"
+            limit = MAX_SEED_LEN_FOR.get(target, MAX_SEED_LEN)
+            assert len(data) <= limit, f"{target}/{name}: {len(data)} bytes, over the target's -max_len ({limit})"
             with open(os.path.join(directory, name), "wb") as f:
                 f.write(data.ljust(MIN_SEED_LEN, b"\x00"))
             count += 1

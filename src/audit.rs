@@ -57,6 +57,17 @@ pub(crate) enum Op {
     Encrypt,
     Decrypt,
     SessionRefresh,
+    // Envelope delivery. The first four are written only by a build with
+    // the `delivery` feature.
+    #[cfg_attr(not(feature = "delivery"), allow(dead_code))]
+    WrapEnvelope,
+    #[cfg_attr(not(feature = "delivery"), allow(dead_code))]
+    DeliveryKeyCreate,
+    #[cfg_attr(not(feature = "delivery"), allow(dead_code))]
+    DeliveryKeyRotate,
+    #[cfg_attr(not(feature = "delivery"), allow(dead_code))]
+    DeliveryKeyRetire,
+    WrapPlaintextRefused,
 }
 
 impl Op {
@@ -82,6 +93,14 @@ impl Op {
             // Not a C function: a session's refresher re-reading its key
             // file and revealing its DEK again, on a thread of its own.
             Op::SessionRefresh => "session_refresh",
+            // Not C functions either: the CLI's envelope delivery, through
+            // the library's Rust-only `admin` module
+            // (docs/specs/dek-delivery-v1.md §11).
+            Op::WrapEnvelope => "wrap_envelope",
+            Op::DeliveryKeyCreate => "delivery_key_create",
+            Op::DeliveryKeyRotate => "delivery_key_rotate",
+            Op::DeliveryKeyRetire => "delivery_key_retire",
+            Op::WrapPlaintextRefused => "wrap_plaintext_refused",
         }
     }
 }
@@ -110,6 +129,13 @@ pub(crate) const SESSION_RESUMED: u32 = 1009;
 pub(crate) const SESSION_FAIL_OPEN: u32 = 1010;
 pub(crate) const ENCRYPTION_WARNING: u32 = 1011;
 pub(crate) const SESSION_MEMORY_UNLOCKED: u32 = 1012;
+// Envelope delivery (docs/specs/dek-delivery-v1.md §11).
+#[cfg_attr(not(feature = "delivery"), allow(dead_code))]
+pub(crate) const DELIVERY_KEY_CREATED: u32 = 1013;
+#[cfg_attr(not(feature = "delivery"), allow(dead_code))]
+pub(crate) const DELIVERY_KEY_CHANGED: u32 = 1014;
+#[cfg_attr(not(feature = "delivery"), allow(dead_code))]
+pub(crate) const DEK_WRAPPED_FROM_ENVELOPE: u32 = 1015;
 pub(crate) const ACCESS_DENIED: u32 = 2000;
 pub(crate) const KEK_INVALID: u32 = 2002;
 pub(crate) const INTEGRITY_FAILURE: u32 = 2003;
@@ -120,6 +146,9 @@ pub(crate) const SETUP_CALLS_EXCEEDED: u32 = 2007;
 pub(crate) const SESSION_SUSPENDED: u32 = 2009;
 pub(crate) const ENCRYPTION_LIMIT: u32 = 2010;
 pub(crate) const DECRYPT_AUTH_FAILURES: u32 = 2011;
+#[cfg_attr(not(feature = "delivery"), allow(dead_code))]
+pub(crate) const ENVELOPE_REFUSED: u32 = 2012;
+pub(crate) const PLAINTEXT_DELIVERY_REFUSED: u32 = 2013;
 
 /// syslog severities (RFC 5424), mirroring the Windows events' levels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -264,16 +293,171 @@ pub(crate) fn dek_operation(op: Op, service: &str, payload: &[u8]) {
         Err(_) => ("(unknown)", "(unavailable)".to_string()),
     };
     let unwrap = op == Op::Unwrap;
+    // A DEK the caller supplied, through hkdfguard_wrap_dek, arrived in
+    // plaintext -- whoever the caller is: `exe=` tells the CLI from an
+    // application. A DEK from an envelope is event 1015 instead, and a
+    // generated one was never delivered (docs/specs/dek-delivery-v1.md §11).
+    let delivery = if op == Op::Wrap { " delivery=plaintext" } else { "" };
     emit(
         Severity::Info,
         if unwrap { DEK_UNWRAPPED } else { DEK_WRAPPED },
         &format!(
-            "op={} result=OK service={} provider={provider} kek_fingerprint={fingerprint} payload_sha256={}",
+            "op={} result=OK service={} provider={provider} kek_fingerprint={fingerprint} payload_sha256={}{delivery}",
             op.name(),
             quote(service.as_bytes()),
             hex(&Sha256::digest(payload))
         ),
         if unwrap { "DEK unwrapped" } else { "DEK wrapped" },
+    );
+}
+
+/// A delivery key was created for `service`: its ID (the SHA-256 of its
+/// encapsulation key, public), and the KEK its seed was sealed under.
+#[cfg(feature = "delivery")]
+pub(crate) fn delivery_key_created(service: &str, delivery_key_id: &[u8], provider: ProviderType, kek_fingerprint: &[u8]) {
+    emit(
+        Severity::Info,
+        DELIVERY_KEY_CREATED,
+        &format!(
+            "op={} result=OK service={} delivery_key_id={} provider={} kek_fingerprint={}",
+            Op::DeliveryKeyCreate.name(),
+            quote(service.as_bytes()),
+            hex(delivery_key_id),
+            provider.as_str(),
+            hex(kek_fingerprint)
+        ),
+        "delivery key created",
+    );
+}
+
+/// A delivery key was rotated (`previous` is the key that is now the
+/// previous one, `delivery_key_id` the new current key) or a previous one
+/// retired (`delivery_key_id` is the key removed).
+#[cfg(feature = "delivery")]
+pub(crate) fn delivery_key_changed(op: Op, service: &str, delivery_key_id: &[u8], previous: Option<&[u8]>) {
+    let rotated = op == Op::DeliveryKeyRotate;
+    let previous = previous.map(|id| format!(" previous_delivery_key_id={}", hex(id))).unwrap_or_default();
+    emit(
+        Severity::Warning,
+        DELIVERY_KEY_CHANGED,
+        &format!(
+            "op={} result=OK service={} action={} delivery_key_id={}{previous}",
+            op.name(),
+            quote(service.as_bytes()),
+            if rotated { "rotated" } else { "retired" },
+            hex(delivery_key_id)
+        ),
+        if rotated {
+            "delivery key rotated: envelopes sealed to the previous key are accepted until it is retired"
+        } else {
+            "previous delivery key retired: envelopes sealed to it are no longer accepted"
+        },
+    );
+}
+
+/// The public fields of an envelope, for its audit records. Until the
+/// envelope's signature has verified they are whatever its sender wrote:
+/// written as hex or as numbers, and the service name quoted and escaped.
+#[cfg(feature = "delivery")]
+pub(crate) struct EnvelopeFields<'a> {
+    pub envelope_service: &'a str,
+    pub envelope_id: &'a [u8],
+    /// SHA-256 of the signer's public key, pinned or not.
+    pub signer: &'a [u8],
+    pub delivery_key_id: &'a [u8],
+    pub created_at: u64,
+    pub expires_at: u64,
+}
+
+#[cfg(feature = "delivery")]
+impl EnvelopeFields<'_> {
+    fn render(&self) -> String {
+        format!(
+            "envelope_id={} signer={} delivery_key_id={} created_at={} expires_at={}",
+            hex(self.envelope_id),
+            hex(self.signer),
+            hex(self.delivery_key_id),
+            self.created_at,
+            self.expires_at
+        )
+    }
+}
+
+/// A DEK was wrapped from an envelope, and the envelope recorded: the
+/// envelope's public fields, and the payload's as event 1002 has them.
+#[cfg(feature = "delivery")]
+pub(crate) fn envelope_wrapped(service: &str, envelope: &EnvelopeFields<'_>, payload: &[u8]) {
+    let (provider, fingerprint) = match Payload::from_bytes(payload) {
+        Ok(p) => (p.provider_type.as_str(), hex(&p.fingerprint)),
+        Err(_) => ("(unknown)", "(unavailable)".to_string()),
+    };
+    emit(
+        Severity::Info,
+        DEK_WRAPPED_FROM_ENVELOPE,
+        &format!(
+            "op={} result=OK service={} delivery=envelope {} provider={provider} kek_fingerprint={fingerprint} payload_sha256={}",
+            Op::WrapEnvelope.name(),
+            quote(service.as_bytes()),
+            envelope.render(),
+            hex(&Sha256::digest(payload))
+        ),
+        "DEK wrapped from an envelope",
+    );
+}
+
+/// An envelope for `service` was refused for `reason`, one of the envelope
+/// reason codes. `envelope` holds its public fields when it parsed --
+/// the signer's fingerprint even when that signer is not pinned, so an
+/// attempt by an unknown signer is visible.
+#[cfg(feature = "delivery")]
+pub(crate) fn envelope_refused(service: &str, reason: i32, envelope: Option<&EnvelopeFields<'_>>) {
+    let (severity, meaning) = match reason {
+        status::ENVELOPE_SIGNER_UNTRUSTED => (Severity::Error, "its signer is not pinned for this service in the policy"),
+        status::ENVELOPE_SIGNATURE_INVALID => (Severity::Error, "its signature does not verify"),
+        status::ENVELOPE_REPLAYED => (Severity::Error, "it was accepted before, or is older than one that was"),
+        status::ENVELOPE_AUTH_FAILED => (Severity::Error, "its DEK failed authentication after decapsulation"),
+        status::ENVELOPE_MALFORMED => (Severity::Warning, "it is not an envelope this version understands"),
+        status::ENVELOPE_WRONG_SERVICE => (Severity::Warning, "it was sealed for another service"),
+        status::ENVELOPE_WRONG_DELIVERY_KEY => {
+            (Severity::Warning, "it was sealed to a key that is not this service's current or previous delivery key")
+        }
+        status::ENVELOPE_EXPIRED => {
+            (Severity::Warning, "it has expired, is not yet valid, or lives longer than the policy allows")
+        }
+        status::DELIVERY_KEY_NOT_FOUND => (Severity::Warning, "the service has no delivery key on this host"),
+        _ => (Severity::Warning, "it could not be accepted"),
+    };
+    let fields = envelope
+        .map(|e| format!(" envelope_service={} {}", quote(e.envelope_service.as_bytes()), e.render()))
+        .unwrap_or_default();
+    emit(
+        severity,
+        ENVELOPE_REFUSED,
+        &format!(
+            "op={} result={}({reason}) service={} reason={}{fields}",
+            Op::WrapEnvelope.name(),
+            code_name(reason),
+            quote(service.as_bytes()),
+            code_name(reason)
+        ),
+        &format!("envelope refused: {meaning}; nothing was unwrapped or written"),
+    );
+}
+
+/// `wrap` was given a plaintext DEK for a service the policy's
+/// `require_signed_delivery` covers, and refused it before reading it.
+pub(crate) fn plaintext_delivery_refused(service: &str) {
+    emit(
+        Severity::Warning,
+        PLAINTEXT_DELIVERY_REFUSED,
+        &format!(
+            "op={} result={}({}) service={}",
+            Op::WrapPlaintextRefused.name(),
+            code_name(status::SIGNED_DELIVERY_REQUIRED),
+            status::SIGNED_DELIVERY_REQUIRED,
+            quote(service.as_bytes())
+        ),
+        "plaintext DEK delivery refused: the policy's require_signed_delivery covers this service; the DEK was not read",
     );
 }
 
@@ -328,7 +512,9 @@ pub(crate) fn operation_failed(op: Op, service: &str, code: i32) {
         status::PAYLOAD_AUTH_FAILED | status::KEK_FINGERPRINT_MISMATCH | status::PAYLOAD_MALFORMED | status::PAYLOAD_UNSUPPORTED => {
             // The calls that unwrap: a session's open and refresh unwrap
             // its key file's payload as hkdfguard_unwrap_dek would.
-            if !matches!(op, Op::Unwrap | Op::UnwrapSecret | Op::Encrypt | Op::Decrypt | Op::SessionRefresh) {
+            // ...and an envelope delivery, which unwraps the delivery
+            // key's seed the same way.
+            if !matches!(op, Op::Unwrap | Op::UnwrapSecret | Op::Encrypt | Op::Decrypt | Op::SessionRefresh | Op::WrapEnvelope) {
                 return;
             }
             let meaning = match code {
@@ -356,6 +542,18 @@ pub(crate) fn operation_failed(op: Op, service: &str, code: i32) {
             Severity::Error,
             "the session's key memory could not be locked into RAM, or put in secretmem, and the policy requires it",
         ),
+        // A delivery key or replay-state file that is there but can't be
+        // trusted, or is not one this library wrote: someone may have
+        // replaced it.
+        status::FILE_UNTRUSTED | status::FILE_MALFORMED
+            if matches!(op, Op::WrapEnvelope | Op::DeliveryKeyCreate | Op::DeliveryKeyRotate | Op::DeliveryKeyRetire) =>
+        {
+            (
+                INTEGRITY_FAILURE,
+                Severity::Warning,
+                "a delivery key or replay state file, or its directory, can't be trusted or is not one this library wrote",
+            )
+        }
         // Caller mistakes, "not provisioned yet", and everything else.
         _ => return,
     };
@@ -821,7 +1019,7 @@ pub(crate) fn captured_containing(needle: &str) -> Vec<String> {
     CAPTURED.lock().unwrap_or_else(|p| p.into_inner()).iter().filter(|r| r.contains(needle)).cloned().collect()
 }
 
-fn code_name(code: i32) -> &'static str {
+pub(crate) fn code_name(code: i32) -> &'static str {
     match code {
         status::OK => "OK",
         status::INVALID_ARGUMENT => "INVALID_ARGUMENT",
@@ -856,6 +1054,17 @@ fn code_name(code: i32) -> &'static str {
         status::CIPHERTEXT_MALFORMED => "CIPHERTEXT_MALFORMED",
         status::CIPHERTEXT_AUTH_FAILED => "CIPHERTEXT_AUTH_FAILED",
         status::MEMORY_PROTECTION_FAILED => "MEMORY_PROTECTION_FAILED",
+        status::DELIVERY_UNSUPPORTED => "DELIVERY_UNSUPPORTED",
+        status::DELIVERY_KEY_NOT_FOUND => "DELIVERY_KEY_NOT_FOUND",
+        status::ENVELOPE_MALFORMED => "ENVELOPE_MALFORMED",
+        status::ENVELOPE_WRONG_SERVICE => "ENVELOPE_WRONG_SERVICE",
+        status::ENVELOPE_WRONG_DELIVERY_KEY => "ENVELOPE_WRONG_DELIVERY_KEY",
+        status::ENVELOPE_SIGNER_UNTRUSTED => "ENVELOPE_SIGNER_UNTRUSTED",
+        status::ENVELOPE_SIGNATURE_INVALID => "ENVELOPE_SIGNATURE_INVALID",
+        status::ENVELOPE_EXPIRED => "ENVELOPE_EXPIRED",
+        status::ENVELOPE_REPLAYED => "ENVELOPE_REPLAYED",
+        status::ENVELOPE_AUTH_FAILED => "ENVELOPE_AUTH_FAILED",
+        status::SIGNED_DELIVERY_REQUIRED => "SIGNED_DELIVERY_REQUIRED",
         _ => "UNKNOWN",
     }
 }

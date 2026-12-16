@@ -24,8 +24,9 @@ use std::fmt; // brings `fmt::Display`/`fmt::Formatter` into scope for the impl 
 /// returns. It is laid out in bands -- general (0..-8), policy (-9),
 /// payload (-10..-15), KEK (-16..-31), key file (-32..-63) -- followed by
 /// one platform-specific band per platform (Windows -64..-79, Linux
-/// -80..-95, macOS -96..-111), then encrypt and decrypt (-112..-127),
-/// common again. A platform-band code always refines one
+/// -80..-95, macOS -96..-111), then encrypt and decrypt (-112..-127) and
+/// envelope delivery (-128..-143, the CLI's reason codes, which no C
+/// function returns), common again. A platform-band code always refines one
 /// common code, so a caller may treat it as that code. Gaps are reserved:
 /// a number is never reused for a different meaning.
 pub mod status {
@@ -95,6 +96,24 @@ pub mod status {
     pub const CIPHERTEXT_MALFORMED: i32 = -116; // the value is not strict padded standard base64, or decodes to fewer than 28 bytes
     pub const CIPHERTEXT_AUTH_FAILED: i32 = -117; // tag check failed: tampered, truncated, wrong AAD, wrong algorithm, or another DEK
     pub const MEMORY_PROTECTION_FAILED: i32 = -118; // key memory could not be locked, or put in secretmem, and the policy requires it
+
+    // ---- Envelope delivery (-128..-143), common to all platforms ----
+    // (docs/specs/dek-delivery-v1.md §10; -139..-143 reserved.) CLI reason
+    // codes: NO C FUNCTION RETURNS ANY OF THEM. They are in the table so
+    // that the `hkdfguard` tool's messages and the audit records (the
+    // `reason` of event 2012) use the same names and numbers on every
+    // platform.
+    pub const DELIVERY_UNSUPPORTED: i32 = -128; // this build (on other platforms: this OS) cannot do envelope delivery
+    pub const DELIVERY_KEY_NOT_FOUND: i32 = -129; // the service has no delivery key
+    pub const ENVELOPE_MALFORMED: i32 = -130; // not an envelope this version understands
+    pub const ENVELOPE_WRONG_SERVICE: i32 = -131; // sealed for another service
+    pub const ENVELOPE_WRONG_DELIVERY_KEY: i32 = -132; // sealed to a key that is not this service's current or previous one
+    pub const ENVELOPE_SIGNER_UNTRUSTED: i32 = -133; // the signer is not pinned for this service
+    pub const ENVELOPE_SIGNATURE_INVALID: i32 = -134; // the signature does not verify
+    pub const ENVELOPE_EXPIRED: i32 = -135; // expired, not yet valid, or a lifetime longer than the policy allows
+    pub const ENVELOPE_REPLAYED: i32 = -136; // already accepted, or older than one already accepted
+    pub const ENVELOPE_AUTH_FAILED: i32 = -137; // the DEK failed AES-GCM authentication after decapsulation
+    pub const SIGNED_DELIVERY_REQUIRED: i32 = -138; // a plaintext DEK was refused by require_signed_delivery
 }
 
 #[derive(Debug)] // lets `Error` be formatted with `{:?}` in tests/logs
@@ -302,6 +321,17 @@ mod tests {
         ("CIPHERTEXT_MALFORMED", status::CIPHERTEXT_MALFORMED, -116),
         ("CIPHERTEXT_AUTH_FAILED", status::CIPHERTEXT_AUTH_FAILED, -117),
         ("MEMORY_PROTECTION_FAILED", status::MEMORY_PROTECTION_FAILED, -118),
+        ("DELIVERY_UNSUPPORTED", status::DELIVERY_UNSUPPORTED, -128),
+        ("DELIVERY_KEY_NOT_FOUND", status::DELIVERY_KEY_NOT_FOUND, -129),
+        ("ENVELOPE_MALFORMED", status::ENVELOPE_MALFORMED, -130),
+        ("ENVELOPE_WRONG_SERVICE", status::ENVELOPE_WRONG_SERVICE, -131),
+        ("ENVELOPE_WRONG_DELIVERY_KEY", status::ENVELOPE_WRONG_DELIVERY_KEY, -132),
+        ("ENVELOPE_SIGNER_UNTRUSTED", status::ENVELOPE_SIGNER_UNTRUSTED, -133),
+        ("ENVELOPE_SIGNATURE_INVALID", status::ENVELOPE_SIGNATURE_INVALID, -134),
+        ("ENVELOPE_EXPIRED", status::ENVELOPE_EXPIRED, -135),
+        ("ENVELOPE_REPLAYED", status::ENVELOPE_REPLAYED, -136),
+        ("ENVELOPE_AUTH_FAILED", status::ENVELOPE_AUTH_FAILED, -137),
+        ("SIGNED_DELIVERY_REQUIRED", status::SIGNED_DELIVERY_REQUIRED, -138),
     ];
 
     #[test]

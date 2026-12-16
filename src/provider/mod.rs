@@ -338,6 +338,8 @@ fn compiled_provider_types() -> Vec<ProviderType> {
 /// `pkcs11::MODULES`). That is a library handle, not authority -- every
 /// session and login is still per call.
 fn construct_provider(provider_type: ProviderType) -> Option<Arc<dyn KekProvider>> {
+    #[cfg(test)]
+    PROVIDERS_CONSTRUCTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     match provider_type {
         #[cfg(feature = "tpm2")]
         ProviderType::Tpm2 => Some(Arc::new(tpm2::Tpm2Provider::new())),
@@ -351,6 +353,12 @@ fn construct_provider(provider_type: ProviderType) -> Option<Arc<dyn KekProvider
         _ => None,
     }
 }
+
+/// Test-only: how many times a provider has been constructed, which every
+/// call that reaches a KEK does first. A test that must show a refusal
+/// reached no provider reads it before and after.
+#[cfg(test)]
+pub(crate) static PROVIDERS_CONSTRUCTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The provider types this process is currently allowed to use, in
 /// try-order: the compiled-in list ([`compiled_provider_types`]), filtered
@@ -1328,6 +1336,11 @@ mod tests {
     #[test]
     #[serial]
     fn a_provider_failure_that_fails_the_call_is_logged_once() {
+        // Root's own group-readable secret is allowed (root:<group> 0440 is
+        // how a service that isn't root is given one): nothing fails.
+        if crate::secure_file::skip_as_root() {
+            return;
+        }
         #[cfg(feature = "external-secret")]
         {
             let service = "com.company.logonce";
@@ -1386,6 +1399,10 @@ mod tests {
     #[test]
     #[serial]
     fn a_failing_provider_stops_the_chain_instead_of_falling_back_to_a_weaker_one() {
+        // As above: root's group-readable secret is not an untrusted one.
+        if crate::secure_file::skip_as_root() {
+            return;
+        }
         #[cfg(all(feature = "external-secret", feature = "ephemeral"))]
         {
             // The platform's secret drifted to a group-readable mode. Policy

@@ -21,7 +21,7 @@
 %global linked_licenses Apache-2.0 AND BSD-3-Clause AND ISC AND MIT AND (Apache-2.0 OR MIT) AND (MIT OR Unlicense)
 
 Name:           hkdfguard
-Version:        0.9.3
+Version:        0.9.4
 Release:        1%{?dist}
 Summary:        DEK wrapping under a TPM2, PKCS#11 or external-secret KEK (CLI)
 License:        MPL-2.0 AND %{linked_licenses}
@@ -65,9 +65,12 @@ Requires(pre):  /usr/bin/getent
 Requires(pre):  /usr/sbin/groupadd
 # %%post creates the TPM key directory when it is missing.
 Requires(post): /usr/bin/install
-# The group %%pre creates. SUSE's rpm turns the TPM key directory's
-# %%attr group into a Requires on group(hkdfguard), so say who provides it.
+# The groups %%pre creates. SUSE's rpm turns the %%attr group of a
+# directory in %%files -- the TPM key directory's hkdfguard, the delivery
+# directory's hkdfguard-deployers -- into a Requires on group(<name>), so
+# say who provides each.
 Provides:       group(hkdfguard)
+Provides:       group(hkdfguard-deployers)
 
 %description -n %{libpkg} %{common_description}
 
@@ -130,6 +133,8 @@ install -D -m 0755 target/release/hkdfguard %{buildroot}%{_bindir}/hkdfguard
 install -D -m 0644 packaging/hkdfguard.1 %{buildroot}%{_mandir}/man1/hkdfguard.1
 install -d -m 0755 %{buildroot}%{_sysconfdir}/hkdfguard
 install -d -m 0750 %{buildroot}%{_sharedstatedir}/hkdfguard/tpm
+install -d -m 0750 %{buildroot}%{_sharedstatedir}/hkdfguard/delivery
+install -d -m 2770 %{buildroot}%{_sharedstatedir}/hkdfguard/delivery/state
 install -D -m 0644 packaging/policy.toml.example %{buildroot}%{_datadir}/hkdfguard/policy.toml.example
 install -D -m 0644 packaging/hkdfguard.sysusers %{buildroot}%{_prefix}/lib/sysusers.d/hkdfguard.conf
 
@@ -191,6 +196,22 @@ if [ ! -d %{_sharedstatedir}/hkdfguard/tpm ]; then
         exit 1
     }
 fi
+# The delivery directory, for envelope delivery, and its replay state
+# directory: root writes the delivery keys; deployers, who run `wrap`, read
+# them and write the replay state. Created only when missing, as above: an
+# existing one is left exactly as it is.
+if [ ! -d %{_sharedstatedir}/hkdfguard/delivery ]; then
+    install -d -m 0750 -o root -g hkdfguard-deployers %{_sharedstatedir}/hkdfguard/delivery || {
+        echo "hkdfguard: could not create %{_sharedstatedir}/hkdfguard/delivery (root:hkdfguard-deployers 0750); create it before creating a delivery key" >&2
+        exit 1
+    }
+fi
+if [ ! -d %{_sharedstatedir}/hkdfguard/delivery/state ]; then
+    install -d -m 2770 -o root -g hkdfguard-deployers %{_sharedstatedir}/hkdfguard/delivery/state || {
+        echo "hkdfguard: could not create %{_sharedstatedir}/hkdfguard/delivery/state (root:hkdfguard-deployers 2770); create it before delivering an envelope" >&2
+        exit 1
+    }
+fi
 %if 0%{?suse_version}
 # SUSE policy; Fedora-family glibc runs ldconfig from a file trigger. Here
 # rather than through %%ldconfig_scriptlets, whose own %%post would be a
@@ -218,6 +239,10 @@ fi
 # all, on erase.
 %dir %attr(0755,root,root) %{_sharedstatedir}/hkdfguard
 %ghost %dir %attr(0750,root,hkdfguard) %{_sharedstatedir}/hkdfguard/tpm
+# The delivery directory and its replay state directory, %%ghost for the
+# same reason. Left in place, delivery keys and all, on erase.
+%ghost %dir %attr(0750,root,hkdfguard-deployers) %{_sharedstatedir}/hkdfguard/delivery
+%ghost %dir %attr(2770,root,hkdfguard-deployers) %{_sharedstatedir}/hkdfguard/delivery/state
 %dir %{_datadir}/hkdfguard
 %{_datadir}/hkdfguard/policy.toml.example
 %{_prefix}/lib/sysusers.d/hkdfguard.conf
@@ -231,6 +256,19 @@ fi
 %{_libdir}/libhkdfguard.a
 
 %changelog
+* Tue Dec 15 2026 runsecure <torin@torinblair.com> - 0.9.4-1
+- Envelope delivery (ADR-0004): a DEK can be delivered to `hkdfguard wrap`
+  encrypted to an ML-KEM-1024 delivery key the host holds and signed with an
+  ML-DSA-87 key the policy pins (--dek-envelope-stdin, --dek-envelope-file),
+  beside plaintext delivery, which is unchanged. New commands delivery-key,
+  delivery-signer, signer-key, seal-dek and attach-signature; the new
+  [delivery] policy table; audit events 1013-1015, 2012 and 2013; the CLI's
+  reason codes -128 to -138 (no C function returns them: the C ABI is
+  unchanged). The packages create /var/lib/hkdfguard/delivery and its
+  state directory, for hkdfguard-deployers.
+- Audit event 1002 gains the field delivery=plaintext for a DEK the caller
+  supplied.
+
 * Mon Dec 14 2026 runsecure <torin@torinblair.com> - 0.9.3-1
 - Encrypt and decrypt: hkdfguard_encrypt and hkdfguard_decrypt encrypt
   caller data with a key file's DEK, as AES-256-GCM (the .NET, Go, Java,

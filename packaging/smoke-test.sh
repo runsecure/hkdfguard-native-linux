@@ -71,6 +71,13 @@ done
 # The TPM key directory, group-owned by hkdfguard so its members can use TPM keys.
 [ "$(stat -c '%U:%G %a' /var/lib/hkdfguard/tpm)" = "root:hkdfguard 750" ] \
     || { echo "/var/lib/hkdfguard/tpm must be root:hkdfguard 0750, is $(stat -c '%U:%G %a' /var/lib/hkdfguard/tpm 2>&1)" >&2; exit 1; }
+# The delivery directory and its replay state directory, for envelope
+# delivery: the deployers' group reads the delivery keys root writes, and
+# writes the replay state.
+[ "$(stat -c '%U:%G %a' /var/lib/hkdfguard/delivery)" = "root:hkdfguard-deployers 750" ] \
+    || { echo "/var/lib/hkdfguard/delivery must be root:hkdfguard-deployers 0750, is $(stat -c '%U:%G %a' /var/lib/hkdfguard/delivery 2>&1)" >&2; exit 1; }
+[ "$(stat -c '%U:%G %a' /var/lib/hkdfguard/delivery/state)" = "root:hkdfguard-deployers 2770" ] \
+    || { echo "/var/lib/hkdfguard/delivery/state must be root:hkdfguard-deployers 2770, is $(stat -c '%U:%G %a' /var/lib/hkdfguard/delivery/state 2>&1)" >&2; exit 1; }
 
 section "an administrator's owner and mode on the TPM key directory survive a reinstall"
 # What an upgrade runs: the postinst / %post again, and rpm reapplying the

@@ -86,6 +86,18 @@ fn a_session_is_never_another_identitys_and_stops_when_credentials_change() {
         eprintln!("skipping: changing credentials needs root (docker/entrypoint-test.sh runs this as root)");
         return;
     }
+    // As root, but not in the environment made for it: a temp root the
+    // unprivileged account can reach, and that account's ids
+    // (docker/entrypoint-test.sh sets all three, and this variable). A
+    // plain `sudo cargo test` has none of them; under /root, say, the
+    // other identity could not even reach the key file.
+    if std::env::var_os("HKDFGUARD_REQUIRE_ROOT_TESTS").is_none() {
+        eprintln!(
+            "skipping: as root, this test runs only where HKDFGUARD_REQUIRE_ROOT_TESTS is set, with \
+             HKDFGUARD_TEST_TMPDIR, HKDFGUARD_TEST_DROP_UID and HKDFGUARD_TEST_DROP_GID (docker/entrypoint-test.sh)"
+        );
+        return;
+    }
     // The test changes the owner and mode of its temp root: only one made
     // for it (docker/entrypoint-test.sh), never a default location.
     let Some(tmp_root) = std::env::var_os("HKDFGUARD_TEST_TMPDIR") else {

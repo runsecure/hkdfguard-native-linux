@@ -16,6 +16,19 @@
 #
 # Needs a private temp directory, as the tests do (see src/test_tmp.rs):
 # HKDFGUARD_TEST_TMPDIR, default $HOME/.cache/hkdfguard-coverage-tmp.
+#
+# HKDFGUARD_COVERAGE_APPEND=1 keeps the profiles of the run before and adds
+# this run's to them, so that two runs count as one: an ordinary run, then
+# one as root for the lines only root reaches (a file's group and mode
+# when root writes it). As root the temp directory must be root's own, all
+# the way up -- not under an ordinary user's home:
+#
+#   scripts/coverage.sh BASE
+#   sudo env "PATH=$PATH" "HOME=$HOME" HKDFGUARD_COVERAGE_APPEND=1 \
+#       HKDFGUARD_TEST_TMPDIR=/root/hkdfguard-coverage-tmp \
+#       GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory "GIT_CONFIG_VALUE_0=$PWD" \
+#       scripts/coverage.sh BASE
+#   sudo chown -R "$(id -u):$(id -g)" target/coverage
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -35,7 +48,7 @@ export HKDFGUARD_TEST_TMPDIR=${HKDFGUARD_TEST_TMPDIR:-$HOME/.cache/hkdfguard-cov
 umask 077
 mkdir -p "$HKDFGUARD_TEST_TMPDIR"
 chmod 700 "$HKDFGUARD_TEST_TMPDIR"
-rm -rf "$out/profraw"
+[[ -n ${HKDFGUARD_COVERAGE_APPEND:-} ]] || rm -rf "$out/profraw"
 
 cargo test --all-targets --no-fail-fast 2>&1 | grep -E '^(test result|error|failures:|    [a-z_:]+$)' || true
 
