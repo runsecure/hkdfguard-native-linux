@@ -217,7 +217,7 @@ const SECRET_NAME_MAX_LEN: usize = 64;
 // longest secret (344 characters; the raw secret is shorter), and a CRLF.
 const MAX_SECRET_INPUT_LEN: usize = 3 + SECRET_MAX_LEN.div_ceil(3) * 4 + 2;
 const MAX_SECRET_DECODED_LEN: usize = MAX_SECRET_INPUT_LEN / 4 * 3;
-// Room for any wrapped secret (HKDFGUARD_SECRET_WRAPPED_MAX_LEN is 502):
+// Room for any wrapped secret (HKDFGUARD_SECRET_WRAPPED_MAX_LEN is 510):
 // every secret is padded to the same size, so no retry is ever needed.
 const INITIAL_SECRET_WRAPPED_CAPACITY: usize = 512;
 const TERMINAL_SECRET_MESSAGE: &str = "refusing to read the secret from an interactive terminal, where it would be \

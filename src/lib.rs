@@ -25,6 +25,7 @@ mod secure_pages; // locked, dump- and fork-excluded pages for keys that outlive
 mod security_model; // production/developer: who may create and retire KEKs, and whose key files are trusted
 #[cfg(test)]
 mod test_tmp; // where tests make temp dirs: a private root, not the sticky /tmp nothing this crate reads may live under
+mod wall_clock; // the wall clock a payload's dek_created_at comes from (ADR-0005 decision 11)
 
 pub use error::status; // re-export the status-code constants as part of this crate's public (Rust-side) surface
 
@@ -2262,6 +2263,48 @@ mod ffi_tests {
 
     #[test]
     #[serial]
+    fn every_abi_wrap_stamps_the_wall_clock_and_an_unset_clock_wraps_nothing() {
+        with_isolated_ephemeral_provider(|| {
+            let service = CString::new("com.company.orders").unwrap();
+            let name = CString::new("db.password").unwrap();
+            create_kek_for_test(&service);
+            let dek = [0xABu8; 32];
+            let secret = b"hunter2";
+            // Each wrap through the C ABI, into a buffer of 0xEE.
+            let wraps = |clock: u64| -> Vec<(&'static str, c_int, Vec<u8>)> {
+                let _clock = crate::wall_clock::seam::freeze(clock);
+                let mut results = Vec::new();
+                let mut call = |what: &'static str, f: &dyn Fn(*mut u8, &mut c_int) -> c_int| {
+                    let mut buf = vec![0xEEu8; 512];
+                    let mut len = buf.len() as c_int;
+                    let rc = f(buf.as_mut_ptr(), &mut len);
+                    buf.truncate(if rc == status::OK { len as usize } else { buf.len() });
+                    results.push((what, rc, buf));
+                };
+                call("wrap_dek", &|out, len| hkdfguard_wrap_dek(service.as_ptr(), dek.as_ptr(), 32, out, len));
+                call("generate_and_wrap_dek", &|out, len| hkdfguard_generate_and_wrap_dek(service.as_ptr(), out, len));
+                call("wrap_secret", &|out, len| {
+                    hkdfguard_wrap_secret(service.as_ptr(), name.as_ptr(), secret.as_ptr(), secret.len() as c_int, out, len)
+                });
+                results
+            };
+
+            let t = crate::wall_clock::CLOCK_FLOOR + 31_536_000;
+            for (what, rc, payload) in wraps(t) {
+                assert_eq!(rc, status::OK, "{what}");
+                assert_eq!(payload::Payload::from_bytes(&payload).unwrap().dek_created_at, t, "{what}");
+            }
+            for unset in [0, crate::wall_clock::CLOCK_FLOOR - 1] {
+                for (what, rc, buf) in wraps(unset) {
+                    assert_eq!(rc, status::INTERNAL_ERROR, "{what} with the clock at {unset}");
+                    assert!(buf.iter().all(|&b| b == 0xEE), "{what} wrote into its buffer");
+                }
+            }
+        });
+    }
+
+    #[test]
+    #[serial]
     fn ffi_secret_round_trip_and_contract() {
         with_isolated_ephemeral_provider(|| {
             let service = CString::new("com.company.orders").unwrap();
@@ -3311,6 +3354,7 @@ mod ffi_tests {
             key_id: b"ephemeral:com.company.orders".to_vec(),
             salt: [1; payload::SALT_LEN],
             nonce: [2; payload::NONCE_LEN],
+            dek_created_at: 1_767_225_600,
             ciphertext: vec![3; crypto::DEK_LEN + crypto::TAG_LEN],
             fingerprint: [4; payload::FINGERPRINT_LEN],
         }
@@ -3393,7 +3437,7 @@ mod ffi_tests {
         }
         .to_bytes();
         let mut wrong_ct_len = secret_payload.clone();
-        let ct_len_at = 4 + b"ephemeral:com.company.orders".len() + payload::SALT_LEN + payload::NONCE_LEN;
+        let ct_len_at = 4 + b"ephemeral:com.company.orders".len() + payload::SALT_LEN + payload::NONCE_LEN + payload::DEK_CREATED_AT_LEN;
         wrong_ct_len[ct_len_at] ^= 1;
         let cases: [(&str, Vec<u8>, c_int); 6] = [
             ("a plaintext password", b"hunter2\n".to_vec(), status::FILE_TOO_SHORT),

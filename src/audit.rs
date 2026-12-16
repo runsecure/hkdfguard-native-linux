@@ -284,15 +284,25 @@ pub(crate) fn kek_retired(service: &str, provider: ProviderType, fingerprint: &[
     );
 }
 
+/// A payload's public fields for its audit record: the provider, the KEK
+/// fingerprint, and ` dek_created_at=<seconds>` (empty if it doesn't parse).
+fn payload_fields(payload: &[u8]) -> (&'static str, String, String) {
+    match Payload::from_bytes(payload) {
+        Ok(p) => (p.provider_type.as_str(), hex(&p.fingerprint), format!(" dek_created_at={}", p.dek_created_at)),
+        Err(_) => ("(unknown)", "(unavailable)".to_string(), String::new()),
+    }
+}
+
 /// A DEK was wrapped (`op` is Wrap or GenerateAndWrap) or unwrapped
 /// (`Unwrap`). `payload` is the wrapped payload produced or consumed:
 /// public bytes, from which the provider and KEK fingerprint are read.
 pub(crate) fn dek_operation(op: Op, service: &str, payload: &[u8]) {
-    let (provider, fingerprint) = match Payload::from_bytes(payload) {
-        Ok(p) => (p.provider_type.as_str(), hex(&p.fingerprint)),
-        Err(_) => ("(unknown)", "(unavailable)".to_string()),
-    };
+    let (provider, fingerprint, created) = payload_fields(payload);
     let unwrap = op == Op::Unwrap;
+    // A wrap records when the key it made was created (ADR-0005 decision
+    // 11): the payload is this library's own output, so the value is the
+    // one it wrote.
+    let created = if unwrap { String::new() } else { created };
     // A DEK the caller supplied, through hkdfguard_wrap_dek, arrived in
     // plaintext -- whoever the caller is: `exe=` tells the CLI from an
     // application. A DEK from an envelope is event 1015 instead, and a
@@ -302,7 +312,7 @@ pub(crate) fn dek_operation(op: Op, service: &str, payload: &[u8]) {
         Severity::Info,
         if unwrap { DEK_UNWRAPPED } else { DEK_WRAPPED },
         &format!(
-            "op={} result=OK service={} provider={provider} kek_fingerprint={fingerprint} payload_sha256={}{delivery}",
+            "op={} result=OK service={} provider={provider} kek_fingerprint={fingerprint} payload_sha256={}{created}{delivery}",
             op.name(),
             quote(service.as_bytes()),
             hex(&Sha256::digest(payload))
@@ -387,15 +397,12 @@ impl EnvelopeFields<'_> {
 /// envelope's public fields, and the payload's as event 1002 has them.
 #[cfg(feature = "delivery")]
 pub(crate) fn envelope_wrapped(service: &str, envelope: &EnvelopeFields<'_>, payload: &[u8]) {
-    let (provider, fingerprint) = match Payload::from_bytes(payload) {
-        Ok(p) => (p.provider_type.as_str(), hex(&p.fingerprint)),
-        Err(_) => ("(unknown)", "(unavailable)".to_string()),
-    };
+    let (provider, fingerprint, created) = payload_fields(payload);
     emit(
         Severity::Info,
         DEK_WRAPPED_FROM_ENVELOPE,
         &format!(
-            "op={} result=OK service={} delivery=envelope {} provider={provider} kek_fingerprint={fingerprint} payload_sha256={}",
+            "op={} result=OK service={} delivery=envelope {} provider={provider} kek_fingerprint={fingerprint} payload_sha256={}{created}",
             Op::WrapEnvelope.name(),
             quote(service.as_bytes()),
             envelope.render(),
@@ -465,16 +472,14 @@ pub(crate) fn plaintext_delivery_refused(service: &str) {
 /// DEK events' IDs and fields, plus the secret's name, which is public.
 /// Never the secret.
 pub(crate) fn secret_operation(op: Op, service: &str, name: &str, payload: &[u8]) {
-    let (provider, fingerprint) = match Payload::from_bytes(payload) {
-        Ok(p) => (p.provider_type.as_str(), hex(&p.fingerprint)),
-        Err(_) => ("(unknown)", "(unavailable)".to_string()),
-    };
+    let (provider, fingerprint, created) = payload_fields(payload);
     let unwrap = op == Op::UnwrapSecret;
+    let created = if unwrap { String::new() } else { created };
     emit(
         Severity::Info,
         if unwrap { DEK_UNWRAPPED } else { DEK_WRAPPED },
         &format!(
-            "op={} result=OK service={} secret={} provider={provider} kek_fingerprint={fingerprint} payload_sha256={}",
+            "op={} result=OK service={} secret={} provider={provider} kek_fingerprint={fingerprint} payload_sha256={}{created}",
             op.name(),
             quote(service.as_bytes()),
             quote(name.as_bytes()),

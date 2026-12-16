@@ -20,7 +20,7 @@ and the host is configured ([configuration.md](configuration.md)).
 | **DEK** (data encryption key) | Exactly 32 bytes that your application uses to encrypt its own data. HKDFGuard protects it; it doesn't use it. |
 | **KEK** (key encryption key) | A per-service 256-bit HMAC-SHA-256 key held by the provider (TPM, HSM or secret file). It never leaves the provider. Each payload is encrypted with its own AES-256-GCM key, which the provider derives from the KEK. |
 | **Service name** | Names the KEK, e.g. `com.company.orders`. |
-| **Wrapped DEK** | The DEK encrypted under the service's KEK: up to 276 bytes, safe to store on disk. |
+| **Wrapped DEK** | The DEK encrypted under the service's KEK: up to 284 bytes, safe to store on disk. |
 
 **Service names** are 1 to 128 bytes of ASCII letters, digits and dots, must
 not start with a dot or contain `..`, and are case-insensitive
@@ -575,7 +575,7 @@ wrote, or is not the key given to `seal-dek` as `--signer-public-key`.
   aren't rate-limited.
 - **Wrap never creates a KEK.** Before `hkdfguard_create_kek` has
   succeeded for a service, wrap returns `HKDFGUARD_ERR_KEK_NOT_FOUND`.
-- **Buffer sizes:** a buffer of `HKDFGUARD_WRAPPED_MAX_LEN` (276) bytes
+- **Buffer sizes:** a buffer of `HKDFGUARD_WRAPPED_MAX_LEN` (284) bytes
   always fits a wrapped DEK, and `HKDFGUARD_DEK_LEN` (32) always fits an
   unwrapped one. On `HKDFGUARD_ERR_BUFFER_TOO_SMALL`, `*out_len` holds a
   size to retry with.

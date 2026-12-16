@@ -23,8 +23,8 @@ Context = len(service)_16le || service || header
 ```
 
 where `header` is every payload field before the ciphertext (version,
-provider tag, key ID, the random 32-byte salt, the nonce and the
-ciphertext length). `K_wrap` is the AES-256-GCM key directly. There is no
+provider tag, key ID, the random 32-byte salt, the nonce,
+`dek_created_at` and the ciphertext length). `K_wrap` is the AES-256-GCM key directly. There is no
 public key anywhere in wrapping, so producing a valid payload requires the
 KEK itself. Because the salt is in the KDF context, every payload has its
 own wrapping key: capturing one `K_wrap` (core dump, swap, a discrete TPM's
@@ -54,6 +54,12 @@ fingerprint are authenticated rather than merely present. The fingerprint,
 is public, the same for every payload a KEK wraps, and reveals nothing
 about the KEK; unwrap checks it before decrypting. The provider computes
 the fingerprint and the wrapping key in one call.
+
+`dek_created_at` (u64 little-endian, Unix seconds) records when the DEK or
+secret was first wrapped on this host. The library sets it from the wall
+clock on the first wrap and refuses to wrap if the clock reads before
+2026-01-01; no caller can supply it. Because it is in the header, changing
+it fails authentication.
 
 Treat a wrapped payload as opaque bytes: size buffers with
 `HKDFGUARD_WRAPPED_MAX_LEN` or a size probe, and never parse one.

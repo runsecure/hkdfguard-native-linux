@@ -653,7 +653,7 @@ fn cli_accepts_the_dek_from_a_file_and_refuses_a_loose_one() {
 // application would at startup.
 fn open_via_library(path: &Path) -> (c_int, Vec<u8>) {
     let path = CString::new(path.to_str().unwrap()).unwrap();
-    let mut out = vec![0u8; 276]; // HKDFGUARD_WRAPPED_MAX_LEN
+    let mut out = vec![0u8; 284]; // HKDFGUARD_WRAPPED_MAX_LEN
     let mut out_len = out.len() as c_int;
     let rc = hkdfguard_open_file(path.as_ptr(), out.as_mut_ptr(), &mut out_len);
     out.truncate(out_len.max(0) as usize);
@@ -848,7 +848,7 @@ fn cli_protect_to_a_key_file_opens_and_unwraps_under_its_secret_name_only() {
         assert_eq!(fs::metadata(&key_path).unwrap().permissions().mode() & 0o777, 0o600);
 
         let path = CString::new(key_path.to_str().unwrap()).unwrap();
-        let mut wrapped = [0u8; 502];
+        let mut wrapped = [0u8; 510];
         let mut wrapped_len = wrapped.len() as c_int;
         assert_eq!(hkdfguard_open_secret_file(path.as_ptr(), wrapped.as_mut_ptr(), &mut wrapped_len), status::OK);
         let wrapped = &wrapped[..wrapped_len as usize];

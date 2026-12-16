@@ -19,8 +19,8 @@
 //!
 //! `header` is every payload field before the ciphertext (see
 //! [`crate::payload::Payload::header_bytes`]): version, provider tag,
-//! key_id, the per-payload random salt, the nonce and the ciphertext
-//! length. One 256-bit block is the whole output, so the provider makes
+//! key_id, the per-payload random salt, the nonce, the key's creation
+//! time and the ciphertext length. One 256-bit block is the whole output, so the provider makes
 //! exactly one HMAC call per payload, and no device-side KDF mechanism is
 //! needed.
 //!
@@ -87,7 +87,7 @@
 //! `alloc` at all for the DEK itself.
 
 use crate::error::{Error, Result}; // this crate's error type + `Result` alias
-use crate::payload::{Payload, FINGERPRINT_LEN, NONCE_LEN, SALT_LEN}; // wire-format struct + its fixed field sizes
+use crate::payload::{Payload, DEK_CREATED_AT_LEN, FINGERPRINT_LEN, NONCE_LEN, SALT_LEN}; // wire-format struct + its fixed field sizes
 use crate::provider::{self, KekHandle}; // provider selection functions, and the handle the PRF runs on
 #[cfg(test)]
 use crate::provider::PrfOutput;
@@ -208,8 +208,8 @@ pub const DEK_LEN: usize = 32; // the mandated, fixed DEK size in bytes
 pub const MAX_KEY_ID_LEN: usize = 16 + crate::MAX_SERVICE_LEN;
 
 /// Longest header a payload can have: version, provider tag, key_id length,
-/// the longest key_id, salt, nonce and ciphertext length.
-const MAX_HEADER_LEN: usize = 1 + 1 + 2 + MAX_KEY_ID_LEN + SALT_LEN + NONCE_LEN + 4;
+/// the longest key_id, salt, nonce, creation time and ciphertext length.
+const MAX_HEADER_LEN: usize = 1 + 1 + 2 + MAX_KEY_ID_LEN + SALT_LEN + NONCE_LEN + DEK_CREATED_AT_LEN + 4;
 
 /// Longest PRF input a provider is ever given: the wrapping-key block for
 /// the longest label (a secret's, with the longest secret name), service
@@ -221,9 +221,10 @@ const _: () = assert!(MAX_PRF_INPUT_LEN <= 1024, "a PRF input must fit one TPM2_
 const _: () = assert!(FINGERPRINT_LABEL.len() + 9 <= MAX_PRF_INPUT_LEN);
 
 /// Size of every wrapped payload apart from its `key_id`: version,
-/// provider tag, key_id length, salt, nonce, ciphertext length, the
-/// ciphertext with its tag, and the fingerprint.
-const FIXED_WRAPPED_LEN: usize = 1 + 1 + 2 + SALT_LEN + NONCE_LEN + 4 + DEK_LEN + TAG_LEN + FINGERPRINT_LEN;
+/// provider tag, key_id length, salt, nonce, creation time, ciphertext
+/// length, the ciphertext with its tag, and the fingerprint.
+const FIXED_WRAPPED_LEN: usize =
+    1 + 1 + 2 + SALT_LEN + NONCE_LEN + DEK_CREATED_AT_LEN + 4 + DEK_LEN + TAG_LEN + FINGERPRINT_LEN;
 
 /// Smallest possible wrapped payload (an empty `key_id`). A caller capacity
 /// below this cannot hold any payload, so `hkdfguard_wrap_dek` answers it
@@ -253,7 +254,7 @@ pub(crate) const MAX_DELIVERY_SEED_WRAPPED_LEN: usize = MIN_DELIVERY_SEED_WRAPPE
 /// of [`wrap`], under [`DELIVERY_KEY_LABEL`].
 #[cfg(feature = "delivery")]
 pub(crate) fn wrap_delivery_seed(service: &str, seed: &[u8; DELIVERY_SEED_LEN]) -> Result<Vec<u8>> {
-    seal(DELIVERY_KEY_LABEL, service, seed)
+    seal(DELIVERY_KEY_LABEL, service, seed, crate::wall_clock::first_wrap_time()?)
 }
 
 /// Reverses [`wrap_delivery_seed`] into the caller's buffers, as
@@ -267,7 +268,7 @@ pub(crate) fn unwrap_delivery_seed_into(
     prf_out: &mut [[u8; 32]; 2],
     seed: &mut [u8; DELIVERY_SEED_LEN],
 ) -> Result<()> {
-    open_core(DELIVERY_KEY_LABEL, service, wrapped, prf_out, &mut seed[..])
+    open_core(DELIVERY_KEY_LABEL, service, wrapped, prf_out, &mut seed[..]).map(|_| ())
 }
 
 /// Whether `wrapped` has the shape [`wrap_delivery_seed`] produces: a
@@ -332,8 +333,12 @@ pub(crate) fn software_kek_fingerprint(key: &[u8; provider::KEK_LEN]) -> [u8; FI
 // serialized wrapped payload ready to store/transmit. The KEK must already
 // exist (created via `provider::create_kek`, i.e. `hkdfguard_create_kek`);
 // this never creates one itself -- see `provider::select_existing`.
+//
+// A first wrap: the payload's `dek_created_at` is now. The library can't
+// know how old a plaintext DEK handed to it really is, so it starts at
+// "now" whatever its history (ADR-0005 decision 11).
 pub fn wrap(service: &str, dek: &[u8; DEK_LEN]) -> Result<Vec<u8>> {
-    seal(WRAP_LABEL, service, dek)
+    seal(WRAP_LABEL, service, dek, crate::wall_clock::first_wrap_time()?)
 }
 
 // Reverses `wrap`: parses the payload, re-derives the same wrapping key,
@@ -365,7 +370,7 @@ pub fn wrap_secret(service: &str, name: &str, secret: &[u8]) -> Result<Vec<u8>> 
     let mut block = Zeroizing::new([0u8; SECRET_BLOCK_LEN]); // stack, scrubbed on drop
     block[..2].copy_from_slice(&(secret.len() as u16).to_le_bytes());
     block[2..2 + secret.len()].copy_from_slice(secret);
-    seal(&secret_label(name), service, &block)
+    seal(&secret_label(name), service, &block, crate::wall_clock::first_wrap_time()?)
 }
 
 /// A secret recovered by [`unwrap_secret`]: its padded block, on the
@@ -432,8 +437,10 @@ pub(crate) fn unwrap_secret_into(
 
 // The protocol itself (see the module doc), for an `N`-byte plaintext
 // block under the SP 800-108 `label`: `WRAP_LABEL` and a DEK, or a
-// secret's label and its padded block.
-fn seal<const N: usize>(label: &[u8], service: &str, plaintext: &[u8; N]) -> Result<Vec<u8>> {
+// secret's label and its padded block. `dek_created_at` goes into the
+// header as given: `wall_clock::first_wrap_time` on a first wrap, the
+// authenticated original's on a re-wrap. Never a caller's value.
+fn seal<const N: usize>(label: &[u8], service: &str, plaintext: &[u8; N], dek_created_at: u64) -> Result<Vec<u8>> {
     let (provider, handle) = provider::select_existing(service)?; // walk the priority chain for an already-created KEK
     if handle.key_id().len() > MAX_KEY_ID_LEN {
         // Keeps MAX_WRAPPED_LEN (which callers size buffers from) true.
@@ -459,6 +466,7 @@ fn seal<const N: usize>(label: &[u8], service: &str, plaintext: &[u8; N]) -> Res
         key_id: handle.key_id().to_vec(),        // provider's diagnostic tag
         salt,
         nonce: nonce_bytes,
+        dek_created_at,
         ciphertext: vec![0u8; N + TAG_LEN], // placeholder, filled in below
         fingerprint: [0u8; FINGERPRINT_LEN],      // filled in below, from the same PRF call as the wrapping key
     };
@@ -539,19 +547,22 @@ fn open<const N: usize>(label: &[u8], service: &str, wrapped: &[u8]) -> Result<Z
 /// [`unwrap`] makes, in the same order with the same errors: both run
 /// `open_core`. On return the wrapping key is wiped; on an error so is
 /// `dek`. The fingerprint, which is public, is left for the caller.
+/// Returns the payload's `dek_created_at`, read only once the payload has
+/// authenticated.
 pub(crate) fn unwrap_into(
     service: &str,
     wrapped: &[u8],
     prf_out: &mut [[u8; 32]; 2],
     dek: &mut [u8; DEK_LEN],
-) -> Result<()> {
+) -> Result<u64> {
     open_core(WRAP_LABEL, service, wrapped, prf_out, &mut dek[..])
 }
 
 // The protocol's unwrap of a `plaintext.len()`-byte block, into caller
 // memory. Wipes the wrapping key on every path, and `plaintext` (with the
-// fingerprint) on every failure.
-fn open_core(label: &[u8], service: &str, wrapped: &[u8], prf_out: &mut [[u8; 32]; 2], plaintext: &mut [u8]) -> Result<()> {
+// fingerprint) on every failure. Returns the authenticated payload's
+// `dek_created_at`.
+fn open_core(label: &[u8], service: &str, wrapped: &[u8], prf_out: &mut [[u8; 32]; 2], plaintext: &mut [u8]) -> Result<u64> {
     let result = open_core_unwiped(label, service, wrapped, prf_out, plaintext);
     prf_out[1].zeroize(); // the wrapping key, whatever happened
     if result.is_err() {
@@ -561,7 +572,7 @@ fn open_core(label: &[u8], service: &str, wrapped: &[u8], prf_out: &mut [[u8; 32
     result
 }
 
-fn open_core_unwiped(label: &[u8], service: &str, wrapped: &[u8], prf_out: &mut [[u8; 32]; 2], plaintext: &mut [u8]) -> Result<()> {
+fn open_core_unwiped(label: &[u8], service: &str, wrapped: &[u8], prf_out: &mut [[u8; 32]; 2], plaintext: &mut [u8]) -> Result<u64> {
     let n = plaintext.len();
     // No wrap of an n-byte block is longer than this (MAX_WRAPPED_LEN for a
     // DEK, MAX_SECRET_WRAPPED_LEN for a secret). Refused before parsing:
@@ -630,7 +641,9 @@ fn open_core_unwiped(label: &[u8], service: &str, wrapped: &[u8], prf_out: &mut 
     // Authentication failed: `plaintext` may now contain unauthenticated
     // (attacker-influenced or simply garbage) bytes from the in-place
     // decryption -- `open_core` scrubs it before returning.
-    auth_result.map_err(|_| Error::AuthFailed) // tampered, wrong service, or wrong KEK -- PAYLOAD_AUTH_FAILED, not CRYPTO_ERROR
+    auth_result.map_err(|_| Error::AuthFailed)?; // tampered, wrong service, or wrong KEK -- PAYLOAD_AUTH_FAILED, not CRYPTO_ERROR
+    // Authenticated: the creation time is the one the wrap recorded.
+    Ok(payload.dek_created_at)
 }
 
 // The derived key as the cipher's key type, by reference: no unwiped copy
@@ -850,7 +863,7 @@ mod tests {
             assert!(matches!(unwrap("com.company.orders", &secret_payload), Err(Error::Malformed(_))));
             // And the label alone separates them: a DEK-sized payload sealed
             // under a secret's label still fails as a DEK.
-            let same_shape = seal(&secret_label("vault.password"), "com.company.orders", &[0x42u8; DEK_LEN]).unwrap();
+            let same_shape = seal(&secret_label("vault.password"), "com.company.orders", &[0x42u8; DEK_LEN], crate::wall_clock::CLOCK_FLOOR).unwrap();
             assert_eq!(same_shape.len(), dek_payload.len());
             assert!(matches!(unwrap("com.company.orders", &same_shape), Err(Error::AuthFailed)));
         });
@@ -870,7 +883,7 @@ mod tests {
             too_long[..2].copy_from_slice(&((SECRET_MAX_LEN + 1) as u16).to_le_bytes());
             let empty = [0u8; SECRET_BLOCK_LEN];
             for block in [nonzero_padding, too_long, empty] {
-                let wrapped = seal(&label, "com.company.orders", &block).unwrap();
+                let wrapped = seal(&label, "com.company.orders", &block, crate::wall_clock::CLOCK_FLOOR).unwrap();
                 assert!(matches!(unwrap_secret("com.company.orders", "vault.password", &wrapped), Err(Error::Malformed(_))));
             }
         });
@@ -953,6 +966,7 @@ mod tests {
             key_id: b"key-id".to_vec(),
             salt: [0x11u8; SALT_LEN],
             nonce: [0x22u8; NONCE_LEN],
+            dek_created_at: crate::wall_clock::CLOCK_FLOOR,
             ciphertext: vec![0x33u8; DEK_LEN + TAG_LEN],
             fingerprint: [0x44u8; FINGERPRINT_LEN],
         }
@@ -1086,7 +1100,7 @@ mod tests {
                 let a = unwrap(service, payload).map(|d| *d).map_err(|e| e.status_code());
                 let mut prf = [[0xEEu8; 32]; 2];
                 let mut out = [0xEEu8; DEK_LEN];
-                let b = unwrap_into(service, payload, &mut prf, &mut out).map(|()| out).map_err(|e| e.status_code());
+                let b = unwrap_into(service, payload, &mut prf, &mut out).map(|_| out).map_err(|e| e.status_code());
                 assert_eq!(a, b);
                 assert_eq!(prf[1], [0u8; 32], "K_wrap wiped on every path");
                 if b.is_err() {
@@ -1268,7 +1282,7 @@ mod tests {
         // The bounds the C ABI sizes buffers from. Fixed part: version,
         // provider, key_id length, salt, nonce, ciphertext length,
         // ciphertext + tag, fingerprint.
-        assert_eq!(MIN_WRAPPED_LEN, 1 + 1 + 2 + 32 + 12 + 4 + 48 + 32);
+        assert_eq!(MIN_WRAPPED_LEN, 1 + 1 + 2 + 32 + 12 + 8 + 4 + 48 + 32);
         assert_eq!(MAX_WRAPPED_LEN, MIN_WRAPPED_LEN + MAX_KEY_ID_LEN);
         let longest_service = "s".repeat(crate::MAX_SERVICE_LEN);
         for key_id in [
@@ -1419,6 +1433,76 @@ mod tests {
             assert!(matches!(err, Error::AuthFailed));
         });
     }
+
+    #[test]
+    #[serial]
+    fn tampered_dek_created_at_fails_to_unwrap() {
+        // dek_created_at is in the header, so it is both KDF context and
+        // AAD: making a key look younger (or older) to an age limit must
+        // fail authentication, at either end of the field.
+        with_isolated_ephemeral_provider(|| {
+            crate::provider::create_kek("com.company.orders").unwrap();
+            let dek = [0x45u8; DEK_LEN];
+            let wrapped = wrap("com.company.orders", &dek).unwrap();
+            for bit in [0u32, 7, 32, 63] {
+                let mut payload = Payload::from_bytes(&wrapped).unwrap();
+                payload.dek_created_at ^= 1u64 << bit;
+                let err = unwrap("com.company.orders", &payload.to_bytes()).unwrap_err();
+                assert!(matches!(err, Error::AuthFailed), "bit {bit}: {err:?}");
+            }
+            assert_eq!(*unwrap("com.company.orders", &wrapped).unwrap(), dek);
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn every_first_wrap_stamps_the_wall_clock() {
+        with_isolated_ephemeral_provider(|| {
+            crate::provider::create_kek("com.company.orders").unwrap();
+            let t = crate::wall_clock::CLOCK_FLOOR + 1_234_567;
+            let _clock = crate::wall_clock::seam::freeze(t);
+            let stamped = |bytes: &[u8]| Payload::from_bytes(bytes).unwrap().dek_created_at;
+
+            let dek = wrap("com.company.orders", &[0x46u8; DEK_LEN]).unwrap();
+            assert_eq!(stamped(&dek), t, "wrap");
+            let mut prf = [[0u8; 32]; 2];
+            let mut out = Zeroizing::new([0u8; DEK_LEN]);
+            assert_eq!(
+                unwrap_into("com.company.orders", &dek, &mut prf, &mut out).unwrap(),
+                t,
+                "unwrap returns the authenticated time"
+            );
+
+            let secret = wrap_secret("com.company.orders", "db-password", b"hunter2").unwrap();
+            assert_eq!(stamped(&secret), t, "wrap_secret");
+
+            #[cfg(feature = "delivery")]
+            {
+                let seed = wrap_delivery_seed("com.company.orders", &[0x47u8; DELIVERY_SEED_LEN]).unwrap();
+                assert_eq!(stamped(&seed), t, "wrap_delivery_seed");
+            }
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn an_unset_clock_wraps_nothing() {
+        with_isolated_ephemeral_provider(|| {
+            crate::provider::create_kek("com.company.orders").unwrap();
+            let _clock = crate::wall_clock::seam::freeze(crate::wall_clock::CLOCK_FLOOR - 1);
+
+            let err = wrap("com.company.orders", &[0x48u8; DEK_LEN]).unwrap_err();
+            assert!(matches!(err, Error::ClockNotSet), "wrap: {err:?}");
+            assert_eq!(err.status_code(), crate::error::status::INTERNAL_ERROR);
+            let err = wrap_secret("com.company.orders", "db-password", b"hunter2").unwrap_err();
+            assert!(matches!(err, Error::ClockNotSet), "wrap_secret: {err:?}");
+            #[cfg(feature = "delivery")]
+            {
+                let err = wrap_delivery_seed("com.company.orders", &[0x49u8; DELIVERY_SEED_LEN]).unwrap_err();
+                assert!(matches!(err, Error::ClockNotSet), "wrap_delivery_seed: {err:?}");
+            }
+        });
+    }
 }
 
 /// Known-answer tests: every step of the protocol, and a whole wrapped
@@ -1447,6 +1531,9 @@ mod known_answer {
 
     // Each step, from fixed inputs: what `wrap` computes for DEK under the
     // external-secret KEK, with its random salt and nonce fixed.
+    // 2026-01-01T00:00:00Z: the payload's fixed creation time.
+    const DEK_CREATED_AT: u64 = 1_767_225_600;
+
     struct Steps {
         fingerprint: String,
         wrap_block: String,
@@ -1461,6 +1548,7 @@ mod known_answer {
             key_id: format!("external:{SERVICE}").into_bytes(),
             salt: [0x11; SALT_LEN],
             nonce: [0x22; NONCE_LEN],
+            dek_created_at: DEK_CREATED_AT,
             ciphertext: vec![0; DEK_LEN + TAG_LEN],
             fingerprint: [0; FINGERPRINT_LEN],
         };
@@ -1498,14 +1586,16 @@ mod known_answer {
     // Frozen from a known-good build, and reproduced independently with
     // Python's hmac module and pyca/cryptography (OpenSSL), which share no
     // code with this crate.
+    // Refrozen when `dek_created_at` was added to the header (ADR-0005
+    // decision 11), and reproduced again the same way.
     const FINGERPRINT: &str = "59aa2ac550f7c40ea3d52b6c56720fa8c62b4c2e78be0ef64b77dc40eb01145b";
     const WRAP_BLOCK: &str =
-        "00000001686b646667756172642d777261702d7631001100636f6d2e686b646667756172642e6b617401031a0065787465726e616c3a636f6d2e686b646667756172642e6b617411111111111111111111111111111111111111111111111111111111111111112222222222222222222222223000000000000100";
-    const WRAPPING_KEY: &str = "a2790d8f1306fbb0f234811df731e4104e2cf1bc5883c75f6c8248312710b684";
+        "00000001686b646667756172642d777261702d7631001100636f6d2e686b646667756172642e6b617401031a0065787465726e616c3a636f6d2e686b646667756172642e6b6174111111111111111111111111111111111111111111111111111111111111111122222222222222222222222200b95569000000003000000000000100";
+    const WRAPPING_KEY: &str = "379037bb23652dcf83e1a01b5e55140287f8776b8f2f3d2b5c43dd80eac36bf9";
     const CIPHERTEXT_AND_TAG: &str =
-        "201fb8c3f6d223966400ddfe6deb04f133284cd891f0450ef14e68fc35f9f5b2e95a65a169d3e3eaf4f837d8ff73a27f";
+        "8a990cbdcd8667d466a21e0fee32b45f48586843da0f907472ca9e61e5f55ba65dfb923d562d30928f7f157b48d4d927";
     const PAYLOAD: &str =
-        "01031a0065787465726e616c3a636f6d2e686b646667756172642e6b6174111111111111111111111111111111111111111111111111111111111111111122222222222222222222222230000000201fb8c3f6d223966400ddfe6deb04f133284cd891f0450ef14e68fc35f9f5b2e95a65a169d3e3eaf4f837d8ff73a27f59aa2ac550f7c40ea3d52b6c56720fa8c62b4c2e78be0ef64b77dc40eb01145b";
+        "01031a0065787465726e616c3a636f6d2e686b646667756172642e6b6174111111111111111111111111111111111111111111111111111111111111111122222222222222222222222200b9556900000000300000008a990cbdcd8667d466a21e0fee32b45f48586843da0f907472ca9e61e5f55ba65dfb923d562d30928f7f157b48d4d92759aa2ac550f7c40ea3d52b6c56720fa8c62b4c2e78be0ef64b77dc40eb01145b";
 
     #[test]
     fn every_protocol_step_matches_its_known_answer() {
@@ -1545,7 +1635,14 @@ mod known_answer {
         let dir = crate::secure_file::private_tempdir();
         let _mount = crate::policy::test_support::secret_mount(dir.path());
         write_kek(dir.path());
-        assert!(matches!(unwrap(SERVICE, &unhex(ECDH_PAYLOAD)), Err(Error::KekFingerprintMismatch)));
+        // That layout predates dek_created_at, so as frozen it no longer
+        // parses. Give it the field (after the nonce) so the fingerprint
+        // is still what refuses it.
+        let mut ecdh = unhex(ECDH_PAYLOAD);
+        assert!(matches!(unwrap(SERVICE, &ecdh), Err(Error::Malformed(_))));
+        let after_nonce = 4 + format!("external:{SERVICE}").len() + crate::payload::SALT_LEN + crate::payload::NONCE_LEN;
+        ecdh.splice(after_nonce..after_nonce, DEK_CREATED_AT.to_le_bytes());
+        assert!(matches!(unwrap(SERVICE, &ecdh), Err(Error::KekFingerprintMismatch)));
     }
 
     fn write_kek(dir: &std::path::Path) {

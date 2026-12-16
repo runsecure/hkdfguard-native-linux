@@ -39,7 +39,7 @@ extern "C" {
 /* Largest wrapped payload hkdfguard_wrap_dek / hkdfguard_generate_and_wrap_dek
  * can produce, for any provider and any valid service name. A buffer of this
  * size never needs a retry. */
-#define HKDFGUARD_WRAPPED_MAX_LEN 276
+#define HKDFGUARD_WRAPPED_MAX_LEN 284
 
 /* Longest secret hkdfguard_wrap_secret takes, in bytes, and the capacity
  * hkdfguard_unwrap_secret requires of its `out` buffer. */
@@ -53,7 +53,7 @@ extern "C" {
  * HKDFGUARD_SECRET_MAX_LEN before encryption, so a payload's size never
  * depends on the secret's length. A buffer of this size never needs a
  * retry. */
-#define HKDFGUARD_SECRET_WRAPPED_MAX_LEN 502
+#define HKDFGUARD_SECRET_WRAPPED_MAX_LEN 510
 
 /*
  * Status codes returned by every hkdfguard_* function.
@@ -651,7 +651,7 @@ int hkdfguard_key_file_principal_trusted(
  *           *out_len is 0 (to probe the size).
  * out_len:  in: capacity of `out` in bytes.
  *           out: on HKDFGUARD_OK, the number of bytes read (the file's
- *                length, 132..=HKDFGUARD_WRAPPED_MAX_LEN).
+ *                length, 140..=HKDFGUARD_WRAPPED_MAX_LEN).
  *                on HKDFGUARD_ERR_BUFFER_TOO_SMALL, a capacity to retry
  *                with: HKDFGUARD_WRAPPED_MAX_LEN for a capacity too small
  *                for any payload (answered without opening the file),

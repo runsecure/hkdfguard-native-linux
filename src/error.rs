@@ -178,6 +178,10 @@ pub enum Error {
     /// secret length `crypto::wrap_secret` doesn't accept. The C ABI
     /// checks these itself first; this is the Rust API's own guard.
     InvalidArgument(&'static str),
+    /// The wall clock reads before 2026-01-01, so a first wrap can't
+    /// record a believable `dek_created_at` (ADR-0005 decision 11). The
+    /// host's clock is not set.
+    ClockNotSet,
 }
 
 impl Error {
@@ -198,6 +202,7 @@ impl Error {
             Error::AccessDenied(_) => status::KEK_ACCESS_DENIED,
             Error::GroupInvalid(_) => status::LINUX_GROUP_INVALID,
             Error::InvalidArgument(_) => status::INVALID_ARGUMENT,
+            Error::ClockNotSet => status::INTERNAL_ERROR,
         }
     }
 }
@@ -226,6 +231,10 @@ impl fmt::Display for Error {
             Error::AccessDenied(msg) => write!(f, "access denied: {msg}"),
             Error::GroupInvalid(msg) => write!(f, "policy error: {msg}"),
             Error::InvalidArgument(msg) => write!(f, "invalid argument: {msg}"),
+            Error::ClockNotSet => write!(
+                f,
+                "the host's clock is not set (it reads before 2026-01-01), so the key's creation time can't be recorded; nothing was wrapped"
+            ),
         }
     }
 }

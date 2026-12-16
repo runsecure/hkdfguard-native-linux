@@ -216,7 +216,7 @@ HKDFGuard can't tell these apart, by design.
 
 `HKDFGUARD_ERR_PAYLOAD_MALFORMED` means the bytes passed to unwrap aren't a
 wrapped DEK at all: most often a **truncated** or **extended** copy (compare
-its size with what `wrap` reported, at most 276 bytes), or the wrong file.
+its size with what `wrap` reported, at most 284 bytes), or the wrong file.
 `HKDFGUARD_ERR_PAYLOAD_UNSUPPORTED` means the payload's version byte isn't
 one this library knows (it accepts version 1 only): a payload from a newer
 HKDFGuard, or not a payload. A payload from a pre-release build (the ECDH
