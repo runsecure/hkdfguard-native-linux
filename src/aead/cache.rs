@@ -1,6 +1,8 @@
 //! Implicit sessions (docs/specs/aead-sessions-v1.md §5, §6): one per
 //! (normalized service, key file path), holding that key file's DEK and
-//! `K_chacha` in a protected slot.
+//! `K_chacha` in a protected slot. Wrapped-key sessions (§16, ADR-0005)
+//! are the same, one per (normalized service, payload bytes), in a map and
+//! slots of their own: a lookup of one kind never finds the other.
 //!
 //! - **Lookup** hashes the service and path bytes, built in a stack buffer:
 //!   a hit allocates nothing, reads no file and reaches no provider. (A
@@ -26,7 +28,7 @@ use super::clock::{self, NS_PER_SEC};
 use super::format::Algorithm;
 use super::keys::{self, Budget, Budgets};
 use super::refresh::Refresher;
-use super::slab::{Slab, Slot};
+use super::slab::{Chunks, Slab, Slot};
 use crate::audit::{self, Op};
 use crate::error::status;
 use crate::key_file::{self, FileId};
@@ -211,7 +213,14 @@ pub(crate) struct LookupKey {
     service_at: usize,
     service_len: usize,
     path_len: usize,
+    /// A wrapped-key session's key: the payload's bytes stand where the
+    /// path does (and may hold NULs; they end the key, so it is still
+    /// unambiguous), with no working-directory suffix.
+    wrapped: bool,
 }
+
+// The payload is no longer than a path, so a wrapped-key key fits inline.
+const _: () = assert!(crate::crypto::MAX_WRAPPED_LEN <= crate::MAX_PATH_BYTES);
 
 /// The working directory's device and inode, for a relative path's key:
 /// one `stat(".")`, no allocation. Zeroes if it can't be read -- no session
@@ -235,8 +244,15 @@ impl LookupKey {
         let service_at = IDENTITY_FIXED + 4 * groups.len();
         let relative = path.first() != Some(&b'/');
         let len = service_at + service.len() + 1 + path.len() + if relative { CWD_SUFFIX } else { 0 };
-        let mut key =
-            LookupKey { inline: [0u8; KEY_INLINE], heap: Vec::new(), len, service_at, service_len: service.len(), path_len: path.len() };
+        let mut key = LookupKey {
+            inline: [0u8; KEY_INLINE],
+            heap: Vec::new(),
+            len,
+            service_at,
+            service_len: service.len(),
+            path_len: path.len(),
+            wrapped: false,
+        };
         if len > KEY_INLINE {
             key.heap = vec![0u8; len];
         }
@@ -261,6 +277,47 @@ impl LookupKey {
             buf[at + 9..at + 17].copy_from_slice(&ino.to_le_bytes());
         }
         key
+    }
+
+    /// A wrapped-key session's key (§16.3): `euid || egid || n || groups ||
+    /// lowercase(service) || 0x00 || payload`. `service` must already be
+    /// valid, `payload` 1..=`MAX_WRAPPED_LEN` bytes. The payload is copied
+    /// here once, and everything after reads this copy, never the caller's.
+    pub(crate) fn wrapped(identity: &CallerIdentity, service: &[u8], payload: &[u8]) -> Self {
+        let groups = identity.groups();
+        let service_at = IDENTITY_FIXED + 4 * groups.len();
+        let len = service_at + service.len() + 1 + payload.len();
+        let mut key = LookupKey {
+            inline: [0u8; KEY_INLINE],
+            heap: Vec::new(),
+            len,
+            service_at,
+            service_len: service.len(),
+            path_len: payload.len(),
+            wrapped: true,
+        };
+        if len > KEY_INLINE {
+            key.heap = vec![0u8; len];
+        }
+        let buf = if key.heap.is_empty() { &mut key.inline[..len] } else { &mut key.heap[..] };
+        buf[0..4].copy_from_slice(&identity.euid.to_le_bytes());
+        buf[4..8].copy_from_slice(&identity.egid.to_le_bytes());
+        buf[8..12].copy_from_slice(&(groups.len() as u32).to_le_bytes());
+        for (i, g) in groups.iter().enumerate() {
+            buf[IDENTITY_FIXED + 4 * i..IDENTITY_FIXED + 4 * i + 4].copy_from_slice(&g.to_le_bytes());
+        }
+        for (dst, src) in buf[service_at..].iter_mut().zip(service) {
+            *dst = src.to_ascii_lowercase();
+        }
+        buf[service_at + service.len()] = 0;
+        buf[service_at + service.len() + 1..].copy_from_slice(payload);
+        key
+    }
+
+    /// The payload of a wrapped-key session's key.
+    fn payload(&self) -> &[u8] {
+        let at = self.service_at + self.service_len + 1;
+        &self.bytes()[at..at + self.path_len]
     }
 
     /// Whether the path copied into the key is the NUL-free string that
@@ -329,11 +386,31 @@ impl KeyState {
     }
 }
 
+/// Where a session's DEK comes from.
+pub(crate) enum Source {
+    /// A key file (§5): its path, and its identity at open, for change
+    /// detection.
+    KeyFile { path: PathBuf, file_id: FileId },
+    /// A payload the caller passes (§16): the SHA-256 of it, which its
+    /// audit records name.
+    Payload { sha256: [u8; 32] },
+}
+
+impl Source {
+    pub(crate) fn audit(&self) -> audit::KeySource<'_> {
+        match self {
+            Source::KeyFile { path, .. } => audit::KeySource::KeyFile(path),
+            Source::Payload { sha256 } => audit::KeySource::Payload(sha256),
+        }
+    }
+
+    pub(crate) fn is_wrapped(&self) -> bool {
+        matches!(self, Source::Payload { .. })
+    }
+}
+
 /// The refresher's state for one session.
 pub(crate) struct Schedule {
-    /// The key file's bytes and identity at open, for change detection.
-    pub payload: Zeroizing<Vec<u8>>,
-    pub file_id: FileId,
     pub next_due: u64,
     pub in_flight: bool,
     /// The attempt in flight was already counted as a failure (TIMEOUT):
@@ -353,7 +430,10 @@ pub(crate) struct Session {
     /// Who opened it (§5.1): its only user, and whom refreshes check for.
     pub identity: Identity,
     pub service: String,
-    pub path: PathBuf,
+    pub source: Source,
+    /// The payload the session reveals from: a key file's bytes at open,
+    /// or the caller's payload. Public; wiped when the session goes.
+    pub payload: Zeroizing<Vec<u8>>,
     map_key: Box<[u8]>,
     pub slot: Slot,
     #[cfg_attr(not(test), allow(dead_code))] // recorded in event 1008; read by tests
@@ -412,7 +492,7 @@ impl Session {
         self.audit_as(|| audit::session_suspended(
             op,
             &self.service,
-            &self.path,
+            self.source.audit(),
             audit::SuspendReason::Expired,
             self.failures.load(Ordering::Acquire),
             result_name(self.last_result.load(Ordering::Acquire)),
@@ -439,7 +519,7 @@ impl Session {
                 audit::session_suspended(
                     Op::SessionRefresh,
                     &self.service,
-                    &self.path,
+                    self.source.audit(),
                     audit::SuspendReason::RefreshFailures,
                     failures,
                     result_name(code),
@@ -470,7 +550,7 @@ impl Session {
             let failures = std::mem::take(&mut a.pending);
             a.last = Some(now);
             drop(a);
-            audit::decrypt_auth_failures(&self.service, &self.path, algorithm.name(), failures);
+            audit::decrypt_auth_failures(&self.service, self.source.audit(), algorithm.name(), failures);
         }
     }
 }
@@ -511,9 +591,13 @@ impl Opening {
 pub(crate) struct Cache {
     generation: u64,
     entries: RwLock<HashMap<Box<[u8]>, Entry>>,
+    /// Wrapped-key sessions (§16), counted apart from `entries`.
+    wrapped: RwLock<HashMap<Box<[u8]>, Entry>>,
     /// [ordinary, secretmem]. The ordinary slab's header holds the
     /// process's commitment and budget keys.
     slabs: [OnceLock<Slab>; 2],
+    /// Wrapped-key sessions' slots, [ordinary, secretmem] (§16.8).
+    chunks: [Chunks; 2],
     slab_init: Mutex<()>,
     pub(crate) budgets: Budgets,
     pub(crate) refresher: Refresher,
@@ -568,7 +652,9 @@ impl Cache {
         Cache {
             generation,
             entries: RwLock::new(HashMap::new()),
+            wrapped: RwLock::new(HashMap::new()),
             slabs: [OnceLock::new(), OnceLock::new()],
+            chunks: [Chunks::default(), Chunks::default()],
             slab_init: Mutex::new(()),
             budgets: Budgets::default(),
             refresher: Refresher::default(),
@@ -585,13 +671,30 @@ impl Cache {
                 unsafe { slab.abandon_in_forked_child() };
             }
         }
+        for chunks in &self.chunks {
+            // SAFETY: forwarded contract.
+            unsafe { chunks.abandon_in_forked_child() };
+        }
     }
 
-    fn slab(&self, secretmem: bool) -> Result<&'static Slab, c_int> {
+    fn this(&self) -> &'static Cache {
         // SAFETY: every `Cache` is made by `cache()`, which leaks it (or
         // drops it unpublished, before anything could call this): it is
         // never freed, so extending the borrow to 'static is sound.
-        let this: &'static Cache = unsafe { &*(self as *const Cache) };
+        unsafe { &*(self as *const Cache) }
+    }
+
+    /// The map sessions of `key`'s kind live in.
+    fn map(&self, wrapped: bool) -> &RwLock<HashMap<Box<[u8]>, Entry>> {
+        if wrapped {
+            &self.wrapped
+        } else {
+            &self.entries
+        }
+    }
+
+    fn slab(&self, secretmem: bool) -> Result<&'static Slab, c_int> {
+        let this = self.this();
         let cell = &this.slabs[usize::from(secretmem)];
         if let Some(slab) = cell.get() {
             return Ok(slab);
@@ -607,20 +710,21 @@ impl Cache {
 
     /// The open sessions, for the refresher.
     pub(crate) fn open_sessions(&self) -> Vec<Arc<Session>> {
-        read(&self.entries)
-            .values()
-            .filter_map(|e| match e {
+        let mut open = Vec::new();
+        for map in [&self.entries, &self.wrapped] {
+            open.extend(read(map).values().filter_map(|e| match e {
                 Entry::Open(s) => Some(s.clone()),
                 Entry::Opening(_) => None,
-            })
-            .collect()
+            }));
+        }
+        open
     }
 
-    /// Ends `s` (idle, or its key file changed): out of the map, keys
-    /// wiped. The next call for its pair opens a new session.
+    /// Ends `s` (idle, released, or its key file changed): out of the map,
+    /// keys wiped. The next call for its key opens a new session.
     pub(crate) fn end(&self, s: &Arc<Session>) {
         {
-            let mut entries = write(&self.entries);
+            let mut entries = write(self.map(s.source.is_wrapped()));
             if let Some(Entry::Open(cur)) = entries.get(&s.map_key) {
                 if Arc::ptr_eq(cur, s) {
                     entries.remove(&s.map_key);
@@ -636,7 +740,7 @@ impl Cache {
     pub(crate) fn find_or_open(&'static self, op: Op, key: &LookupKey) -> Result<Arc<Session>, c_int> {
         loop {
             let now = clock::now_ns();
-            let found = read(&self.entries).get(key.bytes()).cloned();
+            let found = read(self.map(key.wrapped)).get(key.bytes()).cloned();
             match found {
                 Some(Entry::Open(s)) => {
                     if s.is_idle(now) {
@@ -675,9 +779,11 @@ impl Cache {
         };
 
         // Claim the pair, evicting idle sessions first so they hold no place.
+        // Each kind counts only its own (§16.7).
+        let limit = if key.wrapped { settings.max_wrapped_sessions } else { settings.max_sessions };
         let opening = Arc::new(Opening::default());
         let evicted: Vec<Arc<Session>> = {
-            let mut entries = write(&self.entries);
+            let mut entries = write(self.map(key.wrapped));
             if entries.contains_key(key.bytes()) {
                 return None;
             }
@@ -695,7 +801,7 @@ impl Cache {
                     _ => None,
                 })
                 .collect();
-            if entries.len() >= settings.max_sessions as usize {
+            if entries.len() >= limit as usize {
                 drop(entries);
                 for s in &evicted {
                     s.end_removed();
@@ -712,11 +818,11 @@ impl Cache {
         // If the reveal unwinds (a panic, caught at the ABI as
         // INTERNAL_ERROR), the claim must not outlive it: waiters would
         // block forever and the pair could never be opened again (§5.2).
-        let claim = Claim { cache: self, map_key: key.bytes(), opening: &opening };
-        let result = self.reveal_new(op, key.identity(), service, key.path(), key.bytes().into(), &settings, start).map(Arc::new);
+        let claim = Claim { map: self.map(key.wrapped), map_key: key.bytes(), opening: &opening };
+        let result = self.reveal_new(op, key, service, &settings, start).map(Arc::new);
         std::mem::forget(claim); // returned normally: settled below
         {
-            let mut entries = write(&self.entries);
+            let mut entries = write(self.map(key.wrapped));
             match &result {
                 Ok(s) => entries.insert(key.bytes().into(), Entry::Open(s.clone())),
                 Err(_) => entries.remove(key.bytes()),
@@ -729,19 +835,25 @@ impl Cache {
         Some(result)
     }
 
-    /// §5.2 steps 3-8 for a new session.
-    #[allow(clippy::too_many_arguments)]
-    fn reveal_new(
-        &'static self,
-        op: Op,
-        identity: Identity,
-        service: String,
-        path: PathBuf,
-        map_key: Box<[u8]>,
-        settings: &SessionSettings,
-        start: u64,
-    ) -> Result<Session, c_int> {
-        let (payload, file_id) = read_key_file(op, &path)?;
+    /// §5.2 steps 3-8 for a new session; §16.4 for a wrapped-key one.
+    fn reveal_new(&'static self, op: Op, key: &LookupKey, service: String, settings: &SessionSettings, start: u64) -> Result<Session, c_int> {
+        let (payload, source) = if key.wrapped {
+            let payload = key.payload();
+            // Every structural check unwrap makes, before any memory is
+            // taken or provider reached (§16.4 step 3).
+            if let Err(e) = crate::payload::Payload::from_bytes(payload) {
+                let code = e.status_code();
+                log::error!("hkdfguard: {} was given a payload for service \"{service}\" that {}", op_name(op), result_name(code));
+                audit::operation_failed(op, &service, code);
+                return Err(code);
+            }
+            let sha256 = <sha2::Sha256 as sha2::Digest>::digest(payload).into();
+            (Zeroizing::new(payload.to_vec()), Source::Payload { sha256 })
+        } else {
+            let path = key.path();
+            let (payload, file_id) = read_key_file(op, &path)?;
+            (Zeroizing::new(payload.as_slice().to_vec()), Source::KeyFile { path, file_id })
+        };
 
         // Protected memory: the ordinary slab always (its header holds the
         // process keys), the secretmem one when the policy asks. A slab
@@ -751,7 +863,19 @@ impl Cache {
             self.slab(secretmem).inspect_err(|&code| audit::operation_failed(op, &service, code))
         };
         let header = slab_for(false)?;
-        let slab = if settings.use_secretmem { slab_for(true)? } else { header };
+        // A wrapped-key session's slot is in a chunk (§16.8), mapped now
+        // if every mapped one is full.
+        let (slot, slab) = if source.is_wrapped() {
+            let secretmem = usize::from(settings.use_secretmem);
+            self.this().chunks[secretmem].alloc(settings.use_secretmem).inspect_err(|&code| {
+                if code != status::SESSION_LIMIT_REACHED {
+                    audit::operation_failed(op, &service, code);
+                }
+            })?
+        } else {
+            let slab = if settings.use_secretmem { slab_for(true)? } else { header };
+            (slab.alloc().ok_or(status::SESSION_LIMIT_REACHED)?, slab)
+        };
         for s in [header, slab] {
             if !s.is_locked() {
                 if let Err(e) = s.lock() {
@@ -764,11 +888,10 @@ impl Cache {
                         audit::operation_failed(op, &service, status::MEMORY_PROTECTION_FAILED);
                         return Err(status::MEMORY_PROTECTION_FAILED);
                     }
-                    audit::session_memory_unlocked(op, &service, &path, reason);
+                    audit::session_memory_unlocked(op, &service, source.audit(), reason);
                 }
             }
         }
-        let slot = slab.alloc().ok_or(status::SESSION_LIMIT_REACHED)?;
 
         if let Err(code) = reveal_into(&slot, 0, &service, payload.as_slice()) {
             log::error!("hkdfguard: {} could not reveal the DEK for service \"{service}\": {}", op_name(op), result_name(code));
@@ -789,7 +912,7 @@ impl Cache {
         audit::session_opened(&audit::SessionOpened {
             op,
             service: &service,
-            key_file: &path,
+            source: source.audit(),
             payload: payload.as_slice(),
             refresh_seconds: settings.refresh_seconds,
             max_refresh_failures: settings.max_refresh_failures,
@@ -797,10 +920,11 @@ impl Cache {
             memory_protection,
         });
         Ok(Session {
-            identity,
+            identity: key.identity(),
             service,
-            path,
-            map_key,
+            source,
+            payload,
+            map_key: key.bytes().into(),
             slot,
             memory_protection,
             commit,
@@ -813,8 +937,6 @@ impl Cache {
                 max_failures: settings.max_refresh_failures,
             }),
             sched: Mutex::new(Schedule {
-                payload: Zeroizing::new(payload.as_slice().to_vec()),
-                file_id,
                 next_due: start.saturating_add(refresh_ns),
                 in_flight: false,
                 timed_out: false,
@@ -830,6 +952,28 @@ impl Cache {
         })
     }
 
+    /// Ends the caller's wrapped-key session for `key`, if there is one
+    /// (§16.2.4): out of the map, then waits for the calls using it and
+    /// wipes it. Never waits for a refresh attempt: one in flight is
+    /// abandoned, and the slot freed when it returns. A session still
+    /// being opened is left to open.
+    pub(crate) fn release(&self, key: &LookupKey) {
+        debug_assert!(key.wrapped);
+        let removed = {
+            let mut entries = write(&self.wrapped);
+            match entries.get(key.bytes()) {
+                Some(Entry::Open(_)) => match entries.remove(key.bytes()) {
+                    Some(Entry::Open(s)) => Some(s),
+                    _ => None,
+                },
+                _ => None,
+            }
+        };
+        if let Some(s) = removed {
+            s.end_removed();
+        }
+    }
+
     pub(crate) fn commit_of(&self, s: &Session, dek: &[u8; 32]) -> Option<bool> {
         let header = self.slabs[0].get()?;
         Some(keys::ct_eq(&keys::commit(header.process_key(), dek), &s.commit))
@@ -841,7 +985,7 @@ impl Cache {
 /// does -- out of the map, every waiter given `INTERNAL_ERROR` -- so the
 /// next call tries again. Holds no lock while the reveal runs.
 struct Claim<'a> {
-    cache: &'a Cache,
+    map: &'a RwLock<HashMap<Box<[u8]>, Entry>>,
     map_key: &'a [u8],
     opening: &'a Arc<Opening>,
 }
@@ -849,7 +993,7 @@ struct Claim<'a> {
 impl Drop for Claim<'_> {
     fn drop(&mut self) {
         {
-            let mut entries = write(&self.cache.entries);
+            let mut entries = write(self.map);
             if matches!(entries.get(self.map_key), Some(Entry::Opening(o)) if Arc::ptr_eq(o, self.opening)) {
                 entries.remove(self.map_key);
             }
@@ -862,6 +1006,8 @@ fn op_name(op: Op) -> &'static str {
     match op {
         Op::Encrypt => "hkdfguard_encrypt",
         Op::Decrypt => "hkdfguard_decrypt",
+        Op::EncryptWrapped => "hkdfguard_encrypt_wrapped",
+        Op::DecryptWrapped => "hkdfguard_decrypt_wrapped",
         _ => "a session refresh",
     }
 }
@@ -975,7 +1121,8 @@ impl Cache {
     /// next test (they are serial). Slabs are kept, so locked memory isn't
     /// mapped again for each test.
     pub(crate) fn reset_for_tests(&self) {
-        let all: Vec<Entry> = write(&self.entries).drain().map(|(_, e)| e).collect();
+        let mut all: Vec<Entry> = write(&self.entries).drain().map(|(_, e)| e).collect();
+        all.extend(write(&self.wrapped).drain().map(|(_, e)| e));
         for e in all {
             if let Entry::Open(s) = e {
                 s.end_removed();
@@ -996,5 +1143,20 @@ impl Cache {
 
     pub(crate) fn slab_for_tests(&self, secretmem: bool) -> Option<&Slab> {
         self.slabs[usize::from(secretmem)].get()
+    }
+
+    /// The caller's wrapped-key session for a payload, if open, without
+    /// touching it.
+    pub(crate) fn peek_wrapped_for_tests(&self, service: &str, payload: &[u8]) -> Option<Arc<Session>> {
+        let identity = CallerIdentity::current().expect("the caller's identity");
+        match read(&self.wrapped).get(LookupKey::wrapped(&identity, service.as_bytes(), payload).bytes()) {
+            Some(Entry::Open(s)) => Some(s.clone()),
+            _ => None,
+        }
+    }
+
+    /// How many wrapped-key chunks are mapped, of each kind of memory.
+    pub(crate) fn chunks_mapped_for_tests(&self) -> usize {
+        self.chunks.iter().map(Chunks::mapped).sum()
     }
 }

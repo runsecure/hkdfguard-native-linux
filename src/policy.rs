@@ -435,6 +435,7 @@ struct RawSessionPolicy {
     allow_fail_open: Option<bool>,
     idle_seconds: Option<u32>,
     max_sessions: Option<u32>,
+    max_wrapped_sessions: Option<u32>,
     require_locked_memory: Option<bool>,
     use_secretmem: Option<bool>,
 }
@@ -451,6 +452,9 @@ pub(crate) struct SessionSettings {
     pub idle_seconds: u32,
     /// Most key files with a session in one process (1..=64).
     pub max_sessions: u32,
+    /// Most wrapped-key sessions in one process (1..=256), counted apart
+    /// from `max_sessions` (spec §16.7).
+    pub max_wrapped_sessions: u32,
     /// Refuse to open a session whose keys can't be locked into RAM.
     pub require_locked_memory: bool,
     /// Keep session keys in `memfd_secret(2)` memory.
@@ -464,6 +468,7 @@ impl Default for SessionSettings {
             max_refresh_failures: 3,
             idle_seconds: 900,
             max_sessions: 8,
+            max_wrapped_sessions: 16,
             require_locked_memory: true,
             use_secretmem: false,
         }
@@ -473,6 +478,10 @@ impl Default for SessionSettings {
 /// The ceiling on `[session] max_sessions`, which the protected slab is
 /// sized for.
 pub(crate) const MAX_SESSIONS_CEILING: u32 = 64;
+
+/// The ceiling on `[session] max_wrapped_sessions`. Their slots are not
+/// reserved up front: the wrapped-key slab grows in chunks to fit.
+pub(crate) const MAX_WRAPPED_SESSIONS_CEILING: u32 = 256;
 
 impl RawSessionPolicy {
     fn validate(&self) -> Result<SessionSettings> {
@@ -489,6 +498,13 @@ impl RawSessionPolicy {
             max_refresh_failures: ranged("max_refresh_failures", self.max_refresh_failures, d.max_refresh_failures, 0, 100)?,
             idle_seconds: ranged("idle_seconds", self.idle_seconds, d.idle_seconds, 1, 86_400)?,
             max_sessions: ranged("max_sessions", self.max_sessions, d.max_sessions, 1, MAX_SESSIONS_CEILING)?,
+            max_wrapped_sessions: ranged(
+                "max_wrapped_sessions",
+                self.max_wrapped_sessions,
+                d.max_wrapped_sessions,
+                1,
+                MAX_WRAPPED_SESSIONS_CEILING,
+            )?,
             require_locked_memory: self.require_locked_memory.unwrap_or(d.require_locked_memory),
             use_secretmem: self.use_secretmem.unwrap_or(d.use_secretmem),
         };
@@ -2030,6 +2046,7 @@ mod tests {
         let s = session_of("").unwrap();
         assert_eq!(s, SessionSettings::default());
         assert_eq!((s.refresh_seconds, s.max_refresh_failures, s.idle_seconds, s.max_sessions), (60, 3, 900, 8));
+        assert_eq!(s.max_wrapped_sessions, 16);
         assert!(s.require_locked_memory && !s.use_secretmem);
         assert_eq!(session_of("[session]\n").unwrap(), SessionSettings::default());
     }
@@ -2038,10 +2055,12 @@ mod tests {
     fn session_settings_are_read_and_range_checked() {
         let s = session_of(
             "[session]\nrefresh_seconds = 1\nmax_refresh_failures = 100\nidle_seconds = 86400\nmax_sessions = 64\n\
-             require_locked_memory = false\nuse_secretmem = true\n",
+             max_wrapped_sessions = 256\nrequire_locked_memory = false\nuse_secretmem = true\n",
         )
         .unwrap();
         assert_eq!((s.refresh_seconds, s.max_refresh_failures, s.idle_seconds, s.max_sessions), (1, 100, 86_400, 64));
+        assert_eq!(s.max_wrapped_sessions, 256);
+        assert_eq!(session_of("[session]\nmax_wrapped_sessions = 1\n").unwrap().max_wrapped_sessions, 1);
         assert!(!s.require_locked_memory && s.use_secretmem);
         for bad in [
             "refresh_seconds = 0",
@@ -2051,6 +2070,8 @@ mod tests {
             "idle_seconds = 86401",
             "max_sessions = 0",
             "max_sessions = 65",
+            "max_wrapped_sessions = 0",
+            "max_wrapped_sessions = 257",
             "refresh_seconds = -1",
             "refresh_seconds = \"60\"",
             "use_secretmem = 1",

@@ -28,3 +28,9 @@ mode = "prefer"
 module = "/usr/lib/softhsm/libsofthsm2.so"   # Debian/Ubuntu softhsm2 package
 pin_file = "/etc/hkdfguard/pkcs11.pin"
 token_label = "hkdfguard"
+
+# Encrypt and decrypt sessions (docs/configuration.md "Encrypt and decrypt
+# sessions"). The defaults, shown for reference:
+#[session]
+#max_sessions = 8                # 1..64: key files with a session
+#max_wrapped_sessions = 16       # 1..256: wrapped keys with a session

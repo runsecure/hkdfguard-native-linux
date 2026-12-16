@@ -951,11 +951,16 @@ interval.
 | `allow_fail_open` | false | bool | Must be `true` for `max_refresh_failures = 0`: fail-open has to be asked for twice. Every session then opened writes event 1010. |
 | `idle_seconds` | 900 | 1–86400 | A session unused this long is wiped; the next call reveals it again (one provider round trip). |
 | `max_sessions` | 8 | 1–64 | Most key files with a session in one process, counted per caller identity: a process that changes its credentials holds one session per identity for each key file. A process normally uses a few. Lowering it ends no open session; new ones are refused (`HKDFGUARD_ERR_SESSION_LIMIT_REACHED`) until enough end. |
+| `max_wrapped_sessions` | 16 | 1–256 | Most wrapped-key sessions in one process (`hkdfguard_encrypt_wrapped` / `hkdfguard_decrypt_wrapped`: a payload the application holds in memory, in place of a key file), counted per caller identity and apart from `max_sessions`, so neither kind takes the other's places. Two payloads of one DEK are two sessions. Lowering it ends no open session; new ones are refused (`HKDFGUARD_ERR_SESSION_LIMIT_REACHED`) until enough end, including by `hkdfguard_wrapped_key_release`. |
 | `require_locked_memory` | true | bool | Refuse to open a session whose keys can't be locked in RAM (`HKDFGUARD_ERR_MEMORY_PROTECTION_FAILED`). `false` opens it unlocked and writes event 1012 once per process. |
 | `use_secretmem` | false | bool | Keep the keys in `memfd_secret(2)` memory, unmapped from the kernel's direct map; refuse to open a session if it isn't available. It prevents hibernation while mapped, and kernels before 6.5 need the `secretmem.enable` boot parameter. |
 
 The keys need 24 KiB of locked memory plus two guard pages, once per
-process. Under systemd, give the service enough, for example:
+process. Wrapped-key sessions add their own, only once one is opened: one
+4 KiB page (plus two guard pages) for each 20 sessions open at once, and
+at most twice that while sessions that ended still have a refresh in
+flight -- 104 KiB at the ceiling of 256. Under systemd, give the service
+enough, for example:
 
 ```ini
 [Service]
@@ -1189,6 +1194,7 @@ max_refresh_failures = 3          # 0..100; 0 = fail open, which needs allow_fai
 allow_fail_open = false
 idle_seconds = 900                # 1..86400
 max_sessions = 8                  # 1..64
+max_wrapped_sessions = 16         # 1..256
 require_locked_memory = true
 use_secretmem = false
 

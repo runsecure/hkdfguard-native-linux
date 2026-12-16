@@ -1508,8 +1508,9 @@ No codes of their own. The three functions return the codes of `hkdfguard_encryp
 `hkdfguard_decrypt` (§4.2, §4.4) with the same meanings, except that every code
 `hkdfguard_open_file` returns for a key file (`FILE_*`, `LINUX_GROUP_INVALID`) is
 replaced by the payload's codes from `hkdfguard_unwrap_dek`: `PAYLOAD_MALFORMED`,
-`PAYLOAD_UNSUPPORTED` and `PAYLOAD_AUTH_FAILED` (wrong service, a tampered payload, or a
-payload made under another KEK), with the meanings unwrap gives them. The DEK age codes
+`PAYLOAD_UNSUPPORTED`, `KEK_FINGERPRINT_MISMATCH` (a payload made under another KEK: the
+wrong service, or a KEK since rotated) and `PAYLOAD_AUTH_FAILED` (a tampered payload),
+with the meanings unwrap gives them. The DEK age codes
 of §17.4 (`KEY_ROTATION_REQUIRED`, `PAYLOAD_EXPIRED`) apply to them as to key-file
 sessions.
 
@@ -1530,11 +1531,14 @@ bytes)**:
 - the service as `cstr_to_service` (or the platform's equivalent) normalizes it;
 - the payload's bytes, all of them.
 
-The lookup indexes by the payload fingerprint (SHA-256 of the payload) with the identity
-and service, then MUST compare the stored payload with the argument byte for byte before
-using the session. A lookup touches neither the filesystem nor a provider and MUST NOT
-allocate on the hit path where the platform allows it. Computing the fingerprint on every
-call is expected; §16.11 measures it.
+A session MUST be used only for a payload equal, byte for byte, to the one it was opened
+with. An implementation may index by the payload fingerprint (SHA-256 of the payload) and
+then compare the stored payload with the argument, or key its map by the payload bytes
+themselves, which makes the map's own key comparison that check (Linux does this: at most
+`HKDFGUARD_WRAPPED_MAX_LEN` bytes, copied once into the stack-built lookup key, and the
+fingerprint computed only at open, for audit). A lookup touches neither the filesystem nor
+a provider and MUST NOT allocate on the hit path where the platform allows it. §16.11
+measures what a lookup costs.
 
 Consequences, which the docs state:
 
@@ -1543,8 +1547,8 @@ Consequences, which the docs state:
   (§16.9).
 - A payload passed here and the same payload in a key file are two sessions, one of each
   kind, and also share the budget.
-- The same payload under another service is another session, and its open fails with
-  `PAYLOAD_AUTH_FAILED`.
+- The same payload under another service is another session, and its open fails as
+  unwrap's does: `KEK_FINGERPRINT_MISMATCH`, the other service's KEK being another.
 - Another identity presenting the same payload opens its own session, with every check
   run for it; it never uses another identity's (§5.1).
 
@@ -1700,13 +1704,14 @@ key file holding the same payload, in both directions.
 - **Payload errors.** A truncated payload, one with an unknown version, and one with a
   flipped byte → `PAYLOAD_MALFORMED`, `PAYLOAD_UNSUPPORTED` and `PAYLOAD_AUTH_FAILED`, and
   nothing cached (the next call tries again). The right payload under the wrong service →
-  `PAYLOAD_AUTH_FAILED`.
+  `KEK_FINGERPRINT_MISMATCH`.
 - **Session identity.**
   - A second call with the same payload makes no provider call and writes no 1008.
   - A copy of the payload in a different buffer finds the same session.
   - A payload differing in one byte opens (and fails) separately.
-  - Through a fingerprint seam that maps two payloads to one index, the byte comparison
-    keeps them apart.
+  - Where the index is the fingerprint: through a fingerprint seam that maps two payloads
+    to one index, the byte comparison keeps them apart. (Where the map is keyed by the
+    payload bytes, there is no index to collide; the one-byte case above covers it.)
   - Two payloads of one DEK (wrap the same DEK twice) are two sessions and share one
     budget.
   - A payload passed here and the same payload in a key file are two sessions, sharing one
@@ -1744,8 +1749,8 @@ key file holding the same payload, in both directions.
 - **Audit.** Every event, checked field by field: `key_source=payload`, `payload_sha256`,
   no `key_file`; key-file events unchanged.
 
-**Seams** (test builds only, §11.3): a fingerprint override, to force index collisions;
-the existing seams applied to wrapped-key sessions.
+**Seams** (test builds only, §11.3): where the index is the fingerprint, a fingerprint
+override, to force index collisions; the existing seams applied to wrapped-key sessions.
 
 **Fuzzing** (§11.4), added to the smoke run:
 
@@ -1756,8 +1761,8 @@ the existing seams applied to wrapped-key sessions.
 
 **Benchmarks** (§11.6): encrypt and decrypt of 64 B, 1 KiB and 64 KiB with a wrapped-key
 session, against the same with a key-file session. They SHOULD be within 1.1× of each
-other at 1 KiB; record the fingerprint's cost per call. Record the cost of an open per
-provider.
+other at 1 KiB; record the lookup's cost per call (the fingerprint's, where it is the
+index). Record the cost of an open per provider.
 
 ### 16.12 Documentation
 

@@ -7,10 +7,15 @@
 //! is one session's [`SlotMem`]: two key regions (one active, one staging,
 //! §7.4) and the PRF scratch a reveal writes `K_wrap` into.
 //!
-//! 127 slots: twice the `max_sessions` ceiling of 64, because a session
-//! that has ended keeps its slot until a refresh attempt still running for
-//! it returns (the attempt writes into that slot's staging region, which
-//! must not be handed to anyone else meanwhile).
+//! The key-file slab has 127 slots: twice the `max_sessions` ceiling of 64,
+//! because a session that has ended keeps its slot until a refresh attempt
+//! still running for it returns (the attempt writes into that slot's
+//! staging region, which must not be handed to anyone else meanwhile).
+//!
+//! Wrapped-key sessions (spec §16.8) have slots of their own in
+//! [`Chunks`]: slabs of [`CHUNK_SLOTS`] slots, mapped and locked one at a
+//! time as sessions open, never moved and never unmapped, up to twice the
+//! `max_wrapped_sessions` ceiling of 256 for the same reason.
 
 use crate::error::status;
 use crate::secure_pages::{MapError, Options, SecurePages};
@@ -20,6 +25,10 @@ use zeroize::Zeroize;
 
 pub(crate) const BLOCK: usize = 192;
 pub(crate) const SLOTS: usize = 127;
+/// Slots in one wrapped-key chunk: with its header block, one 4 KiB page.
+pub(crate) const CHUNK_SLOTS: usize = 4096 / BLOCK - 1;
+/// Enough chunks for twice the `max_wrapped_sessions` ceiling.
+pub(crate) const MAX_CHUNKS: usize = (2 * crate::policy::MAX_WRAPPED_SESSIONS_CEILING as usize).div_ceil(CHUNK_SLOTS);
 
 /// One set of session keys.
 #[repr(C)]
@@ -66,14 +75,20 @@ impl Slab {
     /// given the required protections (or secretmem, when asked for), and
     /// `CRYPTO_ERROR` when the OS RNG fails.
     pub(crate) fn new(secretmem: bool) -> Result<Slab, c_int> {
-        let pages = SecurePages::new(BLOCK * (SLOTS + 1), Options { guard_pages: true, secretmem }).map_err(|e| {
+        Slab::with_slots(secretmem, SLOTS)
+    }
+
+    /// A slab of `slots` slots. Only the key-file slab's header keys are
+    /// ever used; a chunk's header is its fork marker.
+    fn with_slots(secretmem: bool, slots: usize) -> Result<Slab, c_int> {
+        let pages = SecurePages::new(BLOCK * (slots + 1), Options { guard_pages: true, secretmem }).map_err(|e| {
             log::error!(
                 "hkdfguard: could not map session key memory{}: {e}",
                 if matches!(e, MapError::Secretmem(_)) { " in secretmem (session.use_secretmem)" } else { "" }
             );
             status::MEMORY_PROTECTION_FAILED
         })?;
-        let slab = Slab { pages, free: Mutex::new((1..=SLOTS).rev().collect()), secretmem };
+        let slab = Slab { pages, free: Mutex::new((1..=slots).rev().collect()), secretmem };
         let header = slab.header_ptr();
         // SAFETY: block 0 of the slab's own mapping, which nothing else
         // refers to yet.
@@ -153,6 +168,65 @@ impl Slab {
     }
 }
 
+/// The wrapped-key slab of one kind of memory (ordinary or secretmem):
+/// chunks, each a [`Slab`], mapped as sessions need them. A chunk is
+/// published once, in a `OnceLock`, and lives as long as its cache (which
+/// is never freed), so its slots keep their addresses, and a forked child
+/// can find every chunk without taking a lock.
+pub(crate) struct Chunks {
+    chunks: [std::sync::OnceLock<Slab>; MAX_CHUNKS],
+    grow: Mutex<()>,
+}
+
+impl Default for Chunks {
+    fn default() -> Self {
+        Chunks { chunks: std::array::from_fn(|_| std::sync::OnceLock::new()), grow: Mutex::new(()) }
+    }
+}
+
+impl Chunks {
+    /// A free slot, and the chunk it is in (whose lock state the caller
+    /// checks): a freed slot in a mapped chunk first, else a slot in a new
+    /// chunk. `SESSION_LIMIT_REACHED` when every chunk is mapped and full;
+    /// a chunk that can't be mapped as `Slab::new` requires fails as it does.
+    pub(crate) fn alloc(&'static self, secretmem: bool) -> Result<(Slot, &'static Slab), c_int> {
+        let mapped = |chunks: &'static Chunks| {
+            chunks.chunks.iter().map_while(std::sync::OnceLock::get).find_map(|c| c.alloc().map(|slot| (slot, c)))
+        };
+        if let Some(found) = mapped(self) {
+            return Ok(found);
+        }
+        let _grow = self.grow.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(found) = mapped(self) {
+            return Ok(found); // freed meanwhile
+        }
+        let Some(cell) = self.chunks.iter().find(|c| c.get().is_none()) else {
+            return Err(status::SESSION_LIMIT_REACHED);
+        };
+        let _ = cell.set(Slab::with_slots(secretmem, CHUNK_SLOTS)?);
+        let chunk = cell.get().ok_or(status::INTERNAL_ERROR)?;
+        let slot = chunk.alloc().ok_or(status::INTERNAL_ERROR)?;
+        Ok((slot, chunk))
+    }
+
+    /// How many chunks are mapped.
+    #[cfg(test)]
+    pub(crate) fn mapped(&self) -> usize {
+        self.chunks.iter().filter(|c| c.get().is_some()).count()
+    }
+
+    /// In a forked child: lets go of every inherited chunk.
+    ///
+    /// # Safety
+    /// As [`Slab::abandon_in_forked_child`].
+    pub(crate) unsafe fn abandon_in_forked_child(&self) {
+        for chunk in self.chunks.iter().filter_map(std::sync::OnceLock::get) {
+            // SAFETY: forwarded contract.
+            unsafe { chunk.abandon_in_forked_child() };
+        }
+    }
+}
+
 /// One session's slot. Wiped and returned to its slab when dropped.
 pub(crate) struct Slot {
     slab: &'static Slab,
@@ -193,6 +267,13 @@ impl Slot {
     pub(crate) fn wipe_prf(&self) {
         // SAFETY: as for `wipe_region`.
         unsafe { (*self.prf()).zeroize() };
+    }
+
+    /// Whether `addr..addr+len` lies within this slot.
+    #[cfg(test)]
+    pub(crate) fn contains(&self, addr: usize, len: usize) -> bool {
+        let base = self.mem() as usize;
+        addr >= base && addr.saturating_add(len) <= base + BLOCK
     }
 
     /// The slot's bytes, for the slot-content probe (§11.3).

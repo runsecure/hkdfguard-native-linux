@@ -1692,7 +1692,7 @@ pub extern "C" fn hkdfguard_encrypt(
 ) -> c_int {
     let capacity = declared_capacity(out_len);
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        aead::encrypt_impl(service, key_file_path, algorithm, aad, aad_len, plaintext, plaintext_len, out, out_len, capacity)
+        aead::encrypt_impl(service, aead::KeyArg::File(key_file_path), algorithm, aad, aad_len, plaintext, plaintext_len, out, out_len, capacity)
     })) {
         Ok(code) => code,
         Err(_) => {
@@ -1725,12 +1725,121 @@ pub extern "C" fn hkdfguard_decrypt(
 ) -> c_int {
     let capacity = declared_capacity(out_len);
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        aead::decrypt_impl(service, key_file_path, algorithm, aad, aad_len, value, value_len, out, out_len, capacity)
+        aead::decrypt_impl(service, aead::KeyArg::File(key_file_path), algorithm, aad, aad_len, value, value_len, out, out_len, capacity)
     })) {
         Ok(code) => code,
         Err(_) => {
             zero_caller_buffer(out, capacity); // first: the reporting below runs host code
             report_caught_panic("hkdfguard_decrypt", Some((audit::Op::Decrypt, service)));
+            status::INTERNAL_ERROR
+        }
+    }
+}
+
+/// Encrypts `plaintext` as `hkdfguard_encrypt` does, with the DEK in
+/// `payload` -- a wrapped DEK the caller holds, as
+/// `hkdfguard_generate_and_wrap_dek` returned it -- in place of a key file
+/// (ADR-0005). The first call for a payload reveals its DEK into protected
+/// memory as that payload's session; later calls reuse it. See
+/// `include/hkdfguard.h` and docs/specs/aead-sessions-v1.md §16.
+///
+/// # Safety
+/// As for [`hkdfguard_encrypt`], with `payload` readable for `payload_len`
+/// bytes in place of `key_file_path`.
+#[no_mangle]
+pub extern "C" fn hkdfguard_encrypt_wrapped(
+    service: *const c_char,
+    payload: *const u8,
+    payload_len: c_int,
+    algorithm: c_int,
+    aad: *const u8,
+    aad_len: c_int,
+    plaintext: *const u8,
+    plaintext_len: c_int,
+    out: *mut c_char,
+    out_len: *mut c_int,
+) -> c_int {
+    let capacity = declared_capacity(out_len);
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        aead::encrypt_impl(
+            service,
+            aead::KeyArg::Payload(payload, payload_len),
+            algorithm,
+            aad,
+            aad_len,
+            plaintext,
+            plaintext_len,
+            out,
+            out_len,
+            capacity,
+        )
+    })) {
+        Ok(code) => code,
+        Err(_) => {
+            zero_caller_buffer(out.cast(), capacity); // first: the reporting below runs host code
+            report_caught_panic("hkdfguard_encrypt_wrapped", Some((audit::Op::EncryptWrapped, service)));
+            status::INTERNAL_ERROR
+        }
+    }
+}
+
+/// Decrypts a value as `hkdfguard_decrypt` does, with the DEK in `payload`
+/// in place of a key file (ADR-0005). See `include/hkdfguard.h`.
+///
+/// # Safety
+/// As for [`hkdfguard_decrypt`], with `payload` readable for `payload_len`
+/// bytes in place of `key_file_path`.
+#[no_mangle]
+pub extern "C" fn hkdfguard_decrypt_wrapped(
+    service: *const c_char,
+    payload: *const u8,
+    payload_len: c_int,
+    algorithm: c_int,
+    aad: *const u8,
+    aad_len: c_int,
+    value: *const c_char,
+    value_len: c_int,
+    out: *mut u8,
+    out_len: *mut c_int,
+) -> c_int {
+    let capacity = declared_capacity(out_len);
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        aead::decrypt_impl(
+            service,
+            aead::KeyArg::Payload(payload, payload_len),
+            algorithm,
+            aad,
+            aad_len,
+            value,
+            value_len,
+            out,
+            out_len,
+            capacity,
+        )
+    })) {
+        Ok(code) => code,
+        Err(_) => {
+            zero_caller_buffer(out, capacity); // first: the reporting below runs host code
+            report_caught_panic("hkdfguard_decrypt_wrapped", Some((audit::Op::DecryptWrapped, service)));
+            status::INTERNAL_ERROR
+        }
+    }
+}
+
+/// Ends the calling identity's session for `payload`, if it has one: its
+/// keys are wiped now rather than at its idle timeout. Idempotent; never
+/// destroys the key, which opens again from the payload. See
+/// `include/hkdfguard.h`.
+///
+/// # Safety
+/// `service` must be a readable C string, `payload` readable for
+/// `payload_len` bytes.
+#[no_mangle]
+pub extern "C" fn hkdfguard_wrapped_key_release(service: *const c_char, payload: *const u8, payload_len: c_int) -> c_int {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| aead::wrapped_key_release_impl(service, payload, payload_len))) {
+        Ok(code) => code,
+        Err(_) => {
+            report_caught_panic("hkdfguard_wrapped_key_release", None);
             status::INTERNAL_ERROR
         }
     }

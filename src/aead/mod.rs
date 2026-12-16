@@ -1,7 +1,9 @@
 //! `hkdfguard_encrypt` and `hkdfguard_decrypt`
 //! (docs/specs/aead-sessions-v1.md, ADR-0003): encrypt and decrypt caller
 //! data with a key file's DEK, kept in protected memory as that key file's
-//! implicit session.
+//! implicit session. `hkdfguard_encrypt_wrapped`, `hkdfguard_decrypt_wrapped`
+//! and `hkdfguard_wrapped_key_release` (§16, ADR-0005) do the same with a
+//! payload the caller holds in place of the key file.
 //!
 //! This module holds the two calls' logic in the spec's normative order of
 //! checks (§4.4); `lib.rs` holds the `extern "C"` wrappers. The pieces:
@@ -55,6 +57,77 @@ unsafe fn input<'a>(ptr: *const u8, len: c_int) -> Option<&'a [u8]> {
     }
 }
 
+/// Where the caller's key is: a key file's path, or a payload (§16).
+#[derive(Clone, Copy)]
+pub(crate) enum KeyArg {
+    File(*const c_char),
+    Payload(*const u8, c_int),
+}
+
+impl KeyArg {
+    fn ops(self) -> (Op, Op) {
+        match self {
+            KeyArg::File(_) => (Op::Encrypt, Op::Decrypt),
+            KeyArg::Payload(..) => (Op::EncryptWrapped, Op::DecryptWrapped),
+        }
+    }
+
+    /// The payload's bytes as a pointer and length, for the overlap check.
+    fn payload_span(self) -> (*const u8, usize) {
+        match self {
+            KeyArg::File(_) => (std::ptr::null(), 0),
+            KeyArg::Payload(p, len) => (p, usize::try_from(len).unwrap_or(0)),
+        }
+    }
+
+    /// Step 1 for the key: a payload is never NULL nor empty (§16.2.1).
+    fn argument_ok(self) -> bool {
+        match self {
+            KeyArg::File(_) => true,
+            KeyArg::Payload(p, len) => !p.is_null() && len >= 1,
+        }
+    }
+}
+
+/// The key argument, checked (the path's NUL scan, or the payload's
+/// length) after the service: the bytes a lookup key is built from.
+enum CheckedKey<'a> {
+    File(&'a [u8]),
+    Payload(&'a [u8]),
+}
+
+/// Step 3's path check, or §16.2.2 step 4's payload length.
+fn check_key<'a>(arg: KeyArg) -> Result<CheckedKey<'a>, c_int> {
+    match arg {
+        KeyArg::File(path) => crate::cstr_path_bytes(path).map(CheckedKey::File),
+        KeyArg::Payload(p, len) => {
+            if len as usize > crate::crypto::MAX_WRAPPED_LEN {
+                return Err(status::PAYLOAD_MALFORMED); // as hkdfguard_unwrap_dek refuses it, unread
+            }
+            // SAFETY: caller contract: `payload` is readable for
+            // `payload_len` bytes; `argument_ok` held (non-NULL, >= 1).
+            Ok(CheckedKey::Payload(unsafe { std::slice::from_raw_parts(p, len as usize) }))
+        }
+    }
+}
+
+/// The session's lookup key for the caller (§5.1, §16.3).
+fn lookup_key(identity: &CallerIdentity, service: &[u8], key: &CheckedKey<'_>) -> Result<LookupKey, c_int> {
+    match key {
+        CheckedKey::File(path) => {
+            let key = LookupKey::new(identity, service, path);
+            if !key.path_is_whole() {
+                // The path changed under the call, between being measured
+                // and being copied into the key: only a caller writing its
+                // own argument mid-call gets here.
+                return Err(status::INVALID_ARGUMENT);
+            }
+            Ok(key)
+        }
+        CheckedKey::Payload(payload) => Ok(LookupKey::wrapped(identity, service, payload)),
+    }
+}
+
 /// Finds or opens the session, then runs `f` with the key `algorithm`
 /// uses, under the session's read lock (§4.4 steps 5-6, and decrypt's
 /// 6-7). `key` names the caller's identity as well as the pair (§5.1),
@@ -91,7 +164,7 @@ fn with_key<R>(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encrypt_impl(
     service: *const c_char,
-    key_file_path: *const c_char,
+    key_arg: KeyArg,
     algorithm: c_int,
     aad: *const u8,
     aad_len: c_int,
@@ -108,8 +181,10 @@ pub(crate) fn encrypt_impl(
     // Overlap is refused without writing anything: zeroing `out` would
     // destroy the caller's input.
     let cap = usize::try_from(capacity).unwrap_or(0);
+    let (payload_ptr, payload_len) = key_arg.payload_span();
     if overlaps(out, cap, aad, usize::try_from(aad_len).unwrap_or(0))
         || overlaps(out, cap, plaintext, usize::try_from(plaintext_len).unwrap_or(0))
+        || overlaps(out, cap, payload_ptr, payload_len)
     {
         return status::INVALID_ARGUMENT;
     }
@@ -117,26 +192,27 @@ pub(crate) fn encrypt_impl(
         crate::zero_caller_buffer(out, capacity);
         code
     };
+    let (op, _) = key_arg.ops();
 
     // 1. Arguments.
     // SAFETY: caller contract: each non-NULL input is readable for its length.
     let (Some(aad), Some(plaintext)) = (unsafe { input(aad, aad_len) }, unsafe { input(plaintext, plaintext_len) }) else {
         return fail(status::INVALID_ARGUMENT);
     };
-    if capacity < 0 || (out.is_null() && capacity > 0) || plaintext.len() > format::MAX_PLAINTEXT_LEN {
+    if capacity < 0 || (out.is_null() && capacity > 0) || plaintext.len() > format::MAX_PLAINTEXT_LEN || !key_arg.argument_ok() {
         return fail(status::INVALID_ARGUMENT);
     }
     // 2. Algorithm.
     let Some(algorithm) = Algorithm::from_c(algorithm) else {
         return fail(status::ALGORITHM_UNSUPPORTED);
     };
-    // 3. Service and path.
+    // 3. Service and path (a payload's length, §16.2.2 step 4).
     let service = match crate::cstr_service_bytes(service) {
         Ok(s) => s,
         Err(code) => return fail(code),
     };
-    let path = match crate::cstr_path_bytes(key_file_path) {
-        Ok(p) => p,
+    let checked = match check_key(key_arg) {
+        Ok(k) => k,
         Err(code) => return fail(code),
     };
     // 4. Capacity: known from the arguments alone, so a size probe reaches
@@ -152,26 +228,23 @@ pub(crate) fn encrypt_impl(
         Ok(id) => id,
         Err(code) => return fail(code),
     };
-    let key = LookupKey::new(&identity, service.as_bytes(), path);
-    if !key.path_is_whole() {
-        // The path changed under the call, between being measured and
-        // being copied into the key: only a caller writing its own
-        // argument mid-call gets here.
-        return fail(status::INVALID_ARGUMENT);
-    }
+    let key = match lookup_key(&identity, service.as_bytes(), &checked) {
+        Ok(k) => k,
+        Err(code) => return fail(code),
+    };
     // SAFETY: `out` is non-NULL (cap > 0) and writable for `cap` bytes.
     let out_slice = unsafe { std::slice::from_raw_parts_mut(out, cap) };
 
     // 5-8. Session, suspension and expiry, budget, encryption.
-    let result = with_key(Op::Encrypt, &key, algorithm, |session, k| {
+    let result = with_key(op, &key, algorithm, |session, k| {
         match session.budget(algorithm).consume() {
             Consumed::Ok => {}
             Consumed::Warning { count, limit } => {
-                audit::encryption_warning(&session.service, &session.path, algorithm.name(), count, limit)
+                audit::encryption_warning(&session.service, session.source.audit(), algorithm.name(), count, limit)
             }
             Consumed::Refused { first, limit } => {
                 if first {
-                    audit::encryption_limit(&session.service, &session.path, algorithm.name(), limit);
+                    audit::encryption_limit(&session.service, session.source.audit(), algorithm.name(), limit);
                 }
                 return Err(status::ENCRYPTION_LIMIT_REACHED);
             }
@@ -192,7 +265,7 @@ pub(crate) fn encrypt_impl(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn decrypt_impl(
     service: *const c_char,
-    key_file_path: *const c_char,
+    key_arg: KeyArg,
     algorithm: c_int,
     aad: *const u8,
     aad_len: c_int,
@@ -207,8 +280,10 @@ pub(crate) fn decrypt_impl(
         return status::INVALID_ARGUMENT;
     }
     let cap = usize::try_from(capacity).unwrap_or(0);
+    let (payload_ptr, payload_len) = key_arg.payload_span();
     if overlaps(out, cap, aad, usize::try_from(aad_len).unwrap_or(0))
         || overlaps(out, cap, value, usize::try_from(value_len).unwrap_or(0))
+        || overlaps(out, cap, payload_ptr, payload_len)
     {
         return status::INVALID_ARGUMENT;
     }
@@ -216,26 +291,27 @@ pub(crate) fn decrypt_impl(
         crate::zero_caller_buffer(out, capacity);
         code
     };
+    let (_, op) = key_arg.ops();
 
     // 1. Arguments.
     // SAFETY: caller contract, as for encrypt.
     let (Some(aad), Some(value)) = (unsafe { input(aad, aad_len) }, unsafe { input(value, value_len) }) else {
         return fail(status::INVALID_ARGUMENT);
     };
-    if capacity < 0 || (out.is_null() && capacity > 0) {
+    if capacity < 0 || (out.is_null() && capacity > 0) || !key_arg.argument_ok() {
         return fail(status::INVALID_ARGUMENT);
     }
     // 2. Algorithm.
     let Some(algorithm) = Algorithm::from_c(algorithm) else {
         return fail(status::ALGORITHM_UNSUPPORTED);
     };
-    // 3. Service and path.
+    // 3. Service and path (a payload's length, §16.2.3 step 4).
     let service = match crate::cstr_service_bytes(service) {
         Ok(s) => s,
         Err(code) => return fail(code),
     };
-    let path = match crate::cstr_path_bytes(key_file_path) {
-        Ok(p) => p,
+    let checked = match check_key(key_arg) {
+        Ok(k) => k,
         Err(code) => return fail(code),
     };
     // 4. The value, before any key file is read: a malformed value never
@@ -255,13 +331,10 @@ pub(crate) fn decrypt_impl(
         Ok(id) => id,
         Err(code) => return fail(code),
     };
-    let key = LookupKey::new(&identity, service.as_bytes(), path);
-    if !key.path_is_whole() {
-        // The path changed under the call, between being measured and
-        // being copied into the key: only a caller writing its own
-        // argument mid-call gets here.
-        return fail(status::INVALID_ARGUMENT);
-    }
+    let key = match lookup_key(&identity, service.as_bytes(), &checked) {
+        Ok(k) => k,
+        Err(code) => return fail(code),
+    };
     let out_slice: &mut [u8] = if cap == 0 {
         &mut []
     } else {
@@ -270,7 +343,7 @@ pub(crate) fn decrypt_impl(
     };
 
     // 6-8. Session, suspension and expiry, decryption.
-    let result = with_key(Op::Decrypt, &key, algorithm, |session, k| {
+    let result = with_key(op, &key, algorithm, |session, k| {
         let r = format::decrypt_into(algorithm, k, aad, &decoded, out_slice);
         if r == Err(status::CIPHERTEXT_AUTH_FAILED) {
             session.note_auth_failure(algorithm);
@@ -285,4 +358,35 @@ pub(crate) fn decrypt_impl(
         }
         Err(code) => fail(code),
     }
+}
+
+/// The logic behind `hkdfguard_wrapped_key_release` (§16.2.4).
+pub(crate) fn wrapped_key_release_impl(service: *const c_char, payload: *const u8, payload_len: c_int) -> c_int {
+    // 1. Arguments.
+    let arg = KeyArg::Payload(payload, payload_len);
+    if !arg.argument_ok() {
+        return status::INVALID_ARGUMENT;
+    }
+    // 2. Service.
+    let service = match crate::cstr_service_bytes(service) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    // 3. Payload length.
+    let checked = match check_key(arg) {
+        Ok(k) => k,
+        Err(code) => return code,
+    };
+    let identity = match CallerIdentity::current() {
+        Ok(id) => id,
+        Err(code) => return code,
+    };
+    let key = match lookup_key(&identity, service.as_bytes(), &checked) {
+        Ok(k) => k,
+        Err(code) => return code,
+    };
+    // 4-6. A forked child's `cache()` is a fresh one, so it finds nothing
+    // inherited to end.
+    cache::cache().release(&key);
+    status::OK
 }

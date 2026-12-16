@@ -227,6 +227,10 @@ mode = "prefer"
 #idle_seconds = 900
 # Most key files with a session in one process. 1 to 64.
 #max_sessions = 8
+# Most wrapped-key sessions (hkdfguard_encrypt_wrapped: a payload the
+# application holds, in place of a key file) in one process, counted apart
+# from max_sessions. 1 to 256.
+#max_wrapped_sessions = 16
 # Refuse to open a session whose keys can't be locked in RAM
 # (RLIMIT_MEMLOCK: give the service LimitMEMLOCK= of at least 1M).
 #require_locked_memory = true

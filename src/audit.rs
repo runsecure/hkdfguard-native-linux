@@ -56,6 +56,8 @@ pub(crate) enum Op {
     RetireKek,
     Encrypt,
     Decrypt,
+    EncryptWrapped,
+    DecryptWrapped,
     SessionRefresh,
     // Envelope delivery. The first four are written only by a build with
     // the `delivery` feature.
@@ -90,6 +92,8 @@ impl Op {
             Op::RetireKek => "retire_kek",
             Op::Encrypt => "hkdfguard_encrypt",
             Op::Decrypt => "hkdfguard_decrypt",
+            Op::EncryptWrapped => "hkdfguard_encrypt_wrapped",
+            Op::DecryptWrapped => "hkdfguard_decrypt_wrapped",
             // Not a C function: a session's refresher re-reading its key
             // file and revealing its DEK again, on a thread of its own.
             Op::SessionRefresh => "session_refresh",
@@ -519,7 +523,14 @@ pub(crate) fn operation_failed(op: Op, service: &str, code: i32) {
             // its key file's payload as hkdfguard_unwrap_dek would.
             // ...and an envelope delivery, which unwraps the delivery
             // key's seed the same way.
-            if !matches!(op, Op::Unwrap | Op::UnwrapSecret | Op::Encrypt | Op::Decrypt | Op::SessionRefresh | Op::WrapEnvelope) {
+            if !matches!(op, Op::Unwrap
+                    | Op::UnwrapSecret
+                    | Op::Encrypt
+                    | Op::Decrypt
+                    | Op::EncryptWrapped
+                    | Op::DecryptWrapped
+                    | Op::SessionRefresh
+                    | Op::WrapEnvelope) {
                 return;
             }
             let meaning = match code {
@@ -663,12 +674,47 @@ pub(crate) fn developer_model_key_file(op: Op, path: &Path) {
 // plaintext, caller AAD or a value.
 // ---------------------------------------------------------------------
 
+/// Where a session's DEK comes from, as its records name it: a key file
+/// (`key_file=`, after who called), or a payload the caller passes
+/// (ADR-0005: `key_source=payload` and `payload_sha256=` among the event's
+/// fields, and no `key_file`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum KeySource<'a> {
+    KeyFile(&'a Path),
+    /// A wrapped-key session: the SHA-256 of its payload.
+    Payload(&'a [u8; 32]),
+}
+
+impl KeySource<'_> {
+    /// What the record's sentence calls the key.
+    fn noun(self) -> &'static str {
+        match self {
+            KeySource::KeyFile(_) => "key file",
+            KeySource::Payload(_) => "wrapped key",
+        }
+    }
+
+    fn encrypt_op(self) -> Op {
+        match self {
+            KeySource::KeyFile(_) => Op::Encrypt,
+            KeySource::Payload(_) => Op::EncryptWrapped,
+        }
+    }
+
+    fn decrypt_op(self) -> Op {
+        match self {
+            KeySource::KeyFile(_) => Op::Decrypt,
+            KeySource::Payload(_) => Op::DecryptWrapped,
+        }
+    }
+}
+
 /// What a session runs under, for its opening record.
 pub(crate) struct SessionOpened<'a> {
     pub op: Op,
     pub service: &'a str,
-    pub key_file: &'a Path,
-    /// The key file's payload: public bytes, from which the provider and
+    pub source: KeySource<'a>,
+    /// The session's payload: public bytes, from which the provider and
     /// KEK fingerprint are read, and whose hash ties the session to the
     /// wrap that made it.
     pub payload: &'a [u8],
@@ -697,13 +743,28 @@ pub(crate) fn session_opened(s: &SessionOpened<'_>) {
         s.idle_seconds,
         s.memory_protection,
     );
-    emit_for_key_file(Severity::Info, SESSION_OPENED, &fields, s.key_file, "session opened: the key file's DEK is cached in protected memory");
+    // 1008 and 1010 carry payload_sha256 for every session.
+    let fields = match s.source {
+        KeySource::KeyFile(_) => fields,
+        KeySource::Payload(_) => format!("{fields} key_source=payload"),
+    };
+    let key_file = match s.source {
+        KeySource::KeyFile(p) => Some(("key_file", p)),
+        KeySource::Payload(_) => None,
+    };
+    emit_labelled(
+        Severity::Info,
+        SESSION_OPENED,
+        &fields,
+        key_file,
+        &format!("session opened: the {}'s DEK is cached in protected memory", s.source.noun()),
+    );
     if s.max_refresh_failures == 0 {
-        emit_for_key_file(
+        emit_labelled(
             Severity::Warning,
             SESSION_FAIL_OPEN,
             &fields,
-            s.key_file,
+            key_file,
             "session opened fail-open (session.max_refresh_failures = 0): its keys are kept however many refreshes \
              fail, so revoking the KEK does not stop this process encrypting and decrypting with them",
         );
@@ -712,7 +773,7 @@ pub(crate) fn session_opened(s: &SessionOpened<'_>) {
 
 /// A suspended session's refresh succeeded: event 1009. `failures` is how
 /// many had failed in a row before it.
-pub(crate) fn session_resumed(service: &str, key_file: &Path, failures: u32) {
+pub(crate) fn session_resumed(service: &str, key_file: KeySource<'_>, failures: u32) {
     emit_for_key_file(
         Severity::Info,
         SESSION_RESUMED,
@@ -725,7 +786,7 @@ pub(crate) fn session_resumed(service: &str, key_file: &Path, failures: u32) {
 /// A refresh read a policy that makes an open session fail-open
 /// (`max_refresh_failures` went from `was` to 0): event 1010, as opening
 /// it under that policy would have written.
-pub(crate) fn session_became_fail_open(service: &str, key_file: &Path, was: u32) {
+pub(crate) fn session_became_fail_open(service: &str, key_file: KeySource<'_>, was: u32) {
     emit_for_key_file(
         Severity::Warning,
         SESSION_FAIL_OPEN,
@@ -752,7 +813,14 @@ pub(crate) enum SuspendReason {
 /// A session's keys were wiped and its calls now fail with
 /// SESSION_SUSPENDED: event 2009. `last_result` is the last failure's code
 /// name, or `TIMEOUT`.
-pub(crate) fn session_suspended(op: Op, service: &str, key_file: &Path, reason: SuspendReason, failures: u32, last_result: &str) {
+pub(crate) fn session_suspended(
+    op: Op,
+    service: &str,
+    key_file: KeySource<'_>,
+    reason: SuspendReason,
+    failures: u32,
+    last_result: &str,
+) {
     let reason = match reason {
         SuspendReason::RefreshFailures => "refresh_failures",
         SuspendReason::Expired => "expired",
@@ -767,8 +835,11 @@ pub(crate) fn session_suspended(op: Op, service: &str, key_file: &Path, reason: 
             quote(service.as_bytes())
         ),
         key_file,
-        "session suspended: its DEK could not be revealed again from the key file and KEK, so its keys were wiped; \
-         encrypt and decrypt with this key file fail until a refresh succeeds",
+        &format!(
+            "session suspended: its DEK could not be revealed again from the {noun} and KEK, so its keys were wiped; \
+             encrypt and decrypt with this {noun} fail until a refresh succeeds",
+            noun = key_file.noun()
+        ),
     );
 }
 
@@ -778,13 +849,13 @@ pub(crate) fn result_name(code: i32) -> &'static str {
 }
 
 /// A key reached its encryption warning threshold: event 1011.
-pub(crate) fn encryption_warning(service: &str, key_file: &Path, algorithm: &str, count: u64, limit: u64) {
+pub(crate) fn encryption_warning(service: &str, key_file: KeySource<'_>, algorithm: &str, count: u64, limit: u64) {
     emit_for_key_file(
         Severity::Warning,
         ENCRYPTION_WARNING,
         &format!(
             "op={} result=OK service={} algorithm={algorithm} count={count} limit={limit}",
-            Op::Encrypt.name(),
+            key_file.encrypt_op().name(),
             quote(service.as_bytes())
         ),
         key_file,
@@ -793,13 +864,13 @@ pub(crate) fn encryption_warning(service: &str, key_file: &Path, algorithm: &str
 }
 
 /// A key reached its encryption limit: event 2010, once per key per process.
-pub(crate) fn encryption_limit(service: &str, key_file: &Path, algorithm: &str, limit: u64) {
+pub(crate) fn encryption_limit(service: &str, key_file: KeySource<'_>, algorithm: &str, limit: u64) {
     emit_for_key_file(
         Severity::Error,
         ENCRYPTION_LIMIT,
         &format!(
             "op={} result=ENCRYPTION_LIMIT_REACHED({}) service={} algorithm={algorithm} limit={limit}",
-            Op::Encrypt.name(),
+            key_file.encrypt_op().name(),
             status::ENCRYPTION_LIMIT_REACHED,
             quote(service.as_bytes())
         ),
@@ -811,24 +882,27 @@ pub(crate) fn encryption_limit(service: &str, key_file: &Path, algorithm: &str, 
 
 /// Decrypt authentication failures on one session: event 2011, written by
 /// the caller at a limited rate. `failures` counts them since the last.
-pub(crate) fn decrypt_auth_failures(service: &str, key_file: &Path, algorithm: &str, failures: u64) {
+pub(crate) fn decrypt_auth_failures(service: &str, key_file: KeySource<'_>, algorithm: &str, failures: u64) {
     emit_for_key_file(
         Severity::Warning,
         DECRYPT_AUTH_FAILURES,
         &format!(
             "op={} result=CIPHERTEXT_AUTH_FAILED({}) service={} algorithm={algorithm} failures={failures}",
-            Op::Decrypt.name(),
+            key_file.decrypt_op().name(),
             status::CIPHERTEXT_AUTH_FAILED,
             quote(service.as_bytes())
         ),
         key_file,
-        "values failed authentication: tampered with, truncated, or decrypted with the wrong AAD, algorithm or key file",
+        &format!(
+            "values failed authentication: tampered with, truncated, or decrypted with the wrong AAD, algorithm or {}",
+            key_file.noun()
+        ),
     );
 }
 
 /// Session key memory could not be locked into RAM and the policy allowed
 /// that: event 1012, once per process. `reason` is the errno's name.
-pub(crate) fn session_memory_unlocked(op: Op, service: &str, key_file: &Path, reason: &str) {
+pub(crate) fn session_memory_unlocked(op: Op, service: &str, key_file: KeySource<'_>, reason: &str) {
     static WRITTEN: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     if WRITTEN.set(()).is_err() {
         return;
@@ -846,14 +920,17 @@ pub(crate) fn session_memory_unlocked(op: Op, service: &str, key_file: &Path, re
 /// A refresh revealed a different DEK from an unchanged key file: event
 /// 2003. The KEK, or the provider answering for it, is not the one that
 /// wrapped the file.
-pub(crate) fn session_dek_mismatch(service: &str, key_file: &Path) {
+pub(crate) fn session_dek_mismatch(service: &str, key_file: KeySource<'_>) {
     emit_for_key_file(
         Severity::Warning,
         INTEGRITY_FAILURE,
         &format!("op={} result=DEK_MISMATCH service={}", Op::SessionRefresh.name(), quote(service.as_bytes())),
         key_file,
-        "a refresh of an unchanged key file revealed a different DEK: the KEK or the provider answering for it is not \
-         the one that wrapped it; the new keys were discarded",
+        &format!(
+            "a refresh of an unchanged {} revealed a different DEK: the KEK or the provider answering for it is not \
+             the one that wrapped it; the new keys were discarded",
+            key_file.noun()
+        ),
     );
 }
 
@@ -878,8 +955,19 @@ fn emit(severity: Severity, event: u32, fields: &str, message: &str) {
 }
 
 // A session record: `key_file=` is placed as `path=` is, after who called.
-fn emit_for_key_file(severity: Severity, event: u32, fields: &str, key_file: &Path, message: &str) {
-    emit_labelled(severity, event, fields, Some(("key_file", key_file)), message);
+// A wrapped-key session's has `key_source=payload payload_sha256=` at the
+// end of its fields instead.
+fn emit_for_key_file(severity: Severity, event: u32, fields: &str, key_file: KeySource<'_>, message: &str) {
+    match key_file {
+        KeySource::KeyFile(path) => emit_labelled(severity, event, fields, Some(("key_file", path)), message),
+        KeySource::Payload(sha256) => emit_labelled(
+            severity,
+            event,
+            &format!("{fields} key_source=payload payload_sha256={}", hex(sha256)),
+            None,
+            message,
+        ),
+    }
 }
 
 // A record that names a file: `path=` comes after who called, not among the
@@ -1225,7 +1313,7 @@ mod tests {
         }
         // The session ops: payload codes as for unwrap, memory protection
         // as an operation failure, caller mistakes not at all.
-        for op in [Op::Encrypt, Op::Decrypt, Op::SessionRefresh] {
+        for op in [Op::Encrypt, Op::Decrypt, Op::EncryptWrapped, Op::DecryptWrapped, Op::SessionRefresh] {
             for (code, event) in [
                 (status::PAYLOAD_AUTH_FAILED, 2003),
                 (status::KEK_FINGERPRINT_MISMATCH, 2003),
