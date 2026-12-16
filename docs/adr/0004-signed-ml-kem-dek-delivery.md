@@ -40,7 +40,7 @@ The platforms now offer standardised post-quantum primitives:
 - **Windows 11 24H2+ and Windows Server 2025** (November 2025 update): CNG has ML-KEM and
   ML-DSA.
 - **Linux:** pure-Rust implementations (RustCrypto `ml-kem`, `ml-dsa`) and AWS-LC
-  (FIPS 140-3-validated ML-KEM).
+  (FIPS 140-3-validated ML-KEM). §7 chooses RustCrypto.
 
 ## Decision
 
@@ -77,6 +77,33 @@ the spec and agent briefs that follow this ADR carry these as hard requirements:
    `wrap` refuse `--dek-stdin`/`--dek-file` for those services with reason
    `SIGNED_DELIVERY_REQUIRED` and audit event 2013. It is off by default.
 
+   The refusal is made from the flags and the policy alone, before the DEK is read from
+   standard input or the file, before any provider is reached, and before the key file
+   or its folder is touched: an existing key file is left exactly as it was. It is an
+   ordinary failure (exit 1), not a usage error, and its message names the service, the
+   policy setting, and the two `--dek-envelope-*` flags to use instead. For the same
+   services, `--dek-envelope-stdin` and `--dek-envelope-file` work as for any other.
+
+   **Requiring signed delivery without a pinned signer is a misconfiguration, and the
+   policy is invalid.** Nothing could be delivered to such a service: plaintext would be
+   refused by this setting and every envelope by `ENVELOPE_SIGNER_UNTRUSTED`. So:
+   - every service named in the `require_signed_delivery` list MUST have at least one
+     entry in `[delivery.pinned_signers]`;
+   - `require_signed_delivery = true` MUST come with at least one pinned signer for at
+     least one service. The policy cannot list the host's services, so a service with no
+     pin is then found only when something is delivered to it: plaintext is refused
+     (2013) and so is every envelope (2012, `ENVELOPE_SIGNER_UNTRUSTED`).
+
+   A policy that breaks either rule is refused like any other invalid policy
+   (`POLICY_INVALID`, event 2004): every call fails, for every service, until it is
+   corrected. The message names the service and the missing table entry.
+
+   **Requiring signed delivery where the host cannot do it is the same
+   misconfiguration.** On an operating system without ML-KEM and ML-DSA (§7), a policy
+   whose `require_signed_delivery` is `true` or names any service is invalid, and is
+   refused in the same way. The message says the OS cannot open envelopes and names the
+   versions that can.
+
    It is a rule of the CLI's `wrap` and of nothing else. The C ABI never consults it:
    - `hkdfguard_wrap_dek` called by an application in its own process (the .NET
      `NativeHkdfKeyWrapperV1`, for example) is unaffected;
@@ -108,7 +135,7 @@ The private key never leaves the host in usable form:
 
 | Platform | Where the private key lives |
 |---|---|
-| Linux | The 64-byte FIPS 203 seed (`d ‖ z`) is **wrapped under the service's KEK** with the existing wrapping suite, under its own SP 800-108 label `hkdfguard-delivery-key-v1`, so it can never open as a DEK or a secret. It is stored as `<key_dir>/delivery/<service>.dk`, root-owned, with the same file-trust rules as TPM key files. A TPM-backed service's delivery key is therefore exactly as host-bound as its KEK. |
+| Linux | The 64-byte FIPS 203 seed (`d ‖ z`) is **wrapped under the service's KEK** with the existing wrapping suite, under its own SP 800-108 label `hkdfguard-delivery-key-v1`, so it can never open as a DEK or a secret. It is stored as `<service>.dk` in the delivery directory (`[delivery] key_dir`, default `/var/lib/hkdfguard/delivery`, so that hosts without a TPM have one too), root-owned, with the same file-trust rules as TPM key files. The file carries the public key in the clear. A TPM-backed service's delivery key is therefore exactly as host-bound as its KEK. |
 | macOS | A Secure Enclave ML-KEM-1024 key (`SecureEnclave.MLKEM1024.PrivateKey`), stored as its enclave-encrypted `dataRepresentation` with the same keychain access controls as the KEK. This requires macOS 26 at runtime. |
 | Windows | The seed, wrapped under the service's KEK as on Linux. CNG ML-KEM performs decapsulation. This requires Windows 11 24H2+ or Server 2025+. |
 
@@ -136,6 +163,10 @@ checks the signature.
 - **The library never writes the policy.** `hkdfguard delivery-signer fingerprint
   <public-key-file>` prints the exact line or value to add. Configuration management,
   MDM or Group Policy puts it there.
+- **A pinned signer key signs delivery envelopes and nothing else.** The signature's
+  domain separation is a label at the front of the signed bytes (§3), which holds only
+  while the key signs no other kind of message. The docs for `signer-key create` and for
+  external signers say so; a key shared with another use MUST NOT be pinned.
 - Envelope delivery is **off for a service until a signer is pinned for it**. Until
   then, `wrap` refuses every envelope for that service. Plaintext `--dek-stdin` and
   `--dek-file` keep working regardless, unless the policy opts a service into
@@ -145,7 +176,7 @@ Linux example:
 
 ```toml
 [delivery]
-max_envelope_lifetime_seconds = 86400   # longest expires_at - created_at accepted (max 7 days)
+max_envelope_lifetime_seconds = 3600    # longest expires_at - created_at accepted; optional, default 3600 (1 hour), 60..=86400
 clock_skew_seconds = 300                # tolerance for a created_at in the future
 require_signed_delivery = ["com.company.orders"]   # optional opt-in; default: none (plaintext allowed everywhere)
 
@@ -172,16 +203,33 @@ expires_at      8     Unix seconds
 kem_ciphertext  1568  ML-KEM-1024 encapsulation to the delivery key
 nonce           12    random
 encrypted_dek   32+16 AES-256-GCM ciphertext of the 32-byte DEK, then the tag
-signature       4627  ML-DSA-87 over every byte above, context string "hkdfguard-dek-delivery-v1"
+signature       4627  ML-DSA-87 over M (below), with an empty FIPS 204 context
 ```
 
-The key and AAD are:
+The key, AAD and signature input are:
 
 ```text
 K   = HMAC-SHA-256(ss, [1]_32 || "hkdfguard-delivery-v1" || 0x00 || SHA-256(header) || [256]_32)
       header = every byte from magic through kem_ciphertext; ss = the ML-KEM shared secret
 AAD = every byte from magic through nonce
+M   = "hkdfguard-dek-delivery-v1" || 0x00 || every byte from magic through encrypted_dek
+mu  = SHAKE256(SHAKE256(signer_pubkey, 64) || 0x00 || 0x00 || M, 64)
 ```
+
+The signature is pure ML-DSA-87 (FIPS 204 `ML-DSA.Sign`, not HashML-DSA) over `M`, and
+the **FIPS 204 context string is empty on every platform**. The domain-separation label
+is the first 26 bytes of `M` instead: the 25-byte label and a zero byte. `mu` is the
+64-byte message representative FIPS 204 derives from `M` and the signer's public key:
+its two zero bytes are the pure-signing domain separator and the empty context's length.
+A signer given `M` and a signer given `mu` produce signatures the host cannot tell apart,
+and the host verifies both the same way, over `M`.
+
+The label is in `M`, not in the context, so that any ML-DSA-87 signer can be used:
+
+- A signer that takes a whole message and no context signs `M`.
+- A signer with a message size limit signs `mu`. AWS KMS is one: its raw mode stops at
+  4096 bytes and `M` is about 4.3 KB, so it signs through `EXTERNAL_MU`.
+- No signer is asked for a context parameter, which some do not have.
 
 The KDF is the framing the wrapping suite and ADR-0003 already use. The envelope is about
 9 KB.
@@ -208,11 +256,17 @@ only the wrapped payload comes back to the CLI, so the plaintext DEK never leave
 6. **Time:**
    - `created_at ≤ now + clock_skew`;
    - `now < expires_at`;
-   - `expires_at − created_at ≤ max_envelope_lifetime`.
+   - `expires_at − created_at ≤ max_envelope_lifetime`: the policy's
+     `max_envelope_lifetime_seconds`, one hour unless it says otherwise (§7).
 7. **Replay and rollback.** `envelope_id` has not been accepted before, and `created_at`
-   is later than the last accepted envelope for this service. Both are recorded in
-   `<key_dir>/delivery/<service>.state` (root-owned) once the wrap commits. This stops an
-   old, validly signed envelope being replayed to roll a key file back to a retired DEK.
+   is not earlier than the last accepted envelope for this service. Envelopes sealed in
+   the same second are told apart by their IDs, so each is accepted once. This is
+   recorded in the service's state file in the delivery directory once the key file is
+   written. It stops an old, validly signed envelope being replayed to roll a key file
+   back to a retired DEK.
+
+   The state file is written by whoever runs `wrap`, root or a deployer, so a deployer
+   can reset it. What then bounds a replay is the envelope's own expiry (step 6).
 8. **Only now** unwrap the delivery private key into protected memory, decapsulate, derive
    `K`, and decrypt the DEK into protected memory. Wipe the seed, the shared secret and
    `K`.
@@ -231,10 +285,17 @@ The sender needs no TPM and no host policy, so this part runs anywhere:
 - `hkdfguard seal-dek --service <svc> --to <encapsulation-key-file> --expires-in <dur> --sign-key <ml-dsa-file>`
   reads the DEK from stdin or a file (the same input rules as `--dek-*`) and writes the
   envelope.
-- **Signing outside the tool.** `seal-dek --unsigned` writes the to-be-signed bytes, an
-  external signer (a KMS or HSM that does ML-DSA-87) signs them, and
-  `hkdfguard attach-signature` completes the envelope. The pipeline's signing key then
-  never has to exist as a file.
+- **Signing outside the tool.** `seal-dek --unsigned --signer-public-key <file>` writes
+  the unsigned envelope and both forms of the signing input from §3: `M` and the 64-byte
+  `mu`. An external signer (a KMS or HSM that does ML-DSA-87) signs whichever it accepts,
+  with an empty context, and `hkdfguard attach-signature` completes the envelope. The
+  pipeline's signing key then never has to exist as a file.
+  - `attach-signature` verifies the signature against the envelope's `signer_pubkey`
+    before it writes anything, so a signature made over the wrong input, or with a
+    non-empty context, is caught in the pipeline and not on the host.
+  - A signer given `mu` signs blind: 64 bytes tell it nothing about the service, the
+    delivery key or the DEK inside. What gets signed is then controlled only by who may
+    call the signer, so access to it is as sensitive as the signing key itself.
 - `hkdfguard signer-key create` makes an ML-DSA-87 key pair for development and for
   pipelines without a KMS.
 - **How the pipeline trusts the host.** It pins each host and service encapsulation key
@@ -304,6 +365,42 @@ A plaintext delivery that is allowed is audited exactly as today (1002). Its rec
 one field, `delivery=plaintext`, and an envelope delivery's 1015 record carries
 `delivery=envelope`, so the audit trail shows which path each key file came from.
 
+### 7. Implementations, platform support and envelope lifetime
+
+**Linux uses RustCrypto `ml-kem` and `ml-dsa`.** They are pure Rust, on the same
+RustCrypto generation as the crates already in the tree, and add no C or CMake build to
+any distribution image. `aws-lc-rs` was the alternative and is not used. Because both
+crates are pre-1.0 and still changing:
+
+- each is pinned to an exact version, and a version bump is its own reviewed change;
+- the NIST ACVP known-answer vectors for ML-KEM-1024 and ML-DSA-87 are in the test
+  suite, so a bump that changes any output fails the build;
+- `cargo deny check` stays clean, with no second version of any crate;
+- the PR that adds them records this decision as the maintainer approval the AEAD
+  sessions spec requires for a new crypto library.
+
+A Linux build therefore always supports delivery, on every distribution.
+
+**macOS and Windows use the operating system's implementation, and nothing is vendored
+for older versions.** Where the OS has no ML-KEM or ML-DSA (Windows Server 2022 and
+earlier, macOS before 26), envelope delivery is unsupported:
+
+- every delivery-key command and every envelope is refused with `DELIVERY_UNSUPPORTED`;
+- plaintext `--dek-stdin` and `--dek-file` work as before;
+- a policy that requires signed delivery there is invalid (§0, item 6).
+
+**An envelope lives for at most one hour by default.** The host refuses any envelope
+whose `expires_at − created_at` is longer than the policy's
+`max_envelope_lifetime_seconds`:
+
+- absent, it is 3600 (one hour);
+- a policy may set it from 60 to 86400 (24 hours); a value outside that range makes the
+  policy invalid;
+- it is one setting for the host, not per service;
+- `seal-dek --expires-in` is the sender's choice within it. A sender that asks for more
+  than the host allows gets an envelope the host refuses (`ENVELOPE_EXPIRED`); the
+  sender cannot see the host's policy, so the pipeline's value is kept at or below it.
+
 ## Consequences
 
 - **Two supported delivery paths (§0).** Plaintext delivery keeps working exactly as
@@ -319,8 +416,14 @@ one field, `delivery=plaintext`, and an envelope delivery's 1015 record carries
   enough to plant a DEK. For services still accepting plaintext, a deployer who can run
   `wrap --dek-*` can still plant one, as today. Compromise of a signing
   key is handled by removing its pin; no host keys change.
-- **Replay and rollback are refused** through the per-service state file. Restoring that
-  file from backup re-opens a rollback window; the docs say so.
+- **Any ML-DSA-87 signer can sign an envelope.** Nothing depends on a signer's support
+  for a FIPS 204 context. The price is that the label protects only a key used for
+  delivery alone (§2), and that a signer given `mu` cannot see what it signs (§5).
+- **Replay and rollback are refused** through the per-service state file. A deployer
+  can reset that file, and restoring it from backup has the same effect: either re-opens
+  a window no longer than an envelope's lifetime. The docs say so.
+- **Envelopes for one service are delivered in the order they were sealed.** Only those
+  sealed in the same second may arrive in any order.
 - **Trust boundary on Linux and Windows.** The delivery key is protected by the service's
   KEK. Whoever can unwrap for the service (on a TPM host, a reader of the key files who
   can reach the TPM) can also decapsulate. That is the same boundary as the DEK itself:
@@ -330,14 +433,15 @@ one field, `delivery=plaintext`, and an envelope delivery's 1015 record carries
   This matches the Mac library's ML-KEM-1024 KEK suite and keeps one KEM and one
   signature in the format. The suite byte leaves room for a hybrid suite (an X-Wing-style
   KEM, composite signatures) without a format break.
-- **New setup state** per service (`delivery/<service>.dk`, `.state`, and the
-  encapsulation key file), covered by the existing file-trust machinery and by
+- **New setup state** per service (`<service>.dk` and `<service>.state` in the delivery
+  directory, and the encapsulation key file), covered by the existing file-trust machinery and by
   `hkdfguard retire`, which removes them with the KEK.
 - **Platform reach:**
+  - Linux supports delivery on every distribution (§7).
   - Windows Server 2022 and macOS before 26 have no OS ML-KEM or ML-DSA. Delivery there
     returns `DELIVERY_UNSUPPORTED`, and plaintext `--dek-*` remains the path.
-  - Hosts that need delivery must run Windows 11 24H2+, Server 2025+ or macOS 26+, unless
-    Q2 below decides to vendor an implementation.
+  - Hosts that need delivery must run Linux, Windows 11 24H2+, Server 2025+ or macOS 26+.
+    A policy that requires signed delivery on any other host is invalid.
 
 ## Alternatives considered
 
@@ -354,6 +458,18 @@ one field, `delivery=plaintext`, and an envelope delivery's 1015 record carries
   the existing `pinned_keys` pattern.
 - **A trusted-signer directory of key files.** Adds a second trust anchor beside the
   policy, with its own ownership rules. Rejected: one anchor.
+- **`aws-lc-rs` on Linux.** FIPS 140-3-validated ML-KEM, but it brings a C and CMake
+  build to every distribution image. Rejected for RustCrypto `ml-kem` and `ml-dsa` (§7).
+- **Vendoring ML-KEM and ML-DSA for older Windows and macOS.** Would extend delivery to
+  Windows Server 2022 and macOS before 26, against the rule that no platform vendors a
+  crypto library. Rejected: delivery is unsupported there (§7).
+- **The label as the FIPS 204 context string.** The standard's own domain separation,
+  and it would hold even for a key that signs other things. But it needs every signer
+  to accept a context or an externally computed `mu`, and a signer with neither could
+  not be used. Rejected for the label in the signed bytes with an empty context (§3).
+- **Signing a hash of the signer's public key instead of the key.** Brings `M` under
+  AWS KMS's 4096-byte raw limit, so KMS would see the real message. Rejected for now:
+  it changes the signed layout for one signer's benefit, and `mu` already works there.
 - **Encrypt with an HPKE library.** HPKE with ML-KEM is still settling across platforms
   (CryptoKit has it; CNG and RustCrypto differ). A small fixed construction built from
   FIPS 203, FIPS 204, SP 800-108 and AES-GCM is easier to implement identically three
@@ -370,22 +486,16 @@ one field, `delivery=plaintext`, and an envelope delivery's 1015 record carries
 
 ## Open questions
 
-1. **Linux ML-KEM and ML-DSA implementation.** RustCrypto `ml-kem` and `ml-dsa` (pure
-   Rust, consistent with today's stack and `deny.toml`, but pre-1.0 with no published
-   audit I could confirm), or `aws-lc-rs` (FIPS 140-3-validated ML-KEM; it brings a C/CMake
-   build to every distribution in the fleet). Either way, the spec requires the NIST ACVP
-   known-answer vectors for both algorithms in the test suite.
-2. **Older Windows and macOS.** Accept "delivery unsupported" on Windows Server 2022 and
-   macOS < 26, or vendor an implementation there (for example AWS-LC), which ADR-0003's
-   rule against new crypto libraries currently forbids?
-3. **Does every platform's ML-DSA API accept a FIPS 204 context string?** If not, the
-   `hkdfguard-dek-delivery-v1` label moves into the signed bytes (the magic and version
-   already separate domains) and the context is left empty everywhere.
-4. **Default `max_envelope_lifetime_seconds`.** 24 hours, with a 7-day ceiling, is
-   proposed.
+None. The FIPS 204 context question is closed by §3: the context is empty everywhere and
+the label is in the signed bytes.
+
+One check is carried into the spec's vectors instead. Every platform's ML-DSA-87 must be
+final FIPS 204, not a draft or round-3 Dilithium, which would differ even with an empty
+context. A shared vector (fixed key, `M`, `mu` and signature) that each platform verifies
+proves it.
 
 ## Next step
 
-Once ADR-0003 is implemented, write `docs/specs/dek-delivery-v1.md`, with generated
-vectors and per-platform agent briefs, in the same form as the AEAD sessions spec. §0's eight requirements go into that spec as normative MUSTs, and into each
-brief's definition of done.
+The Linux spec is [`docs/specs/dek-delivery-v1.md`](../specs/dek-delivery-v1.md). §0's
+eight requirements are normative there. Still to come: the generated envelope vectors,
+the Linux agent brief, and the macOS and Windows specs and briefs.
