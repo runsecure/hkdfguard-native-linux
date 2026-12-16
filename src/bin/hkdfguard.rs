@@ -289,6 +289,14 @@ enum Command {
         service_name: String,
         fingerprint: [u8; FINGERPRINT_LEN],
     },
+    // Read-only: the public key the service already has.
+    DeliveryKeyShow {
+        service_name: String,
+        // --previous: the key a rotation kept, not the current one.
+        previous: bool,
+        // --public-key-out <path>, or None for --stdout (base64).
+        public_key_out: Option<String>,
+    },
     DeliverySignerFingerprint {
         public_key: String,
         service_name: Option<String>,
@@ -426,6 +434,7 @@ fn print_usage() {
          \x20      [--raw | --base64]\n\
          \x20 {PROGRAM_NAME} delivery-key create|rotate --service-name|-sn <name> --public-key-out <path>\n\
          \x20 {PROGRAM_NAME} delivery-key retire --service-name|-sn <name> --fingerprint|-fp <64 hex chars>\n\
+         \x20 {PROGRAM_NAME} delivery-key show --service-name|-sn <name> (--public-key-out <path> | --stdout) [--previous]\n\
          \x20 {PROGRAM_NAME} delivery-signer fingerprint --public-key <path> [--service-name|-sn <name>]\n\
          \x20 {PROGRAM_NAME} signer-key create --private-key-out <path> --public-key-out <path>\n\
          \x20 {PROGRAM_NAME} seal-dek --service-name|-sn <name> --to <encapsulation-key-file> --to-fingerprint <64 hex chars>\n\
@@ -469,6 +478,10 @@ fn print_usage() {
          \x20                the one it has: it writes the public key to --public-key-out and\n\
          \x20                prints its fingerprint, which the pipeline pins. rotate makes a new\n\
          \x20                current key and keeps the old one accepted until retire removes it.\n\
+         \x20                show reveals the public key the service already has, changing\n\
+         \x20                nothing: to --public-key-out (the fingerprint on stdout), or with\n\
+         \x20                --stdout as base64. It needs only read access to the delivery\n\
+         \x20                directory (root, or its group), no KEK and no provider.\n\
          delivery-signer  fingerprint prints a signer public key's fingerprint; with\n\
          \x20                --service-name, the line to add to the policy's\n\
          \x20                [delivery.pinned_signers].\n\
@@ -2552,6 +2565,7 @@ fn run(command: Command) -> Result<(), String> {
         Command::DeliveryKeyCreate { service_name, public_key_out } => run_delivery_key_create(service_name, public_key_out),
         Command::DeliveryKeyRotate { service_name, public_key_out } => run_delivery_key_rotate(service_name, public_key_out),
         Command::DeliveryKeyRetire { service_name, fingerprint } => run_delivery_key_retire(service_name, fingerprint),
+        Command::DeliveryKeyShow { service_name, previous, public_key_out } => run_delivery_key_show(service_name, previous, public_key_out),
         Command::DeliverySignerFingerprint { public_key, service_name } => run_delivery_signer_fingerprint(public_key, service_name),
         Command::SignerKeyCreate { private_key_out, public_key_out } => run_signer_key_create(private_key_out, public_key_out),
         Command::SealDek(args) => run_seal_dek(*args),
@@ -2571,7 +2585,7 @@ const KNOWN_FLAGS: &[&str] = &[
     "--secret-stdin", "--secret-file", "--base64", "--stdout", "--algorithm", "-alg", "--value", "-v", "--value-stdin",
     "--value-file", "--purpose", "--aad-hex", "--raw", "--public-key-out", "--private-key-out", "--public-key", "--to",
     "--to-fingerprint", "--expires-in", "--out", "--sign-key", "--unsigned", "--signer-public-key", "--message-out",
-    "--mu-out", "--envelope", "--signature",
+    "--mu-out", "--envelope", "--signature", "--previous",
 ];
 
 // The error for an argument `command` doesn't take: another command's flag
@@ -2609,24 +2623,28 @@ fn take_action(command: &str, actions: &str, args: &mut impl Iterator<Item = Str
 }
 
 fn parse_delivery_key(args: &mut impl Iterator<Item = String>) -> Result<ParseOutcome, String> {
-    const ACTIONS: &str = "`create`, `rotate` or `retire`";
+    const ACTIONS: &str = "`create`, `rotate`, `retire` or `show`";
     let Some(action) = take_action("delivery-key", ACTIONS, args)? else {
         return Ok(ParseOutcome::Help);
     };
-    if !matches!(action.as_str(), "create" | "rotate" | "retire") {
+    if !matches!(action.as_str(), "create" | "rotate" | "retire" | "show") {
         return Err(format!("unknown action {action:?} for `delivery-key`: expected {ACTIONS}"));
     }
     let command = format!("delivery-key {action}");
     let retire = action == "retire";
+    let show = action == "show";
     let mut service_name: Option<String> = None;
     let mut public_key_out: Option<String> = None;
     let mut fingerprint: Option<[u8; FINGERPRINT_LEN]> = None;
+    let (mut to_stdout, mut previous) = (false, false);
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--help" | "-h" => return Ok(ParseOutcome::Help),
             "--service-name" | "-sn" => set_once(&mut service_name, "--service-name", take_service_name(&arg, args)?)?,
             "--public-key-out" if !retire => take_path(&mut public_key_out, &arg, "--public-key-out", args)?,
+            "--stdout" if show => set_switch(&mut to_stdout, "--stdout")?,
+            "--previous" if show => set_switch(&mut previous, "--previous")?,
             "--fingerprint" | "-fp" if retire => {
                 let value = take_value(&arg, "--fingerprint", args)?;
                 set_once(&mut fingerprint, "--fingerprint", parse_fingerprint_hex(&value)?)?;
@@ -2643,6 +2661,12 @@ fn parse_delivery_key(args: &mut impl Iterator<Item = String>) -> Result<ParseOu
                 "delivery-key retire: missing required --fingerprint|-fp (the previous delivery key's fingerprint, as \
                  rotate printed it)",
             )?,
+        },
+        // Exactly one place for the key to go, always explicit.
+        "show" => match (public_key_out, to_stdout) {
+            (Some(_), true) => return Err("delivery-key show: give exactly one of --public-key-out or --stdout".to_string()),
+            (None, false) => return Err("delivery-key show: missing required --public-key-out <path> or --stdout".to_string()),
+            (public_key_out, _) => Command::DeliveryKeyShow { service_name, previous, public_key_out },
         },
         action => {
             let public_key_out = public_key_out.ok_or_else(|| format!("{command}: missing required --public-key-out <path>"))?;
@@ -2993,6 +3017,36 @@ fn run_delivery_key_retire(mut service_name: String, fingerprint: [u8; FINGERPRI
             hex(&fingerprint)
         ),
     )
+}
+
+// `delivery-key show`: reveals the delivery public key the service already
+// has -- the current one, or with --previous the one a rotation kept --
+// and changes nothing. To a file (raw, as `create` writes it, with the
+// fingerprint on standard output), or with --stdout as one line of base64
+// (the fingerprint then goes to standard error, so that standard output is
+// the key and nothing else). The key is public; what makes it trustworthy
+// to a pipeline is the fingerprint, sent by another channel.
+fn run_delivery_key_show(mut service_name: String, previous: bool, public_key_out: Option<String>) -> Result<(), String> {
+    prepare_service(&mut service_name)?;
+    if let Some(path) = &public_key_out {
+        require_free_output("--public-key-out", path)?;
+    }
+    let key = admin::show_delivery_key(&service_name, previous).map_err(|e| {
+        format!("could not read the delivery key for service \"{service_name}\": {}", describe_admin_error(&e))
+    })?;
+    let which = if previous { "previous" } else { "current" };
+    match public_key_out {
+        Some(path) => {
+            write_new_file("--public-key-out", &path, &key.encapsulation_key[..], 0o644)?;
+            eprintln!("{which} delivery key for service \"{service_name}\" written to {path}; its fingerprint is printed below");
+            report("the public key was written", &hex(&key.id))
+        }
+        None => {
+            eprintln!("{which} delivery key for service \"{service_name}\", fingerprint {}", hex(&key.id));
+            write_stdout(&Base64::encode_string(&key.encapsulation_key[..]))
+                .map_err(|e| format!("could not write the public key to standard output: {e}"))
+        }
+    }
 }
 
 fn run_delivery_signer_fingerprint(public_key: String, service_name: Option<String>) -> Result<(), String> {
@@ -5224,6 +5278,28 @@ mod tests {
             (&["prog", "delivery-key", "retire", "-sn", "svc", "-fp", "abcd"], "exactly 64 hex characters"),
             (&["prog", "delivery-key", "rotate", "-sn", "svc", "--public-key-out", "ek", "--force"], "--force is not valid for `delivery-key rotate`"),
             (&["prog", "delivery-key", "rotate", "-sn", "svc", "--public-key-out", "ek", "--frobnicate"], "unrecognized argument for `delivery-key rotate`"),
+        ] {
+            let err = expect_parse_err(argv(args));
+            assert!(err.contains(needle), "{args:?}: {err}");
+        }
+        // show: read-only, with exactly one place for the key to go.
+        assert_eq!(
+            expect_run(argv(&["prog", "delivery-key", "show", "-sn", "svc", "--public-key-out", "ek"])),
+            Command::DeliveryKeyShow { service_name: "svc".into(), previous: false, public_key_out: Some("ek".into()) }
+        );
+        assert_eq!(
+            expect_run(argv(&["prog", "delivery-key", "show", "-sn", "svc", "--stdout", "--previous"])),
+            Command::DeliveryKeyShow { service_name: "svc".into(), previous: true, public_key_out: None }
+        );
+        for (args, needle) in [
+            (&["prog", "delivery-key", "show", "-sn", "svc"][..], "missing required --public-key-out <path> or --stdout"),
+            (&["prog", "delivery-key", "show", "-sn", "svc", "--stdout", "--public-key-out", "ek"], "exactly one of --public-key-out or --stdout"),
+            (&["prog", "delivery-key", "show", "--stdout"], "missing required --service-name"),
+            (&["prog", "delivery-key", "show", "-sn", "svc", "--stdout", "--stdout"], "give --stdout at most once"),
+            (&["prog", "delivery-key", "show", "-sn", "svc", "--stdout", "-fp", FP], "not valid for `delivery-key show`"),
+            // --stdout and --previous are show's alone.
+            (&["prog", "delivery-key", "create", "-sn", "svc", "--stdout"], "--stdout is not valid for `delivery-key create`"),
+            (&["prog", "delivery-key", "rotate", "-sn", "svc", "--public-key-out", "ek", "--previous"], "--previous is not valid for `delivery-key rotate`"),
         ] {
             let err = expect_parse_err(argv(args));
             assert!(err.contains(needle), "{args:?}: {err}");

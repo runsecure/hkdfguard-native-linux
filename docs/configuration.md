@@ -896,7 +896,8 @@ permissions so that only the service's own account can do both.
 | Folder holding key files | root or a deployer; `root:hkdfguard-deployers 2775` to share it | Nobody untrusted can replace a key file |
 | `/var/lib/hkdfguard/delivery/` | `root:hkdfguard-deployers 0750` (the packages create it) | Envelope delivery: only root may add or replace a delivery key; its group is whoever delivers envelopes. See [The delivery directory](#the-delivery-directory) |
 | `/var/lib/hkdfguard/delivery/<service>.dk`, `<service>.dk-prev` | `root:<directory's group> 0440` (`delivery-key create` and `rotate` set it) | The service's current and previous delivery keys: the public key, and the private half sealed under the service's KEK |
-| `/var/lib/hkdfguard/delivery/.lock` | `root:<directory's group> 0440` (created with the first delivery key) | Empty; held while a delivery key is created, rotated or retired, or an envelope delivered |
+| `/var/lib/hkdfguard/delivery/.lock` | `root:root 0600` (created with the first delivery key) | Empty; held while a delivery key is created, rotated or retired. Only root can open it, so no deployer can hold up key management |
+| `/var/lib/hkdfguard/delivery/state/<service>.lock` | `<who ran wrap>:<directory's group> 0640` (created by the service's first delivery) | Empty; held while an envelope is delivered to that service |
 | `/var/lib/hkdfguard/delivery/state/` | `root:hkdfguard-deployers 2770` (the packages create it) | Deployers record accepted envelopes here |
 | `/var/lib/hkdfguard/delivery/state/<service>.state` | whoever ran `wrap`, `:<directory's group> 0640` | The service's replay state |
 
@@ -1078,11 +1079,12 @@ deployers deliver arrives signed.
 
 ```text
 <key_dir>/                       root:hkdfguard-deployers 0750
-<key_dir>/.lock                  root:<directory's group> 0440
+<key_dir>/.lock                  root:root 0600                  root's key-management lock
 <key_dir>/<service>.dk           root:<directory's group> 0440   current delivery key
 <key_dir>/<service>.dk-prev      root:<directory's group> 0440   previous delivery key, after a rotation
 <key_dir>/state/                 root:hkdfguard-deployers 2770
 <key_dir>/state/<service>.state  <who ran wrap>:<directory's group> 0640   replay state
+<key_dir>/state/<service>.lock   <who ran wrap>:<directory's group> 0640   the service's delivery lock
 ```
 
 The packages create `/var/lib/hkdfguard/delivery` and its `state/` with
@@ -1118,9 +1120,13 @@ sudo install -d -m 2770 -o root -g hkdfguard-deployers /var/lib/hkdfguard/delive
   (`FILE_UNTRUSTED`, `FILE_MALFORMED`), never treated as missing, so a
   planted or damaged file can't pass for "no delivery key" or "nothing
   delivered yet".
-- One lock (`.lock`) serializes `delivery-key create`, `rotate` and
-  `retire` and every envelope delivery on the host. A command waits up to
-  30 seconds for it.
+- Two locks. `.lock`, which only root can open, serializes
+  `delivery-key create`, `rotate` and `retire`. `state/<service>.lock`
+  serializes the deliveries to one service, so that an envelope delivered
+  twice at once is accepted once. A command waits up to 30 seconds for
+  its lock. A deployer can hold a service's delivery lock, which stalls
+  deliveries to that service only; nobody but root can hold up key
+  management.
 
 **Keep it on persistent storage.** The delivery directory is state, not
 configuration. A host that loses it (a container without a volume for it,

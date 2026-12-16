@@ -118,9 +118,6 @@ impl Host {
             wrapped_seed: crypto::wrap_delivery_seed(service, seed).unwrap(),
         };
         self.write_private(&format!("{service}.{suffix}"), &file.to_bytes());
-        if !self.path(".lock").exists() {
-            self.write_private(".lock", b"");
-        }
         file.id()
     }
 
@@ -615,14 +612,14 @@ fn an_envelope_is_accepted_once_and_never_after_a_newer_one() {
     let first = at(1, now - 100);
     accept(ORDERS, &first);
     assert_eq!(reason(ORDERS, &first), "ENVELOPE_REPLAYED");
-    assert_eq!(host.state(ORDERS).unwrap(), ReplayState { created_at: now - 100, ids: vec![[1; 16]] });
+    assert_eq!(host.state(ORDERS).unwrap(), ReplayState { floor: now - 100, entries: vec![(now - 100, [1; 16])] });
     // Two of the same second, in either order; each once.
     let (a, b) = (at(2, now - 50), at(3, now - 50));
     accept(ORDERS, &b);
     accept(ORDERS, &a);
     assert_eq!(reason(ORDERS, &a), "ENVELOPE_REPLAYED");
     assert_eq!(reason(ORDERS, &b), "ENVELOPE_REPLAYED");
-    assert_eq!(host.state(ORDERS).unwrap(), ReplayState { created_at: now - 50, ids: vec![[3; 16], [2; 16]] });
+    assert_eq!(host.state(ORDERS).unwrap(), ReplayState { floor: now - 50, entries: vec![(now - 50, [3; 16]), (now - 50, [2; 16])] });
     // An older envelope after a newer one, never seen before.
     let e = refused(ORDERS, &at(4, now - 51));
     assert_eq!(e.status, status::ENVELOPE_REPLAYED);
@@ -692,6 +689,7 @@ fn a_state_file_that_is_missing_malformed_or_untrusted() {
 
     // No state directory at all: the message says how to create it.
     std::fs::remove_file(&state_file).unwrap();
+    std::fs::remove_file(host.path(&format!("state/{ORDERS}.lock"))).unwrap();
     std::fs::remove_dir(host.path("state")).unwrap();
     let e = refused(ORDERS, &Sealed::new(ORDERS, 0x77).bytes());
     assert_eq!(e.status, status::PROVIDER_ERROR);
@@ -765,7 +763,9 @@ fn create_is_idempotent_and_needs_a_kek() {
     let meta = std::fs::metadata(host.path(&format!("{service}.dk"))).unwrap();
     assert_eq!(meta.permissions().mode() & 0o7737, 0o400);
     assert_eq!(meta.len() as usize, 1584 + crypto::wrap_delivery_seed(service, &[0; 64]).unwrap().len());
-    assert!(host.path(".lock").exists());
+    // The key-management lock is its owner's alone: nobody who merely
+    // delivers envelopes can open it, and so hold it.
+    assert_eq!(std::fs::metadata(host.path(".lock")).unwrap().permissions().mode() & 0o7777, 0o600);
     // Audited once: when it was generated.
     let records = audit::captured_containing(&format!("delivery_key_id={}", hexs(&first.id)));
     let created: Vec<_> = records.iter().filter(|r| r.contains("event=1013 ")).collect();
@@ -837,7 +837,6 @@ fn a_key_file_whose_seed_does_not_match_its_encapsulation_key_decapsulates_nothi
         wrapped_seed: crypto::wrap_delivery_seed(service, &[0x33; 64]).unwrap(),
     };
     host.write_private(&format!("{service}.dk"), &file.to_bytes());
-    host.write_private(".lock", b"");
     let e = refused(service, &Sealed::new(service, 1).bytes());
     assert_eq!(e.status, status::FILE_MALFORMED, "{}", e.message);
     assert!(e.message.contains("nothing was decapsulated"), "{}", e.message);
@@ -894,6 +893,51 @@ fn rotation_keeps_the_previous_key_until_it_is_retired() {
     assert!(rotated.contains(&format!("delivery_key_id={} ", hexs(&new.id))), "{rotated}");
     let retired = audit::captured_containing("action=retired").into_iter().rfind(|r| r.contains(&hexs(&old.id))).unwrap();
     assert!(retired.contains("event=1014 ") && retired.contains("op=delivery_key_retire "), "{retired}");
+}
+
+#[test]
+#[serial]
+fn show_reveals_the_public_key_without_a_provider_and_changes_nothing() {
+    let service = "com.company.dkshow";
+    let host = fresh_host(service);
+    // No delivery key yet; no lock file either.
+    assert_eq!(show_delivery_key(service, false).err().unwrap().status, status::DELIVERY_KEY_NOT_FOUND);
+    assert!(!host.path(".lock").exists(), "show creates nothing");
+    let created = create_delivery_key(service).unwrap();
+
+    let listing = || {
+        let mut names: Vec<_> = std::fs::read_dir(host.dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        names.sort();
+        names
+    };
+    let (files, records) = (listing(), audit::captured_containing(service).len());
+    let before = provider::PROVIDERS_CONSTRUCTED.load(Ordering::Relaxed);
+    let shown = show_delivery_key("Com.Company.DkShow", false).unwrap();
+    assert_eq!(provider::PROVIDERS_CONSTRUCTED.load(Ordering::Relaxed), before, "show reaches no provider");
+    assert_eq!((shown.encapsulation_key.clone(), shown.id, shown.created), (created.encapsulation_key.clone(), created.id, false));
+    assert_eq!(listing(), files, "nothing is created or removed");
+    assert_eq!(audit::captured_containing(service).len(), records, "reading a public key is not audited");
+    // The previous key: none until a rotation, then the old one; none again once retired.
+    let e = show_delivery_key(service, true).err().unwrap();
+    assert!(e.status == status::DELIVERY_KEY_NOT_FOUND && e.message.contains("no previous delivery key"), "{}", e.message);
+    let (new, _) = rotate_delivery_key(service).unwrap();
+    assert_eq!(show_delivery_key(service, false).unwrap().id, new.id);
+    assert_eq!(show_delivery_key(service, true).unwrap().encapsulation_key, created.encapsulation_key);
+    retire_delivery_key(service, &created.id).unwrap();
+    assert_eq!(show_delivery_key(service, true).err().unwrap().status, status::DELIVERY_KEY_NOT_FOUND);
+
+    // It needs no KEK and no root: under the production model, as an
+    // ordinary user, where create is refused.
+    if !crate::secure_file::skip_as_root() {
+        let _production = TestPolicy::write(&format!("security_model = \"production\"\n{}", Host::policy_text(host.dir.path(), "", &[])));
+        assert_eq!(create_delivery_key(service).err().unwrap().status, status::KEK_ACCESS_DENIED);
+        assert_eq!(show_delivery_key(service, false).unwrap().id, new.id);
+    }
+    // An untrusted or malformed key file is refused, never shown.
+    chmod(&host.path(&format!("{service}.dk")), 0o444);
+    assert_eq!(show_delivery_key(service, false).err().unwrap().status, status::FILE_UNTRUSTED);
+    host.write_private(&format!("{service}.dk"), b"HKDK not a key file");
+    assert_eq!(show_delivery_key(service, false).err().unwrap().status, status::FILE_MALFORMED);
 }
 
 #[test]
@@ -991,7 +1035,7 @@ fn retiring_the_kek_removes_the_service_s_delivery_files_and_no_other_service_s(
         rotate_delivery_key(s).unwrap();
         accept(s, &Sealed { ek: key.encapsulation_key, ..Sealed::new(s, 1) }.bytes());
     }
-    let files = |s: &str| [format!("{s}.dk"), format!("{s}.dk-prev"), format!("state/{s}.state")];
+    let files = |s: &str| [format!("{s}.dk"), format!("{s}.dk-prev"), format!("state/{s}.state"), format!("state/{s}.lock")];
     assert!(files(service).iter().all(|f| host.path(f).exists()));
 
     assert_eq!(host::remove_service_files(service), Vec::<String>::new());

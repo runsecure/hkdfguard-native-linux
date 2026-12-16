@@ -12,8 +12,9 @@ ephemeral provider, whose own page code moved onto it, are new; so is
 the CLI's `isatty` check for `decrypt`. See "Encrypt and decrypt (0.9.3)".
 Updated on 2026-12-15 for the changes the December security review led to:
 see "After the 0.9.3 security review". Re-reviewed for 0.9.4: envelope
-delivery (`src/delivery/`) adds one block, the cast that lays its secrets
-out in a protected mapping; the CLI reads an envelope from descriptor 0 as
+delivery (`src/delivery/`) adds three blocks -- the cast that lays its
+secrets out in a protected mapping, and the thread that runs its key
+operations on a stack of the library's own -- the CLI reads an envelope from descriptor 0 as
 it reads a DEK; and the key directory's lock moved, unchanged, from the
 TPM provider to `src/key_dir.rs`. See "Envelope delivery (0.9.4)".
 
@@ -38,7 +39,7 @@ comments and its own accommodations.
 ## Method
 
 1. **Inventory.** Every `unsafe` block, `unsafe impl` and `unsafe fn` in
-   the crate. At 0.9.4: 191 blocks (188 at 0.9.3, 176 before the December
+   the crate. At 0.9.4: 197 blocks (188 at 0.9.3, 176 before the December
    review, 129 at 0.9.2), six `unsafe fn`s and two `unsafe impl`s, all in
    the 0.9.3 code and listed below.
 2. **Documentation.** `cargo clippy -- -W clippy::undocumented_unsafe_blocks`
@@ -328,7 +329,7 @@ the old pointer.
 ### Envelope delivery (0.9.4)
 
 Signed, ML-KEM-encrypted DEK delivery (`src/delivery/`, ADR-0004) is safe
-code but for one block, and adds two to the CLI. ML-KEM-1024 and
+code but for three blocks, and adds two to the CLI. ML-KEM-1024 and
 ML-DSA-87 are RustCrypto's `ml-kem` and `ml-dsa`, which this crate calls
 through their safe interfaces only.
 
@@ -339,6 +340,25 @@ through their safe interfaces only.
 | Any bytes are a valid `Secrets`, at any address. | `Secrets` is `repr(C)` and holds only byte arrays: alignment 1, no padding, no invalid bit pattern. The mapping starts zero-filled. |
 | No second reference to those bytes exists. | The `&mut self` borrow: one `&mut Secrets` at a time, and nothing else reads the mapping. `Drop` goes through the same method. |
 
+**The wiped stack** (`src/delivery/wiped_stack.rs`), added after the
+security review of this design: every call that hands a seed, a shared
+secret, `K`, a DEK or a signing key to `ml-kem`, `ml-dsa`, `hmac` or
+`aes-gcm` runs on a thread whose stack is a `SecurePages` mapping, wiped
+and unmapped when the call returns, because those crates leave such
+values in their own stack frames.
+
+| Invariant | Where it is established |
+|---|---|
+| **`pthread_attr_setstack` is given a stack nothing else uses, mapped for as long as the thread lives.** | The mapping is made in `run` for this one call and dropped only after `spawn_and_join`, and so `pthread_join`, has returned. It is page-aligned and 2 MiB, above `PTHREAD_STACK_MIN`. |
+| The `pthread_attr_t` is initialised before use and destroyed once. | `spawn_and_join`: `pthread_attr_init` first, `pthread_attr_destroy` on every path after it. |
+| **`trampoline` turns its argument back into `&mut &mut (dyn FnMut() + Send)`.** The pointer is the one `spawn_and_join` passed, and its target outlives the thread. | The reference lives in `run`'s frame, which is blocked in `pthread_join` until the thread has ended; nothing else touches it meanwhile. The thread is always joined, never detached. |
+| No panic unwinds out of the `extern "C"` entry point. | The closure `run` builds wraps the caller's in `catch_unwind` and stores the result; `run` re-raises it on the calling thread, after the wipe. |
+| The closure's borrows are sound across threads. | `run` requires `Send` of the closure and its result, and returns only after the join, so the borrowed data is used by one thread at a time. |
+
+An overrun of that stack reaches a guard page and ends the process; it
+cannot reach another mapping. Under Miri, which has no
+`pthread_attr_setstack`, `run` calls the closure directly.
+
 - **The CLI's `isatty(STDIN_FILENO)` and `File::from_raw_fd(STDIN_FILENO)`
   in `read_envelope`** are the two calls `load_dek` makes, for
   `--dek-envelope-stdin`: a descriptor number, and descriptor 0 wrapped
@@ -347,10 +367,16 @@ through their safe interfaces only.
   the TPM provider's, moved (see "File locking" and "Calls with no
   preconditions"). The two blocks left `src/provider/tpm2.rs` with them.
 
+In tests only (`src/delivery/review.rs`), four more blocks: volatile
+writes and reads of the test thread's own stack, to scrub it and then
+scan its dead frames, and a `flock` on a descriptor the test owns.
+
 What was not done: the delivery tests were not run under Miri. They need
 real files, locks and a clock, and an ML-DSA-87 signature takes Miri
-minutes; the one new block is covered by the review above and, natively,
-by the tests in `src/delivery/tests.rs`.
+minutes; the new blocks are covered by the review above and, natively,
+by the tests in `src/delivery/tests.rs`, `src/delivery/wiped_stack.rs`
+and `src/delivery/review.rs` (which scans the caller's dead stack frames
+for what the wiped stack is there to keep off them).
 
 ### After the 0.9.3 security review
 

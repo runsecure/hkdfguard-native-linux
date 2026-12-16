@@ -18,7 +18,7 @@
 //!   turn into another one.
 #![no_main]
 
-use hkdfguard::fuzz_support::{envelope_check, envelope_parse, ParsedEnvelope};
+use hkdfguard::fuzz_support::{envelope_check, envelope_host, envelope_parse, ParsedEnvelope};
 use hkdfguard::status;
 use libfuzzer_sys::fuzz_target;
 
@@ -28,6 +28,8 @@ const FIXED_LEN: usize = 8919;
 fn state_holding(e: &ParsedEnvelope) -> Vec<u8> {
     let mut state = b"HKDS\x01".to_vec();
     state.extend_from_slice(&1u16.to_le_bytes());
+    // The floor accepting it at the host's clock would have set.
+    state.extend_from_slice(&e.created_at.min(envelope_host::NOW).to_le_bytes());
     state.extend_from_slice(&e.created_at.to_le_bytes());
     state.extend_from_slice(&e.envelope_id);
     state

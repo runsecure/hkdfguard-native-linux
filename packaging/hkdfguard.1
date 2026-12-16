@@ -77,6 +77,14 @@ under it, and decrypt values
 .BR \-\-fingerprint | \-fp
 .I hex
 .PP
+.B hkdfguard delivery\-key show
+.BR \-\-service\-name | \-sn
+.I name
+.RB ( \-\-public\-key\-out
+.IR path " |"
+.BR \-\-stdout )
+.RB [ \-\-previous ]
+.PP
 .B hkdfguard delivery\-signer fingerprint
 .B \-\-public\-key
 .I path
@@ -263,7 +271,8 @@ hex characters and a newline, on standard output; explanatory text goes to
 standard error. The pipeline pins the host by that fingerprint, which
 should reach it by another channel than the file. For a service that
 already has a delivery key it generates nothing and returns the existing
-one: that is how to read the public key again.
+one. To read the public key again without root, use
+.BR "delivery\-key show" .
 .TP
 .B delivery\-key rotate
 Makes a new current delivery key and keeps the old one as the previous
@@ -277,10 +286,27 @@ keeps at most two.
 .B delivery\-key retire
 Removes the previous delivery key, if its fingerprint is the one given.
 Refuses anything else, the current key's fingerprint included.
+.TP
+.B delivery\-key show
+Reveals the public key the service already has, and changes nothing: the
+current key, or with
+.B \-\-previous
+the one a rotation kept. With
+.B \-\-public\-key\-out
+it writes the key as
+.B create
+does and prints its fingerprint on standard output; with
+.B \-\-stdout
+it prints the key as one line of base64 on standard output and the
+fingerprint on standard error. It reaches no provider, needs no KEK and
+writes no audit record, and needs only read access to the delivery
+directory: root, or a member of its group.
 .IP
-The three
-.B delivery\-key
-actions are setup calls like
+.BR "delivery\-key create" ,
+.B rotate
+and
+.B retire
+are setup calls like
 .BR provision :
 deliberately slow, root only under the production security model, and the
 service's KEK must already exist, since the delivery key's private half is
@@ -477,6 +503,17 @@ key file. Give exactly one of
 .B \-\-stdout
 and
 .BR \-\-key\-file\-path .
+For
+.BR "delivery\-key show" :
+print the delivery public key as base64 on standard output instead of
+writing it to
+.BR \-\-public\-key\-out ;
+give exactly one of the two.
+.TP
+.B \-\-previous
+For
+.BR "delivery\-key show" :
+the previous delivery key, kept by a rotation, instead of the current one.
 .TP
 .BR \-\-group ", " \-g " \fIgroup\fR"
 Give the key file to
@@ -759,7 +796,11 @@ mode 0440.
 .TP
 .I .lock
 In the delivery directory: held while a delivery key is created, rotated
-or retired, or an envelope is delivered. Mode 0440.
+or retired. Owned by root, mode 0600: only root can take it.
+.TP
+.BI state/ service .lock
+In the delivery directory: held while an envelope is delivered to the
+service. Created by the service's first delivery, mode 0640.
 .TP
 .BI state/ service .state
 In the delivery directory: the service's replay state, written by whoever

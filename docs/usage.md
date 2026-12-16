@@ -225,6 +225,7 @@ hkdfguard wrap --key-file-path|-kf <path> --service-name|-sn <name> \
                [--group|-g <name>] [--fingerprint|-fp <64 hex chars>] [--force|-f]
 hkdfguard delivery-key create|rotate --service-name|-sn <name> --public-key-out <path>
 hkdfguard delivery-key retire --service-name|-sn <name> --fingerprint|-fp <64 hex chars>
+hkdfguard delivery-key show --service-name|-sn <name> (--public-key-out <path> | --stdout) [--previous]
 hkdfguard delivery-signer fingerprint --public-key <path> [--service-name|-sn <name>]
 hkdfguard signer-key create --private-key-out <path> --public-key-out <path>
 hkdfguard seal-dek --service-name|-sn <name> --to <encapsulation-key-file> \
@@ -239,6 +240,7 @@ hkdfguard attach-signature --envelope <unsigned-envelope-file> --signature <path
 |---|---|---|---|
 | `wrap --dek-envelope-*` | the host | yes | root or a deployer, as for any `wrap`; a deployer must be in the delivery directory's group |
 | `delivery-key create`, `rotate`, `retire` | the host | yes | root, under the production security model |
+| `delivery-key show` | the host | the policy only | root, or a member of the delivery directory's group |
 | `delivery-signer fingerprint` | anywhere | no | anyone |
 | `signer-key create` | the pipeline | no | anyone |
 | `seal-dek` | the pipeline | no | anyone |
@@ -291,8 +293,8 @@ It writes the encapsulation key to `--public-key-out` (mode `0644`; an
 existing file is never replaced) and prints its fingerprint, and nothing
 else, on standard output: 64 hex characters and a newline. Explanatory text
 goes to standard error. For a service that already has a delivery key it
-generates nothing and returns the existing key, which makes it the way to
-read the public key again.
+generates nothing and returns the existing key. To read the public key
+again without root, use `delivery-key show`.
 
 **`delivery-key rotate`** makes a new current key and keeps the old one as
 the *previous* key, still accepted, so that envelopes already sealed to it
@@ -306,7 +308,26 @@ if that is its fingerprint. It refuses anything else, the current key's
 fingerprint included: rotate first, then retire the key that became the
 previous one.
 
-All three are setup calls, like `provision`: under the production security
+**`delivery-key show`** reveals the public key the service already has,
+and changes nothing: the current key, or with `--previous` the one a
+rotation kept. With `--public-key-out <path>` it writes the key as `create`
+does (1568 raw bytes, mode `0644`, never replacing a file) and prints the
+fingerprint on standard output. With `--stdout` it prints the key as one
+line of base64 on standard output and the fingerprint on standard error,
+which suits fetching it over a remote shell:
+
+```sh
+ssh host hkdfguard delivery-key show -sn com.company.orders --stdout | base64 -d > orders.ek
+```
+
+It is not a setup call: it reaches no provider, needs no KEK, generates
+nothing and writes no audit record, and it needs only read access to the
+delivery directory, so root or a member of its group may run it. A service
+with no such key is `DELIVERY_KEY_NOT_FOUND`. The key is public; what lets
+a pipeline trust the copy it receives is the fingerprint, compared with one
+that arrived by another channel.
+
+`create`, `rotate` and `retire` are setup calls, like `provision`: under the production security
 model only root may run them (`KEK_ACCESS_DENIED` otherwise), each is
 deliberately slow, and the service's KEK must already exist
 (`KEK_NOT_FOUND`), because the delivery key's private half is sealed under

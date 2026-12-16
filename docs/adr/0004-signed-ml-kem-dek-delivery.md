@@ -259,7 +259,8 @@ only the wrapped payload comes back to the CLI, so the plaintext DEK never leave
    - `expires_at − created_at ≤ max_envelope_lifetime`: the policy's
      `max_envelope_lifetime_seconds`, one hour unless it says otherwise (§7).
 7. **Replay and rollback.** `envelope_id` has not been accepted before, and `created_at`
-   is not earlier than the last accepted envelope for this service. Envelopes sealed in
+   is not earlier than the last accepted envelope for this service (or, for an envelope
+   a fast clock dated ahead, than the time it was accepted: the spec's §5.3). Envelopes sealed in
    the same second are told apart by their IDs, so each is accepted once. This is
    recorded in the service's state file in the delivery directory once the key file is
    written. It stops an old, validly signed envelope being replayed to roll a key file

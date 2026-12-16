@@ -47,7 +47,7 @@ FLAGS = [
     # Envelope delivery (docs/specs/dek-delivery-v1.md §8).
     "--dek-envelope-stdin", "--dek-envelope-file", "--public-key-out", "--private-key-out", "--public-key", "--to",
     "--to-fingerprint", "--expires-in", "--out", "--sign-key", "--unsigned", "--signer-public-key", "--message-out",
-    "--mu-out", "--envelope", "--signature", "create", "rotate", "fingerprint", "15m", "1h", "59", "86401", "--expires-in=1h",
+    "--mu-out", "--envelope", "--signature", "create", "rotate", "show", "--previous", "fingerprint", "15m", "1h", "59", "86401", "--expires-in=1h",
 ]
 SUBCOMMANDS = [
     "provision", "wrap", "protect", "retire", "decrypt", "Wrap", "Protect", "Decrypt", "unwrap", "", "--help", "help", "-h",

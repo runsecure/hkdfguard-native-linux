@@ -199,11 +199,12 @@ The parser is pure: no file, policy, clock or key. It is the fuzz target of §12
 
 ```text
 <key_dir>/                       root:hkdfguard-deployers 0750
-<key_dir>/.lock                  root:<dir group> 0440     created with the first delivery key
+<key_dir>/.lock                  root:root 0600            root's key-management lock; created with the first delivery key
 <key_dir>/<service>.dk           root:<dir group> 0440     current delivery key
 <key_dir>/<service>.dk-prev      root:<dir group> 0440     previous delivery key, after a rotation
 <key_dir>/state/                 root:hkdfguard-deployers 2770
 <key_dir>/state/<service>.state  <who ran wrap>:<dir group> 0640
+<key_dir>/state/<service>.lock   <who ran wrap>:<dir group> 0640   the service's delivery lock; created by its first delivery
 ```
 
 - `key_dir` is `[delivery] key_dir`, default `/var/lib/hkdfguard/delivery`. It is not
@@ -257,27 +258,45 @@ wrapped_seed  n     the 64-byte seed, sealed under the service's KEK
 magic       4     "HKDS"
 version     1     0x01
 count       2     c, 1 to 255
-created_at  8     the latest created_at accepted for this service
-ids         16c   every envelope_id accepted with exactly that created_at
+floor       8     no envelope created before this time is accepted any more
+entries     24c   each: created_at (8), envelope_id (16)
 ```
 
-The file's length MUST be exactly `15 + 16c`. A missing file means nothing has been
-accepted.
+The file's length MUST be exactly `15 + 24c`, and every entry's `created_at` MUST be at
+least `floor`. A missing file means nothing has been accepted.
 
-An envelope passes the replay check when either holds:
+`floor` is the latest, over every envelope accepted, of the earlier of its `created_at`
+and the host's clock when it was accepted. For a sender whose clock is right that is the
+latest `created_at` accepted. `entries` holds every accepted envelope whose `created_at`
+is not before the floor: those the floor does not refuse by itself.
 
-- its `created_at` is greater than the file's;
-- its `created_at` equals the file's, its `envelope_id` is not in `ids`, and `c < 255`.
+An envelope passes the replay check when both hold:
 
-Otherwise it is refused as `ENVELOPE_REPLAYED`. Recording an accepted envelope replaces
-the file (temporary file, `fsync`, rename, `fsync` of the directory): a later `created_at`
-starts a new list of one, an equal one appends.
+- its `created_at` is at least `floor`;
+- its `envelope_id` is not in `entries`.
+
+Otherwise it is refused as `ENVELOPE_REPLAYED`, as it is when accepting it would mean
+more than 255 entries. Recording an accepted envelope replaces the file (temporary file,
+`fsync`, rename, `fsync` of the directory): the floor becomes the later of the old floor
+and `min(created_at, now)`, entries older than the new floor are dropped, and the
+envelope is added.
+
+Raising the floor only to `min(created_at, now)` is what keeps a sender whose clock runs
+ahead, within S, from shutting out every envelope sealed after it by a correct clock:
+its own envelope stays in `entries`, and so is still never accepted twice, until the
+floor passes it.
+
+A floor more than S ahead of the host's clock is not one a delivery on this host wrote.
+The state is then refused as `FILE_MALFORMED`, with a message saying to check the clock
+and, if it is right, to have root delete the file. It is never obeyed as a replay
+verdict (it would refuse every envelope for as long as it claims) and never ignored
+(whoever planted it could then replay).
 
 What this does and does not stop:
 
-- An envelope is never accepted twice, and an envelope older than the last accepted one
-  is never accepted. That is what stops a recorded envelope being replayed to put a
-  retired DEK back.
+- An envelope is never accepted twice, and an envelope created before the floor is never
+  accepted. That is what stops a recorded envelope being replayed to put a retired DEK
+  back.
 - Envelopes for one service MUST be delivered in the order they were sealed, except that
   those sealed in the same second may arrive in any order.
 - The state is per service, not per key file. A service with several key files shares
@@ -286,19 +305,36 @@ What this does and does not stop:
   protection then falls back to the envelope's own expiry: a deployer can replay only an
   envelope that has not yet expired, one hour at most by default. Whoever is neither root
   nor a deployer cannot change it. Restoring the file from a backup has the same effect.
+- A deployer can also refuse deliveries: by not making them, by holding the service's
+  delivery lock (§5.4), or by writing a state whose floor is the present, which refuses
+  the envelopes then in flight. None of that reaches another service's keys or root's
+  key management.
 
 ### 5.4 Locking
 
-One exclusive `flock` on `<key_dir>/.lock` serializes every operation of this spec on a
-host:
+Two locks, both exclusive `flock`s with a bounded wait as `KeyDirLock` bounds it
+(30 seconds; a timeout is `PROVIDER_ERROR` with a message naming the lock file):
 
-- `delivery-key create`, `rotate` and `retire`, for the whole call;
-- a wrap from an envelope, from before step 3 of §7.1 until the envelope is recorded or
-  the attempt is abandoned.
+- **Key management**: `<key_dir>/.lock`, `root:root 0600`, exactly the TPM key
+  directory's lock. `delivery-key create`, `rotate` and `retire` hold it for the whole
+  call. Only whoever may create KEKs can open it, so no account that merely delivers
+  envelopes can hold it against root.
+- **Delivery**: `<key_dir>/state/<service>.lock`, one per service, created by the
+  service's first delivery (mode `0640`, the state directory's group) and taken on a
+  read-only descriptor. A wrap from an envelope holds it from before step 3 of §7.1
+  until the envelope is recorded or the attempt is abandoned, which is what makes of two
+  deliveries of one envelope exactly one succeed.
 
-The lock is taken on a read-only descriptor, so a deployer in the directory group can
-hold it. Waiting is bounded as `KeyDirLock` bounds it (30 seconds), and a timeout is
-`PROVIDER_ERROR` with a message naming the lock file.
+A deployer can hold a delivery lock for as long as they like. That stalls deliveries to
+one service, which a deployer can decline to make in any case, and nothing of root's.
+
+A delivery does not take the key-management lock, and reads the service's key files
+while a rotation may be replacing them. Each file only ever appears whole; but when the
+envelope's `delivery_key_id` is not among the keys read, the delivery MUST read both
+files once more before refusing it, since a rotation landing between the two reads
+shows the old key twice and the new one not at all. `delivery-key show` takes no lock.
+
+`hkdfguard retire` removes a service's delivery files without either lock.
 
 ### 5.5 Lifecycle
 
@@ -317,8 +353,8 @@ exist (`KEK_NOT_FOUND` otherwise).
 - **Retire.** `delivery-key retire --fingerprint <id>` removes `<service>.dk-prev` when
   its delivery key ID equals the fingerprint, and refuses anything else, including the
   current key. Event 1014.
-- **`hkdfguard retire`** (the KEK) also removes the service's `.dk`, `.dk-prev` and
-  `.state` files, after the KEK is retired. A failure to remove one is reported and does
+- **`hkdfguard retire`** (the KEK) also removes the service's `.dk`, `.dk-prev`,
+  `.state` and delivery-lock files, after the KEK is retired. A failure to remove one is reported and does
   not undo the retirement.
 
 A service therefore has at most two accepted delivery keys.
@@ -392,11 +428,11 @@ call with the reason shown and one audit record (§11).
 | 0 | The build has the `delivery` feature. The policy is valid. | `DELIVERY_UNSUPPORTED`, `POLICY_INVALID` |
 | 1 | **Structure.** The envelope parses (§4.4). | `ENVELOPE_MALFORMED` |
 | 2 | **Service.** `service` equals the normalized `--service-name`. | `ENVELOPE_WRONG_SERVICE` |
-| 3 | **Delivery key.** Take the lock (§5.4). The service has a delivery key, and `delivery_key_id` is the ID of its current or previous one. | `DELIVERY_KEY_NOT_FOUND`, `ENVELOPE_WRONG_DELIVERY_KEY` |
+| 3 | **Delivery key.** Take the service's delivery lock (§5.4). The service has a delivery key, and `delivery_key_id` is the ID of its current or previous one. | `DELIVERY_KEY_NOT_FOUND`, `ENVELOPE_WRONG_DELIVERY_KEY` |
 | 4 | **Signer.** `SHA-256(signer_pubkey)` is pinned for this service. | `ENVELOPE_SIGNER_UNTRUSTED` |
 | 5 | **Signature.** It verifies over `M` (§4.3). | `ENVELOPE_SIGNATURE_INVALID` |
 | 6 | **Time.** With `now` from `CLOCK_REALTIME`: `created_at ≤ now + S`; `now < expires_at`; `expires_at − created_at ≤ T`. | `ENVELOPE_EXPIRED` |
-| 7 | **Replay.** The replay check of §5.3 passes. | `ENVELOPE_REPLAYED` |
+| 7 | **Replay.** The replay check of §5.3 passes. | `ENVELOPE_REPLAYED`; `FILE_MALFORMED` for a floor ahead of the clock |
 | 8 | **Decrypt.** Unwrap the seed, check it against `ek` (§5.2), decapsulate, derive `K`, decrypt the DEK. | `ENVELOPE_AUTH_FAILED`, or the unwrap's own code |
 | 9 | **Wrap.** Seal the DEK under the service's KEK with the existing wrap code. | the wrap's own code |
 | 10 | **Write.** The CLI writes the key file as it does today (`--force`, `--group`, `--fingerprint` unchanged). | the write's own error |
@@ -440,6 +476,16 @@ The expanded ML-KEM decapsulation key and the AES-GCM key schedule are built by 
 crates outside this mapping. They MUST be built with those crates' `zeroize` features,
 dropped at once, and listed in the README's reveal-path table as the remaining copies.
 
+Those crates also pass secrets through their own stack frames: `ml-kem` takes the seed
+and returns the shared secret by value, and `hmac` keeps key-dependent blocks in local
+variables. Every call that hands a seed, a shared secret, `K`, a DEK or a signing key to
+one of them (key generation, decapsulation, the derivation of `K`, the DEK's encryption
+and decryption, and signing) MUST therefore run on a stack made for it: its own
+mapping, excluded from core dumps, wiped on fork, between guard pages, locked when the
+memory-lock limit allows, and wiped and unmapped as soon as the call returns. This
+applies to the pipeline commands as well as to the host. If that stack cannot be made
+the call fails with `MEMORY_PROTECTION_FAILED`.
+
 `delivery-key create` and `rotate` hold the new seed in the same kind of mapping.
 
 ### 7.3 Refusing a plaintext DEK
@@ -479,6 +525,7 @@ result is written to standard output.
 |---|---|---|---|
 | `wrap --dek-envelope-*` | host | yes | root or a deployer, as `wrap` today |
 | `delivery-key create`, `rotate`, `retire` | host | yes | root under the production model |
+| `delivery-key show` | host | the policy only | whoever can read the delivery directory: root, or its group |
 | `delivery-signer fingerprint` | anywhere | no | anyone |
 | `signer-key create` | pipeline | no | anyone |
 | `seal-dek` | pipeline | no | anyone |
@@ -520,6 +567,7 @@ hkdfguard wrap
 hkdfguard delivery-key create --service-name | -sn <name> --public-key-out <path>
 hkdfguard delivery-key rotate --service-name | -sn <name> --public-key-out <path>
 hkdfguard delivery-key retire --service-name | -sn <name> --fingerprint | -fp <64 hex>
+hkdfguard delivery-key show   --service-name | -sn <name> (--public-key-out <path> | --stdout) [--previous]
 ```
 
 - `create` and `rotate` write the current encapsulation key, 1568 raw bytes, to
@@ -529,6 +577,16 @@ hkdfguard delivery-key retire --service-name | -sn <name> --fingerprint | -fp <6
   that will remove it.
 - `create` on a service that already has a delivery key generates nothing and returns
   the existing one. It is the way to read the public key again.
+- `show` reveals the encapsulation key the service already has: the current one, or
+  with `--previous` the one a rotation kept. It reads the policy (for `key_dir`) and the
+  one key file, and nothing else: no provider, no KEK, no lock, no setup gate and no
+  audit record, and it creates and changes nothing. Whoever can read the key file may
+  run it. Exactly one output is required: `--public-key-out` writes the key as `create`
+  does and prints the fingerprint on standard output; `--stdout` prints the key as one
+  line of standard padded base64 on standard output, and the fingerprint on standard
+  error. A service with no such key is `DELIVERY_KEY_NOT_FOUND`; a key file that is
+  untrusted or malformed is `FILE_UNTRUSTED` or `FILE_MALFORMED`, never shown. The seed
+  is not unwrapped, so §5.2's check that it derives `ek` is not made here.
 - The fingerprint is what the pipeline pins (§8.6). It should reach the pipeline by a
   channel other than the one that carries the file.
 
@@ -639,6 +697,7 @@ header but §10's constants. The module needs, in whatever shape suits the code:
 | create a delivery key, returning `ek` | gated setup call |
 | rotate a delivery key, returning the new `ek` and the previous ID | gated setup call |
 | retire a previous delivery key by ID | gated setup call |
+| read a delivery key's `ek`, current or previous | reads the policy and the key file; not gated, not audited |
 | ask whether plaintext delivery is allowed for a service, recording event 2013 when it is not | reads the policy and nothing else |
 | wrap a DEK from an envelope: steps 0 to 9 of §7.1 | returns the wrapped payload and a pending-delivery value that holds the lock |
 | commit a pending delivery: step 11 | dropping the value without committing records nothing and releases the lock |
@@ -942,8 +1001,13 @@ Decided in this spec, to confirm (§1.2):
    which would mean only root can deliver an envelope. This spec chose deployers, because
    they are who runs `wrap`, and accepted that a deployer can replay an unexpired
    envelope.
-2. **`created_at ≥` with same-second IDs** (§5.3), in place of the ADR's strictly later
-   `created_at`, which would refuse the second of two envelopes sealed in one second.
+2. **A floor and remembered IDs** (§5.3), in place of the ADR's strictly later
+   `created_at`, which would refuse the second of two envelopes sealed in one second,
+   and would let a sender whose clock runs ahead shut out correct ones.
+8. **Two locks** (§5.4): root's own for key management, and one per service, in the
+   state directory, for deliveries; and **a stack of the library's own** for the calls
+   into the ML-KEM, ML-DSA, HMAC and AES-GCM crates (§7.2). Both follow the December
+   2026 security review of this design.
 3. **A separate delivery directory** (§5.1), in place of a folder under the TPM key
    directory.
 4. **`--to-fingerprint` is required** on `seal-dek` (§8.6).

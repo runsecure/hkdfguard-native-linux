@@ -2058,6 +2058,24 @@ fn cli_rotates_and_retires_a_delivery_key() {
         assert!(stderr_of(&rotated).contains(&format!("delivery-key retire --service-name {DELIVERY_SERVICE} --fingerprint {old}")));
         assert_eq!(fs::read(&new_ek).unwrap().len(), 1568);
 
+        // show reveals each key again, and changes nothing: to a file with
+        // the fingerprint on stdout, or as base64 on stdout.
+        let shown = host.key("shown.ek");
+        let to_file = run(&["delivery-key", "show", "-sn", DELIVERY_SERVICE, "--public-key-out", path_str(&shown)]);
+        assert_ok(&to_file, "delivery-key show");
+        assert_eq!(stdout_of(&to_file), format!("{new}\n"), "stdout is the fingerprint and nothing else");
+        assert_eq!((fs::read(&shown).unwrap(), mode_of(&shown)), (fs::read(&new_ek).unwrap(), 0o644));
+        let taken = run(&["delivery-key", "show", "-sn", DELIVERY_SERVICE, "--public-key-out", path_str(&shown)]);
+        assert!(taken.status.code() == Some(1) && stderr_of(&taken).contains("already exists"), "{}", stderr_of(&taken));
+        let previous = run(&["delivery-key", "show", "-sn", DELIVERY_SERVICE, "--stdout", "--previous"]);
+        assert_ok(&previous, "delivery-key show --stdout --previous");
+        assert_eq!(STANDARD.decode(stdout_of(&previous).trim_end()).unwrap(), fs::read(&old_ek).unwrap(), "stdout is the key, base64");
+        assert!(stderr_of(&previous).contains(&old) && stderr_of(&previous).contains("previous"), "{}", stderr_of(&previous));
+        let current = run(&["delivery-key", "show", "-sn", DELIVERY_SERVICE, "--stdout"]);
+        assert_eq!(STANDARD.decode(stdout_of(&current).trim_end()).unwrap(), fs::read(&new_ek).unwrap());
+        assert_refused(&run(&["delivery-key", "show", "-sn", "com.example.delivery.nokek", "--stdout"]), "DELIVERY_KEY_NOT_FOUND");
+        assert_eq!(run(&["delivery-key", "show", "-sn", DELIVERY_SERVICE]).status.code(), Some(2));
+
         // In-flight deliveries survive the rotation: both keys are accepted.
         let to_old = pipeline.sealed("to-old", DELIVERY_SERVICE, &old_ek, &old, &DELIVERY_DEK);
         assert_ok(&wrap_envelope_file(&host.key("old.key"), DELIVERY_SERVICE, &to_old, &[]), "an envelope to the previous key");
@@ -2078,6 +2096,7 @@ fn cli_rotates_and_retires_a_delivery_key() {
         let late = pipeline.sealed("late-to-old", DELIVERY_SERVICE, &old_ek, &old, &DELIVERY_DEK);
         assert_refused(&wrap_envelope_file(&host.key("late.key"), DELIVERY_SERVICE, &late, &[]), "ENVELOPE_WRONG_DELIVERY_KEY");
         assert_refused(&run(&["delivery-key", "retire", "-sn", DELIVERY_SERVICE, "-fp", &old]), "DELIVERY_KEY_NOT_FOUND");
+        assert_refused(&run(&["delivery-key", "show", "-sn", DELIVERY_SERVICE, "--stdout", "--previous"]), "DELIVERY_KEY_NOT_FOUND");
     });
 }
 
@@ -2137,6 +2156,7 @@ fn without_the_delivery_feature_every_delivery_command_is_unsupported() {
         &["delivery-key", "create", "-sn", "svc", "--public-key-out", path_str(&out_a)][..],
         &["delivery-key", "rotate", "-sn", "svc", "--public-key-out", path_str(&out_a)],
         &["delivery-key", "retire", "-sn", "svc", "-fp", &fingerprint],
+        &["delivery-key", "show", "-sn", "svc", "--stdout"],
         &["delivery-signer", "fingerprint", "--public-key", path_str(&public)],
         &["signer-key", "create", "--private-key-out", path_str(&out_a), "--public-key-out", path_str(&out_b)],
         &["attach-signature", "--envelope", path_str(&unsigned), "--signature", path_str(&signature), "--out", path_str(&out_a)],

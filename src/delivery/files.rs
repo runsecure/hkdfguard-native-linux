@@ -88,31 +88,45 @@ impl DeliveryKeyFile {
     }
 }
 
-/// Most envelope IDs one replay state file remembers: every envelope
-/// accepted for the service with the latest `created_at`.
-pub(crate) const MAX_STATE_IDS: usize = 255;
-/// A replay state file apart from its IDs: magic, version, count, `created_at`.
+/// Most envelopes one replay state file remembers.
+pub(crate) const MAX_STATE_ENTRIES: usize = 255;
+/// A replay state file apart from its entries: magic, version, count, floor.
 const STATE_FIXED_LEN: usize = 4 + 1 + 2 + 8;
-pub(crate) const MAX_STATE_FILE_LEN: usize = STATE_FIXED_LEN + MAX_STATE_IDS * ENVELOPE_ID_LEN;
+/// One remembered envelope: its `created_at`, then its ID.
+const STATE_ENTRY_LEN: usize = 8 + ENVELOPE_ID_LEN;
+pub(crate) const MAX_STATE_FILE_LEN: usize = STATE_FIXED_LEN + MAX_STATE_ENTRIES * STATE_ENTRY_LEN;
 
-/// What a host remembers of the envelopes it has accepted for one service:
-/// the latest `created_at`, and the ID of every envelope accepted with
-/// exactly that `created_at`.
+/// What a host remembers of the envelopes it has accepted for one service
+/// (§5.3).
+///
+/// `floor` is the time before which no envelope is accepted any more: the
+/// latest, over every accepted envelope, of the earlier of its
+/// `created_at` and this host's clock when it was accepted. For a sender
+/// whose clock is right that is simply the latest `created_at` accepted.
+/// For one whose clock runs ahead it is the time of acceptance, so that
+/// its envelope does not shut out envelopes sealed, correctly, after it
+/// (the December 2026 review's R4).
+///
+/// `entries` is every accepted envelope whose `created_at` is not before
+/// the floor: those are the ones the floor alone does not refuse, so each
+/// is remembered by ID until the floor passes it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ReplayState {
-    pub created_at: u64,
-    /// 1 to [`MAX_STATE_IDS`] of them.
-    pub ids: Vec<[u8; ENVELOPE_ID_LEN]>,
+    pub floor: u64,
+    /// 1 to [`MAX_STATE_ENTRIES`] of them: `(created_at, envelope_id)`,
+    /// each with `created_at >= floor`.
+    pub entries: Vec<(u64, [u8; ENVELOPE_ID_LEN])>,
 }
 
 impl ReplayState {
     pub(crate) fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(STATE_FIXED_LEN + self.ids.len() * ENVELOPE_ID_LEN);
+        let mut out = Vec::with_capacity(STATE_FIXED_LEN + self.entries.len() * STATE_ENTRY_LEN);
         out.extend_from_slice(&STATE_FILE_MAGIC);
         out.push(FILE_VERSION);
-        out.extend_from_slice(&(self.ids.len() as u16).to_le_bytes());
-        out.extend_from_slice(&self.created_at.to_le_bytes());
-        for id in &self.ids {
+        out.extend_from_slice(&(self.entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&self.floor.to_le_bytes());
+        for (created_at, id) in &self.entries {
+            out.extend_from_slice(&created_at.to_le_bytes());
             out.extend_from_slice(id);
         }
         out
@@ -131,43 +145,76 @@ impl ReplayState {
             return Err("its version is not one this library understands");
         }
         let count = u16::from_le_bytes([bytes[5], bytes[6]]) as usize;
-        if !(1..=MAX_STATE_IDS).contains(&count) {
-            return Err("its count of envelope IDs is outside 1..=255");
+        if !(1..=MAX_STATE_ENTRIES).contains(&count) {
+            return Err("its count of envelopes is outside 1..=255");
         }
-        if bytes.len() != STATE_FIXED_LEN + count * ENVELOPE_ID_LEN {
+        if bytes.len() != STATE_FIXED_LEN + count * STATE_ENTRY_LEN {
             return Err("its length is not the one its count declares");
         }
-        let created_at = u64::from_le_bytes(bytes[7..15].try_into().expect("8 bytes"));
-        let (ids, _) = bytes[STATE_FIXED_LEN..].as_chunks::<ENVELOPE_ID_LEN>();
-        Ok(ReplayState { created_at, ids: ids.to_vec() })
-    }
-}
-
-/// The replay check of §5.3: whether an envelope with this `created_at`
-/// and `envelope_id` may still be accepted, given what was accepted before
-/// (`None`: nothing). It passes when it is newer than everything accepted,
-/// or exactly as new as the latest and not one of those already accepted
-/// with that time -- while there is still room to remember it.
-pub(crate) fn replay_check_passes(state: Option<&ReplayState>, created_at: u64, envelope_id: &[u8; ENVELOPE_ID_LEN]) -> bool {
-    match state {
-        None => true,
-        Some(state) if created_at > state.created_at => true,
-        Some(state) => created_at == state.created_at && !state.ids.contains(envelope_id) && state.ids.len() < MAX_STATE_IDS,
-    }
-}
-
-/// The state after accepting an envelope that passed
-/// [`replay_check_passes`] against `state`: a later `created_at` starts a
-/// new list of one, an equal one appends.
-pub(crate) fn state_after_accepting(state: Option<&ReplayState>, created_at: u64, envelope_id: &[u8; ENVELOPE_ID_LEN]) -> ReplayState {
-    match state {
-        Some(state) if state.created_at == created_at => {
-            let mut ids = state.ids.clone();
-            ids.push(*envelope_id);
-            ReplayState { created_at, ids }
+        let floor = u64::from_le_bytes(bytes[7..15].try_into().expect("8 bytes"));
+        let (raw, _) = bytes[STATE_FIXED_LEN..].as_chunks::<STATE_ENTRY_LEN>();
+        let entries: Vec<(u64, [u8; ENVELOPE_ID_LEN])> = raw
+            .iter()
+            .map(|e| (u64::from_le_bytes(e[..8].try_into().expect("8 bytes")), e[8..].try_into().expect("16 bytes")))
+            .collect();
+        if entries.iter().any(|(created_at, _)| *created_at < floor) {
+            return Err("it remembers an envelope created before its own floor, which this library never writes");
         }
-        _ => ReplayState { created_at, ids: vec![*envelope_id] },
+        Ok(ReplayState { floor, entries })
     }
+
+    fn remembers(&self, envelope_id: &[u8; ENVELOPE_ID_LEN]) -> bool {
+        self.entries.iter().any(|(_, id)| id == envelope_id)
+    }
+}
+
+/// Why the replay check refused an envelope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Replay {
+    /// Its ID is one the state remembers.
+    AlreadyAccepted,
+    /// It was created before the floor.
+    BeforeTheFloor,
+    /// Accepting it would mean remembering more than
+    /// [`MAX_STATE_ENTRIES`] envelopes.
+    Full,
+}
+
+/// The replay check of §5.3 and the state after it: whether an envelope
+/// with this `created_at` and `envelope_id`, checked when the host's clock
+/// reads `now`, may still be accepted, given what was accepted before
+/// (`None`: nothing). `Ok` is the state to record once the key file is
+/// written.
+///
+/// An envelope passes when it was not created before the floor and is not
+/// one the state remembers. Accepting it raises the floor to the earlier
+/// of its `created_at` and `now`, if that is later, and forgets the
+/// envelopes the new floor refuses by itself.
+pub(crate) fn accept(
+    state: Option<&ReplayState>,
+    created_at: u64,
+    envelope_id: &[u8; ENVELOPE_ID_LEN],
+    now: u64,
+) -> Result<ReplayState, Replay> {
+    let (floor, mut entries) = match state {
+        None => (0, Vec::new()),
+        Some(state) => {
+            if state.remembers(envelope_id) {
+                return Err(Replay::AlreadyAccepted);
+            }
+            if created_at < state.floor {
+                return Err(Replay::BeforeTheFloor);
+            }
+            (state.floor, state.entries.clone())
+        }
+    };
+    let floor = floor.max(created_at.min(now));
+    entries.retain(|(created_at, _)| *created_at >= floor);
+    entries.push((created_at, *envelope_id));
+    if entries.len() > MAX_STATE_ENTRIES {
+        return Err(Replay::Full);
+    }
+    Ok(ReplayState { floor, entries })
 }
 
 #[cfg(test)]
@@ -180,9 +227,9 @@ mod tests {
 
     #[test]
     fn a_state_file_round_trips_and_every_other_length_is_malformed() {
-        let state = ReplayState { created_at: 1_797_000_000, ids: vec![id(1), id(2), id(3)] };
+        let state = ReplayState { floor: 1_797_000_000, entries: vec![(1_797_000_000, id(1)), (1_797_000_000, id(2)), (1_797_000_200, id(3))] };
         let bytes = state.to_bytes();
-        assert_eq!(bytes.len(), 15 + 16 * 3);
+        assert_eq!(bytes.len(), 15 + 24 * 3);
         assert_eq!(ReplayState::from_bytes(&bytes).unwrap(), state);
         for len in 0..bytes.len() {
             assert!(ReplayState::from_bytes(&bytes[..len]).is_err(), "truncated to {len}");
@@ -193,8 +240,8 @@ mod tests {
     }
 
     #[test]
-    fn a_state_file_must_have_its_magic_version_and_a_count_of_1_to_255() {
-        let good = ReplayState { created_at: 5, ids: vec![id(9)] }.to_bytes();
+    fn a_state_file_must_have_its_magic_version_a_count_of_1_to_255_and_no_entry_before_its_floor() {
+        let good = ReplayState { floor: 5, entries: vec![(5, id(9))] }.to_bytes();
         let mut bad = good.clone();
         bad[0] ^= 1;
         assert!(ReplayState::from_bytes(&bad).is_err());
@@ -205,52 +252,81 @@ mod tests {
         let mut empty = good[..15].to_vec();
         empty[5..7].copy_from_slice(&0u16.to_le_bytes());
         assert!(ReplayState::from_bytes(&empty).is_err());
-        // 256 IDs, well-formed otherwise.
+        // 256 entries, well-formed otherwise.
         let mut many = good[..15].to_vec();
         many[5..7].copy_from_slice(&256u16.to_le_bytes());
-        many.extend(std::iter::repeat_n(7u8, 256 * 16));
+        for _ in 0..256 {
+            many.extend_from_slice(&good[15..]);
+        }
         assert!(ReplayState::from_bytes(&many).is_err());
-        let full = ReplayState { created_at: 5, ids: (0..255).map(|n| id(n as u8)).collect() };
+        let full = ReplayState { floor: 5, entries: (0..255).map(|n| (5, id(n as u8))).collect() };
         assert_eq!(ReplayState::from_bytes(&full.to_bytes()).unwrap(), full);
         assert_eq!(full.to_bytes().len(), MAX_STATE_FILE_LEN);
+        // An entry older than the floor is nothing this library writes.
+        assert!(ReplayState::from_bytes(&ReplayState { floor: 6, entries: vec![(5, id(9))] }.to_bytes()).is_err());
     }
 
     #[test]
     fn the_replay_check_accepts_each_envelope_once_and_never_an_older_one() {
+        let now = 1_000;
         // Nothing accepted yet.
-        assert!(replay_check_passes(None, 100, &id(1)));
-        let first = state_after_accepting(None, 100, &id(1));
-        assert_eq!(first, ReplayState { created_at: 100, ids: vec![id(1)] });
+        let first = accept(None, 100, &id(1), now).unwrap();
+        assert_eq!(first, ReplayState { floor: 100, entries: vec![(100, id(1))] });
         // The same envelope again; an older one.
-        assert!(!replay_check_passes(Some(&first), 100, &id(1)));
-        assert!(!replay_check_passes(Some(&first), 99, &id(2)));
+        assert_eq!(accept(Some(&first), 100, &id(1), now), Err(Replay::AlreadyAccepted));
+        assert_eq!(accept(Some(&first), 99, &id(2), now), Err(Replay::BeforeTheFloor));
         // Another of the same second: accepted once, in either order.
-        assert!(replay_check_passes(Some(&first), 100, &id(2)));
-        let second = state_after_accepting(Some(&first), 100, &id(2));
-        assert_eq!(second.ids, vec![id(1), id(2)]);
-        assert!(!replay_check_passes(Some(&second), 100, &id(2)));
-        assert!(!replay_check_passes(Some(&second), 100, &id(1)));
-        // A newer one starts a new list, and the earlier second is closed.
-        assert!(replay_check_passes(Some(&second), 101, &id(1)));
-        let third = state_after_accepting(Some(&second), 101, &id(1));
-        assert_eq!(third, ReplayState { created_at: 101, ids: vec![id(1)] });
-        assert!(!replay_check_passes(Some(&third), 100, &id(3)));
+        let second = accept(Some(&first), 100, &id(2), now).unwrap();
+        assert_eq!(second.entries, vec![(100, id(1)), (100, id(2))]);
+        assert_eq!(accept(Some(&second), 100, &id(2), now), Err(Replay::AlreadyAccepted));
+        assert_eq!(accept(Some(&second), 100, &id(1), now), Err(Replay::AlreadyAccepted));
+        // A newer one raises the floor, and the earlier second is closed.
+        let third = accept(Some(&second), 101, &id(1 + 100), now).unwrap();
+        assert_eq!(third, ReplayState { floor: 101, entries: vec![(101, id(101))] });
+        assert_eq!(accept(Some(&third), 100, &id(3), now), Err(Replay::BeforeTheFloor));
+        // A remembered ID is refused whatever time the copy claims.
+        assert_eq!(accept(Some(&third), 500, &id(101), now), Err(Replay::AlreadyAccepted));
+    }
+
+    // R4 of the December 2026 review: a sender whose clock runs ahead.
+    #[test]
+    fn an_envelope_dated_ahead_of_the_clock_raises_the_floor_only_to_now() {
+        let now = 1_000;
+        // Sealed by a clock 300 seconds fast, accepted now.
+        let fast = accept(None, 1_300, &id(1), now).unwrap();
+        assert_eq!(fast, ReplayState { floor: 1_000, entries: vec![(1_300, id(1))] });
+        // An envelope sealed now by a correct clock is not shut out...
+        let honest = accept(Some(&fast), 1_000, &id(2), now).unwrap();
+        // ...nor one sealed a little later and delivered then.
+        let later = accept(Some(&honest), 1_010, &id(3), 1_012).unwrap();
+        assert_eq!(later, ReplayState { floor: 1_010, entries: vec![(1_300, id(1)), (1_010, id(3))] });
+        // The fast one is remembered for as long as the floor does not
+        // refuse it by itself: never accepted twice, at any time.
+        for at in [1_000, 1_299, 1_300, 1_301, 9_999] {
+            assert_eq!(accept(Some(&later), 1_300, &id(1), at), Err(Replay::AlreadyAccepted), "at {at}");
+        }
+        // Once the floor has passed it, it is forgotten -- and refused by the floor.
+        let past = accept(Some(&later), 1_400, &id(4), 1_401).unwrap();
+        assert_eq!(past, ReplayState { floor: 1_400, entries: vec![(1_400, id(4))] });
+        assert_eq!(accept(Some(&past), 1_300, &id(1), 1_402), Err(Replay::BeforeTheFloor));
+        // Anything sealed before the acceptance of the fast one stays shut
+        // out: no rollback to an envelope older than one accepted.
+        assert_eq!(accept(Some(&fast), 999, &id(5), now), Err(Replay::BeforeTheFloor));
     }
 
     #[test]
     fn the_256th_envelope_of_one_second_is_refused() {
-        let mut state = state_after_accepting(None, 7, &[0; 16]);
+        let mut state = accept(None, 7, &[0; 16], 100).unwrap();
         for n in 1..255u16 {
             let mut next = [0u8; 16];
             next[..2].copy_from_slice(&n.to_le_bytes());
-            assert!(replay_check_passes(Some(&state), 7, &next), "envelope {}", n + 1);
-            state = state_after_accepting(Some(&state), 7, &next);
+            state = accept(Some(&state), 7, &next, 100).unwrap_or_else(|e| panic!("envelope {}: {e:?}", n + 1));
         }
-        assert_eq!(state.ids.len(), 255);
+        assert_eq!(state.entries.len(), 255);
         let mut one_more = [0u8; 16];
         one_more[..2].copy_from_slice(&255u16.to_le_bytes());
-        assert!(!replay_check_passes(Some(&state), 7, &one_more));
+        assert_eq!(accept(Some(&state), 7, &one_more, 100), Err(Replay::Full));
         // The next second is open again.
-        assert!(replay_check_passes(Some(&state), 8, &one_more));
+        assert_eq!(accept(Some(&state), 8, &one_more, 100).unwrap().entries.len(), 1);
     }
 }

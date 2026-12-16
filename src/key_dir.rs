@@ -94,30 +94,10 @@ pub(crate) const LOCK_FILE_NAME: &str = ".lock";
 /// this is far longer than any honest wait.
 pub(crate) const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Who may take a key directory's lock, which decides how its lock file is
-/// opened.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LockFile {
-    /// Only [`key_owner`]: the file is opened for writing, created if this
-    /// is the first lock taken here, and kept at mode `0600` with no ACL.
-    /// `flock` needs no more than a descriptor opened for reading, and
-    /// every service using the directory's keys can open the directory
-    /// itself: locking that would let any one of them hold the lock for as
-    /// long as it liked.
-    #[cfg_attr(not(feature = "tpm2"), allow(dead_code))]
-    Private,
-    /// [`key_owner`] and the directory's group: the file is `0440`, with
-    /// the directory's group, and opened read-only, so a member of that
-    /// group can hold the lock. `create`: make it if it is missing (only
-    /// [`key_owner`] can); otherwise a missing file is "nothing here yet".
-    #[cfg_attr(not(feature = "delivery"), allow(dead_code))]
-    Shared { create: bool },
-}
-
-/// An exclusive `flock` on a key directory's lock file, held while its
-/// files are created, replaced or deleted, so each such operation is one
-/// step as far as every other process doing the same is concerned. Readers
-/// that only ever see whole files don't take it. Released when dropped (the
+/// An exclusive `flock` on a lock file, held while a directory's files are
+/// created, replaced or deleted, so each such operation is one step as far
+/// as every other process doing the same is concerned. Readers that only
+/// ever see whole files don't take it. Released when dropped (the
 /// descriptor closes). The wait is bounded: after `wait` it fails, saying
 /// so.
 #[derive(Debug)]
@@ -126,18 +106,30 @@ pub(crate) struct Lock {
 }
 
 impl Lock {
-    /// Takes the lock of `dir`, which [`checked`] returned. `Ok(None)` only
-    /// for `LockFile::Shared { create: false }` when there is no lock file.
-    pub(crate) fn acquire(kind: &Kind, dir: &Path, how: LockFile, wait: std::time::Duration) -> Result<Option<Lock>> {
+    /// Takes the lock of `dir`, which [`checked`] returned: on a file of
+    /// its own there, `.lock`, which only [`key_owner`] can open (mode
+    /// `0600`) -- not on the directory. `flock` needs no more than a
+    /// descriptor opened for reading, and every account that uses the
+    /// directory's keys can open the directory, and could open a
+    /// group-readable lock file: any one of them could then hold the lock
+    /// for as long as it liked, and its owner could neither create nor
+    /// retire a key.
+    pub(crate) fn acquire(kind: &Kind, dir: &Path, wait: std::time::Duration) -> Result<Lock> {
         let path = dir.join(LOCK_FILE_NAME);
-        let Some(file) = open_lock_file(kind, dir, &path, how)? else {
-            return Ok(None);
-        };
+        let file = open_lock_file(kind, &path)?;
+        Self::wait_for(file, &path, &format!("the {}'s lock", kind.noun), kind.lock_held_for, wait)
+    }
+
+    /// Takes the lock on `file`, an open lock file at `path`, waiting up to
+    /// `wait` for another holder. `what` names the lock at the start of the
+    /// timeout message ("the TPM key directory's lock"), and `held_for`
+    /// says what a process holding it is doing.
+    pub(crate) fn wait_for(file: std::fs::File, path: &Path, what: &str, held_for: &str, wait: std::time::Duration) -> Result<Lock> {
         let deadline = std::time::Instant::now() + wait;
         loop {
             // SAFETY: `file` is an open descriptor for the life of this call.
             if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-                return Ok(Some(Lock { _file: file }));
+                return Ok(Lock { _file: file });
             }
             let e = std::io::Error::last_os_error();
             match e.raw_os_error() {
@@ -147,12 +139,10 @@ impl Lock {
                 }
                 Some(libc::EWOULDBLOCK) => {
                     return Err(Error::Provider(format!(
-                        "the {}'s lock ({}) is still held after {} seconds, by another process {}; nothing was \
-                         changed. Run this again once that process has finished",
-                        kind.noun,
+                        "{what} ({}) is still held after {} seconds, by another process {held_for}; nothing was changed. \
+                         Run this again once that process has finished",
                         path.display(),
-                        wait.as_secs(),
-                        kind.lock_held_for
+                        wait.as_secs()
                     )));
                 }
                 _ => return Err(Error::Provider(format!("could not lock {}: {e}", path.display()))),
@@ -161,62 +151,31 @@ impl Lock {
     }
 }
 
-/// Opens a key directory's lock file. The directory is already known to be
-/// writable by nobody but [`key_owner`] (see [`checked`]), so whatever is
-/// at the name was put there by them; it is checked all the same, on the
-/// opened descriptor. A file this call creates, and a private one every
-/// time, is given its mode explicitly with no ACL -- a default ACL on the
+/// Opens a key directory's lock file, creating it if this is the first
+/// lock taken there. The directory is already known to be writable by
+/// nobody but [`key_owner`] (see [`checked`]), so whatever is at the name
+/// was put there by them; it is checked all the same, on the opened
+/// descriptor, and given mode `0600` with no ACL -- a default ACL on the
 /// directory would otherwise let whoever it names open the file, and so
 /// hold the lock.
-fn open_lock_file(kind: &Kind, dir: &Path, path: &Path, how: LockFile) -> Result<Option<std::fs::File>> {
+fn open_lock_file(kind: &Kind, path: &Path) -> Result<std::fs::File> {
     let fail = |why: String| Error::Provider(format!("{} lock file {}: {why}", kind.noun, path.display()));
-    // O_NOFOLLOW: never through a symlink. O_NONBLOCK: a FIFO at the name
-    // can't hang the open; the regular-file check then refuses it.
-    let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC;
-    let (file, created) = match how {
-        LockFile::Private => {
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true) // `create` needs it; nothing is ever written
-                .create(true)
-                .mode(0o600)
-                .custom_flags(flags)
-                .open(path)
-                .map_err(|e| {
-                    fail(format!(
-                        "could not be opened ({e}). Only the account that may create {} here can take the lock: root, \
-                         under the production security model",
-                        kind.keys
-                    ))
-                })?;
-            (file, false)
-        }
-        LockFile::Shared { create } => match std::fs::OpenOptions::new().read(true).custom_flags(flags).open(path) {
-            Ok(file) => (file, false),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !create => return Ok(None),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                // O_EXCL, then opened again read-only: a file created
-                // 0440 can't be opened for writing a second time by a
-                // non-root owner, and nothing is ever written to it.
-                match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o400).custom_flags(flags).open(path) {
-                    Ok(_) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {} // another setup call made it first
-                    Err(e) => return Err(fail(format!("could not be created ({e})"))),
-                }
-                let file = std::fs::OpenOptions::new()
-                    .read(true)
-                    .custom_flags(flags)
-                    .open(path)
-                    .map_err(|e| fail(format!("could not be opened ({e})")))?;
-                (file, true)
-            }
-            Err(e) => {
-                return Err(fail(format!(
-                    "could not be opened ({e}). Only root and the directory's group can take the lock"
-                )))
-            }
-        },
-    };
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true) // `create` needs it; nothing is ever written
+        .create(true)
+        .mode(0o600)
+        // O_NOFOLLOW: never through a symlink. O_NONBLOCK: a FIFO at the
+        // name can't hang the open; the regular-file check then refuses it.
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|e| {
+            fail(format!(
+                "could not be opened ({e}). Only the account that may create {} here can take the lock: root, under the \
+                 production security model",
+                kind.keys
+            ))
+        })?;
     let meta = file.metadata().map_err(|e| fail(e.to_string()))?;
     if !meta.file_type().is_file() {
         return Err(fail("is not a regular file".into()));
@@ -224,27 +183,10 @@ fn open_lock_file(kind: &Kind, dir: &Path, path: &Path, how: LockFile) -> Result
     if !key_owner()?.trusts_owner(meta.uid()) {
         return Err(fail(format!("is owned by uid {}, which may not create {} here", meta.uid(), kind.keys)));
     }
-    match how {
-        LockFile::Private => {
-            crate::secure_file::strip_acl(&file).map_err(|e| fail(format!("could not remove its ACL: {e}")))?;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))
-                .map_err(|e| fail(format!("could not set its mode to 0600: {e}")))?;
-        }
-        LockFile::Shared { .. } if created => {
-            crate::secure_file::strip_acl(&file).map_err(|e| fail(format!("could not remove its ACL: {e}")))?;
-            let mode = if running_as_root() {
-                let dir_gid = std::fs::metadata(dir).map_err(|e| fail(format!("its directory: {e}")))?.gid();
-                std::os::unix::fs::fchown(&file, None, Some(dir_gid)).map_err(|e| fail(format!("could not set its group: {e}")))?;
-                0o440
-            } else {
-                0o400
-            };
-            file.set_permissions(std::fs::Permissions::from_mode(mode))
-                .map_err(|e| fail(format!("could not set its mode to {mode:04o}: {e}")))?;
-        }
-        LockFile::Shared { .. } => {}
-    }
-    Ok(Some(file))
+    crate::secure_file::strip_acl(&file).map_err(|e| fail(format!("could not remove its ACL: {e}")))?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| fail(format!("could not set its mode to 0600: {e}")))?;
+    Ok(file)
 }
 
 /// Who besides its owner may read a file root writes into a key directory.

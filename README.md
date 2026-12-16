@@ -374,13 +374,25 @@ outcome. If it can't be locked the call fails with
 `MEMORY_PROTECTION_FAILED`: there is no unlocked mode here. `delivery-key
 create` and `rotate` hold a new seed in the same kind of mapping.
 
-These are the copies made outside that mapping:
+The RustCrypto crates the delivery uses pass secrets through their own
+stack frames: `ml-kem` takes the seed and returns the shared secret by
+value, and `hmac` keeps key-dependent blocks in local variables. So every
+call that hands one of them a seed, a shared secret, `K`, a DEK or a
+signing key -- on the host and in `seal-dek` and `signer-key create` alike
+-- runs on a stack of the library's own: a second mapping made for the
+call, excluded from core dumps, wiped on fork, between guard pages, locked
+when `RLIMIT_MEMLOCK` allows (always, where the whole process is locked),
+and wiped and unmapped as soon as the call returns. The caller's stack
+never holds them. If that stack can't be made the call fails with
+`MEMORY_PROTECTION_FAILED`.
+
+These are the copies made outside the first mapping:
 
 | Step | Library | What it holds | For how long | Wiped? |
 |---|---|---|---|---|
 | Decapsulation | RustCrypto `ml-kem` | the expanded ML-KEM-1024 decapsulation key, which the crate builds on the heap | the decapsulation | Yes: its `zeroize` feature wipes it when dropped, at once |
-| Decapsulation | RustCrypto `ml-kem` | the copy of the seed passed by value into its key derivation, and the shared secret it returns by value | the call | Yes: this library wipes each as soon as the call returns |
-| Deriving `K` | RustCrypto `hmac` | the HMAC pad blocks derived from the shared secret, on the stack | the KDF call | No: `hmac` 0.13 has no zeroize support (the SHA-256 states keyed with them are wiped by `sha2`) |
+| Decapsulation | RustCrypto `ml-kem` | the copies of the seed and of the shared secret it passes by value through its stack frames | the call | Yes: they are on the library's own stack, wiped and unmapped when the call returns |
+| Deriving `K` | RustCrypto `hmac` | the HMAC pad blocks derived from the shared secret, on the stack | the KDF call | Yes, here: `hmac` 0.13 has no zeroize support, but the call runs on the library's own stack, wiped when it returns (the SHA-256 states keyed with them are wiped by `sha2`) |
 | Decrypting the DEK | RustCrypto `aes-gcm` | the AES-256-GCM key schedule built from `K` | the decryption | Yes: its `zeroize` feature wipes it when the cipher is dropped |
 | Wrapping the DEK | as for every wrap | the existing wrap code runs unchanged, and makes the copies every wrap makes (the rows above) | the wrap | as above |
 
@@ -1587,7 +1599,9 @@ can create a delivery key or open an envelope.
 # 1. As root, once the service has a KEK: make its delivery key. Writes the
 #    public key (1568 raw bytes, mode 0644) and prints only the key's
 #    fingerprint on stdout. Run again, it makes nothing and returns the same
-#    key: that is how to read the public key again.
+#    key. To read the public key again later, without root or the KEK:
+#      hkdfguard delivery-key show -sn com.company.orders --public-key-out orders.ek
+#    (or --stdout, for base64 on stdout; --previous for the key before a rotation).
 sudo hkdfguard delivery-key create --service-name com.company.orders \
     --public-key-out orders.ek
 

@@ -8,7 +8,7 @@ use super::format::{self, Envelope, DEK_LEN, EK_LEN, ENVELOPE_ID_LEN, FINGERPRIN
 use super::seal::{self, DELIVERY_SEED_LEN, KEY_LEN};
 use crate::admin::AdminError;
 use crate::error::{status, Error};
-use crate::key_dir::{self, LockFile, Publish, Readers, WriteError};
+use crate::key_dir::{self, Publish, Readers, WriteError};
 use crate::secure_file::PrincipalTrust;
 use crate::secure_pages::{Options, SecurePages};
 use crate::{audit, crypto, policy, provider, security_model};
@@ -33,7 +33,7 @@ const DELIVERY_DIR: key_dir::Kind = key_dir::Kind {
     noun: "delivery directory",
     keys: "delivery keys",
     how_to_create,
-    lock_held_for: "creating, rotating or retiring a delivery key, or delivering an envelope",
+    lock_held_for: "creating, rotating or retiring a delivery key",
 };
 
 fn how_to_create(dir: &Path) -> String {
@@ -58,6 +58,11 @@ fn previous_key_file_name(service: &str) -> String {
 
 fn state_file_name(service: &str) -> String {
     format!("{service}.state")
+}
+
+/// The lock deliveries to `service` take, beside its replay state.
+fn service_lock_file_name(service: &str) -> String {
+    format!("{service}.lock")
 }
 
 /// The delivery directory the policy names, resolved and checked: it must
@@ -190,6 +195,72 @@ fn read_state(state_dir: &Path, service: &str, trust: &dyn PrincipalTrust) -> Re
     ReplayState::from_bytes(&bytes)
         .map(Some)
         .map_err(|why| refusal(status::FILE_MALFORMED, format!("replay state file {} is not one this library wrote: {why}", path.display())))
+}
+
+/// Takes `service`'s delivery lock: an exclusive `flock` on
+/// `state/<service>.lock`, held from before the replay check until the
+/// envelope is recorded or the attempt abandoned, so that of two
+/// deliveries of one envelope exactly one succeeds.
+///
+/// It lives in the state directory, which deployers write, and not in the
+/// delivery directory beside root's own lock: whoever delivers envelopes
+/// must be able to take it, and so could hold it for as long as they
+/// liked. Held, it stalls deliveries to this one service -- which a
+/// deployer can refuse to make in any case -- and nothing of root's:
+/// creating, rotating and retiring delivery keys, and retiring a KEK, take
+/// only root's lock (the December 2026 review's R5).
+///
+/// The file is created by the first delivery to the service, mode `0640`
+/// with the state directory's group, and only ever opened read-only: its
+/// contents mean nothing.
+fn service_lock(state_dir: &Path, service: &str, trust: &dyn PrincipalTrust) -> Result<key_dir::Lock, AdminError> {
+    let path = state_dir.join(service_lock_file_name(service));
+    let fail = |status: i32, why: String| refusal(status, format!("delivery lock file {}: {why}", path.display()));
+    // Never through a symlink; a FIFO can't hang the open.
+    let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC;
+    let open = || std::fs::OpenOptions::new().read(true).custom_flags(flags).open(&path);
+    let file = match open() {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let created = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(flags).open(&path);
+            match created {
+                Ok(new) => {
+                    let prepared = (|| -> std::io::Result<()> {
+                        crate::secure_file::strip_acl(&new)?;
+                        if key_dir::running_as_root() {
+                            std::os::unix::fs::fchown(&new, None, Some(std::fs::metadata(state_dir)?.gid()))?;
+                        }
+                        new.set_permissions(std::fs::Permissions::from_mode(0o640))
+                    })();
+                    if let Err(e) = prepared {
+                        let _ = std::fs::remove_file(&path);
+                        return Err(fail(status::PROVIDER_ERROR, format!("could not be created ({e})")));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {} // another delivery made it first
+                Err(e) => {
+                    return Err(fail(
+                        status::PROVIDER_ERROR,
+                        format!("could not be created ({e}). Whoever delivers an envelope must be able to write the state directory"),
+                    ))
+                }
+            }
+            open().map_err(|e| fail(status::PROVIDER_ERROR, format!("could not be opened ({e})")))?
+        }
+        Err(e) if e.raw_os_error() == Some(libc::EACCES) => {
+            return Err(fail(status::FILE_ACCESS_DENIED, format!("can't be read by this account ({e})")))
+        }
+        Err(e) => return Err(fail(status::FILE_UNTRUSTED, format!("can't be trusted: {e}"))),
+    };
+    let meta = file.metadata().map_err(|e| fail(status::FILE_UNTRUSTED, e.to_string()))?;
+    crate::secure_file::check_metadata_trusting(&meta, trust).map_err(|e| fail(status::FILE_UNTRUSTED, format!("can't be trusted: {e}")))?;
+    Ok(key_dir::Lock::wait_for(
+        file,
+        &path,
+        &format!("the delivery lock of service \"{service}\""),
+        "delivering an envelope to it",
+        key_dir::LOCK_WAIT,
+    )?)
 }
 
 /// Replaces `service`'s replay state: a temporary file, `fsync`, `rename`,
@@ -343,7 +414,13 @@ fn generate(service: &str) -> Result<DeliveryKeyFile, AdminError> {
     let mut mapping = SecretMapping::new()?;
     let secrets = mapping.secrets();
     getrandom::fill(&mut secrets.seed).map_err(|_| Error::Crypto("the OS random number generator failed"))?;
-    let ek = Box::new(seal::delivery_ek_from_seed(&secrets.seed));
+    // On a stack of its own, wiped when the call returns: `ml-kem` copies
+    // the seed through its frames (see `wiped_stack`).
+    let ek = super::wiped_stack::run(|| Box::new(seal::delivery_ek_from_seed(&secrets.seed)));
+    if ek.is_err() {
+        secrets.seed.zeroize();
+    }
+    let ek = ek?;
     let wrapped = crypto::wrap_delivery_seed(service, &secrets.seed);
     secrets.seed.zeroize();
     Ok(DeliveryKeyFile { created_at: now(), ek, wrapped_seed: wrapped? })
@@ -362,8 +439,9 @@ fn begin_setup(service: &str) -> Result<(PathBuf, key_dir::Lock, provider::Provi
     let kek_fingerprint = crypto::kek_fingerprint(&*handle)?;
     drop(handle);
     let dir = checked_dir(&settings.key_dir)?;
-    let lock = key_dir::Lock::acquire(&DELIVERY_DIR, &dir, LockFile::Shared { create: true }, key_dir::LOCK_WAIT)?
-        .ok_or_else(|| refusal(status::PROVIDER_ERROR, "the delivery directory's lock file could not be created"))?;
+    // The key-management lock: root's alone (`.lock`, mode 0600), so no
+    // account that merely delivers envelopes can hold it against root.
+    let lock = key_dir::Lock::acquire(&DELIVERY_DIR, &dir, key_dir::LOCK_WAIT)?;
     Ok((dir, lock, provider.provider_type(), kek_fingerprint))
 }
 
@@ -407,6 +485,37 @@ fn create_locked(service: &str) -> Result<(DeliveryKey, provider::ProviderType, 
     let new = generate(service)?;
     write_key_file(&dir, service, &new, Publish::New)?;
     Ok((DeliveryKey { created: true, ..DeliveryKey::from(&new) }, provider, kek_fingerprint))
+}
+
+/// `delivery-key show`: the service's current delivery key, or with
+/// `previous` the one a rotation kept, as its file holds it. Reads the
+/// policy (for the directory) and the one key file, and nothing else: no
+/// provider, no KEK, no lock -- a key file only ever appears whole -- and
+/// nothing is created or changed. Whoever can read the file may ask: root,
+/// and the delivery directory's group. Not a setup call, and not audited:
+/// the encapsulation key is public.
+///
+/// The seed is not unwrapped, so that it derives this key is not checked
+/// here; a delivery is where a mismatch is found (`FILE_MALFORMED`).
+pub(crate) fn show_delivery_key(service: &str, previous: bool) -> Result<DeliveryKey, AdminError> {
+    let _policy = policy::snapshot_for_call();
+    let settings = policy::delivery_settings()?;
+    let dir = checked_dir(&settings.key_dir)?;
+    let name = if previous { previous_key_file_name(service) } else { key_file_name(service) };
+    match read_key_file(&dir, &name)? {
+        Some(file) => Ok(DeliveryKey::from(&file)),
+        None if previous => Err(refusal(
+            status::DELIVERY_KEY_NOT_FOUND,
+            format!("service \"{service}\" has no previous delivery key on this host: none has been rotated out, or it was retired"),
+        )),
+        None => Err(refusal(
+            status::DELIVERY_KEY_NOT_FOUND,
+            format!(
+                "service \"{service}\" has no delivery key on this host; create one as root (delivery-key create \
+                 --service-name {service} --public-key-out <path>)"
+            ),
+        )),
+    }
 }
 
 pub(crate) fn create_delivery_key(service: &str) -> Result<DeliveryKey, AdminError> {
@@ -550,17 +659,16 @@ pub(crate) fn remove_service_files(service: &str) -> Vec<String> {
         Ok(dir) => dir,
         Err(e) => return vec![e.message],
     };
-    // Held so no delivery is half-way through using the files. With no
-    // lock file, no delivery key was ever created here.
-    let _lock = match key_dir::Lock::acquire(&DELIVERY_DIR, &dir, LockFile::Shared { create: false }, key_dir::LOCK_WAIT) {
-        Ok(lock) => lock,
-        Err(e) => return vec![e.to_string()],
-    };
+    // No lock is needed to remove them: a delivery that is half-way
+    // through has read what it needs or fails at the KEK, which is gone,
+    // and taking a lock a deployer may hold would let one stall a KEK's
+    // retirement.
     let state_dir = dir.join(STATE_DIR_NAME);
     for (folder, name) in [
         (&dir, key_file_name(service)),
         (&dir, previous_key_file_name(service)),
         (&state_dir, state_file_name(service)),
+        (&state_dir, service_lock_file_name(service)),
     ] {
         let path = folder.join(name);
         match std::fs::remove_file(&path) {
@@ -674,23 +782,51 @@ pub(crate) fn check_public(envelope: &Envelope<'_>, a: &Acceptance<'_>) -> Resul
     Ok(())
 }
 
-/// Step 7: not accepted before, and not older than one that was.
-pub(crate) fn check_replay(envelope: &Envelope<'_>, state: Option<&ReplayState>) -> Result<(), AdminError> {
-    if files::replay_check_passes(state, envelope.created_at(), envelope.envelope_id()) {
-        return Ok(());
+/// Step 7: not accepted before, and not created before the floor that the
+/// envelopes accepted so far have set (§5.3). `now` is the host's clock,
+/// and `clock_skew_seconds` the policy's S. `Ok` is the state to record
+/// once the key file is written.
+///
+/// A state whose floor is ahead of the clock by more than S is not one
+/// this library wrote on this host: a floor is never later than the clock
+/// was when it was set. Someone who may write the state directory planted
+/// it, or the clock has been set back. It is refused as it stands
+/// (`FILE_MALFORMED`), saying so, never obeyed and never ignored: obeyed,
+/// it would refuse every envelope for as long as it claims (the December
+/// 2026 review's R3); ignored, anyone who could plant it could replay.
+pub(crate) fn check_replay(
+    envelope: &Envelope<'_>,
+    state: Option<&ReplayState>,
+    now: u64,
+    clock_skew_seconds: u64,
+) -> Result<ReplayState, AdminError> {
+    if let Some(state) = state {
+        if state.floor > now.saturating_add(clock_skew_seconds) {
+            return Err(refusal(
+                status::FILE_MALFORMED,
+                format!(
+                    "this service's replay state says no envelope created before {} may be accepted, and this host's clock \
+                     is {now}: the state was not written by a delivery on this host, or the clock has been set back. \
+                     Nothing was accepted. Check the clock; if it is right, have root delete the state file -- envelopes \
+                     that have not yet expired can then be delivered again, once",
+                    state.floor
+                ),
+            ));
+        }
     }
-    let state = state.expect("with no state every envelope passes");
-    let why = if state.ids.contains(envelope.envelope_id()) && state.created_at == envelope.created_at() {
-        "it has already been accepted".to_string()
-    } else if envelope.created_at() < state.created_at {
-        format!(
-            "it was created at {}, before the last envelope accepted for this service ({}); envelopes are delivered in \
-             the order they were sealed",
+    let why = match files::accept(state, envelope.created_at(), envelope.envelope_id(), now) {
+        Ok(next) => return Ok(next),
+        Err(files::Replay::AlreadyAccepted) => "it has already been accepted".to_string(),
+        Err(files::Replay::BeforeTheFloor) => format!(
+            "it was created at {}, before an envelope already accepted for this service (no envelope created before {} \
+             is accepted any more); envelopes are delivered in the order they were sealed",
             envelope.created_at(),
-            state.created_at
-        )
-    } else {
-        format!("{} envelopes created in the same second have already been accepted, the most remembered", files::MAX_STATE_IDS)
+            state.map(|s| s.floor).unwrap_or_default()
+        ),
+        Err(files::Replay::Full) => format!(
+            "{} envelopes created at or after that time are already remembered for this service, the most a host keeps",
+            files::MAX_STATE_ENTRIES
+        ),
     };
     Err(refusal(status::ENVELOPE_REPLAYED, format!("envelope {} was refused as a replay: {why}", hex(envelope.envelope_id()))))
 }
@@ -841,34 +977,42 @@ fn wrap_from_envelope_inner(
     // 2. Service.
     check_service(&envelope, service)?;
 
-    // 3. Delivery key: the lock, then the service's key files. No lock
-    // file means no delivery key was ever created in this directory.
+    // 3. Delivery key: the service's delivery lock, then its key files.
     let dir = checked_dir(&settings.key_dir)?;
-    let no_key = || {
-        refusal(
+    let trust = security_model::Trust::current()?;
+    let state_dir = checked_state_dir(&dir, &trust)?;
+    let lock = service_lock(&state_dir, service, &trust)?;
+    // Read without root's key-management lock, which a delivery cannot
+    // take: each file only ever appears whole, but a rotation that lands
+    // between the two reads shows the old key twice and the new one not at
+    // all. So when the envelope's key is not among those read, they are
+    // read once more before it is refused.
+    let read_keys = || -> Result<Vec<DeliveryKeyFile>, AdminError> {
+        let current = read_key_file(&dir, &key_file_name(service))?;
+        let previous = read_key_file(&dir, &previous_key_file_name(service))?;
+        Ok(current.into_iter().chain(previous).collect())
+    };
+    let mut keys = read_keys()?;
+    if !keys.iter().any(|key| key.id() == *envelope.delivery_key_id()) {
+        keys = read_keys()?;
+    }
+    if keys.is_empty() {
+        return Err(refusal(
             status::DELIVERY_KEY_NOT_FOUND,
             format!(
                 "service \"{service}\" has no delivery key on this host; create one as root (delivery-key create \
                  --service-name {service} --public-key-out <path>) and seal the envelope to it"
             ),
-        )
-    };
-    let lock = key_dir::Lock::acquire(&DELIVERY_DIR, &dir, LockFile::Shared { create: false }, key_dir::LOCK_WAIT)?.ok_or_else(no_key)?;
-    let current = read_key_file(&dir, &key_file_name(service))?;
-    let previous = read_key_file(&dir, &previous_key_file_name(service))?;
-    let keys: Vec<DeliveryKeyFile> = current.into_iter().chain(previous).collect();
-    if keys.is_empty() {
-        return Err(no_key());
+        ));
     }
     let ids: Vec<[u8; FINGERPRINT_LEN]> = keys.iter().map(DeliveryKeyFile::id).collect();
-
-    // 3 (the ID), 4, 5, 6.
+    let now = now();
     check_public(
         &envelope,
         &Acceptance {
             delivery_key_ids: &ids,
             pinned_signers: settings.pinned_signers(service),
-            now: now(),
+            now,
             max_lifetime_seconds: settings.max_envelope_lifetime_seconds,
             clock_skew_seconds: settings.clock_skew_seconds,
         },
@@ -876,11 +1020,8 @@ fn wrap_from_envelope_inner(
     let key_file = &keys[ids.iter().position(|id| id == envelope.delivery_key_id()).expect("check_public found it")];
 
     // 7. Replay.
-    let trust = security_model::Trust::current()?;
-    let state_dir = checked_state_dir(&dir, &trust)?;
     let state = read_state(&state_dir, service, &trust)?;
-    check_replay(&envelope, state.as_ref())?;
-    let next_state = files::state_after_accepting(state.as_ref(), envelope.created_at(), envelope.envelope_id());
+    let next_state = check_replay(&envelope, state.as_ref(), now, settings.clock_skew_seconds)?;
 
     // 8. Only now: the seed, the shared secret, K and the DEK, each in the
     // protected mapping and each wiped as soon as it has been used.
@@ -889,26 +1030,45 @@ fn wrap_from_envelope_inner(
     crypto::unwrap_delivery_seed_into(service, &key_file.wrapped_seed, &mut secrets.prf_out, &mut secrets.seed)?;
     secrets.prf_out.zeroize();
     crate::reveal_probe::record(secrets.seed.as_ptr(), secrets.seed.len(), "delivery key seed");
-    let decapsulated = seal::decapsulate(&secrets.seed, &key_file.ek, envelope.kem_ciphertext(), &mut secrets.shared_secret);
-    secrets.seed.zeroize();
-    decapsulated.map_err(|_| {
-        refusal(
-            status::FILE_MALFORMED,
-            "this service's delivery key file holds a seed that does not derive the encapsulation key beside it; \
-             nothing was decapsulated. Restore the file from backup, or rotate the delivery key",
-        )
-    })?;
-    seal::derive_key(&secrets.shared_secret, envelope.header(), &mut secrets.key);
-    secrets.shared_secret.zeroize();
-    let opened = seal::decrypt_dek(&secrets.key, &envelope, &mut secrets.dek);
-    secrets.key.zeroize();
-    opened.map_err(|()| {
-        refusal(
-            status::ENVELOPE_AUTH_FAILED,
-            "the envelope's DEK failed authentication after decapsulation: its ciphertext is damaged, or it was sealed \
-             with another key than the one it names",
-        )
-    })?;
+    // Decapsulation, the key derivation and the decryption run on a stack
+    // of their own, wiped when they return: `ml-kem`, `hmac` and `aes-gcm`
+    // pass the seed, the shared secret and K through their frames (see
+    // `wiped_stack`). What they produce lands in the mapping.
+    enum Opened {
+        Dek,
+        SeedDoesNotMatch,
+        AuthFailed,
+    }
+    let opened = super::wiped_stack::run(|| {
+        let decapsulated = seal::decapsulate(&secrets.seed, &key_file.ek, envelope.kem_ciphertext(), &mut secrets.shared_secret);
+        secrets.seed.zeroize();
+        if decapsulated.is_err() {
+            return Opened::SeedDoesNotMatch;
+        }
+        seal::derive_key(&secrets.shared_secret, envelope.header(), &mut secrets.key);
+        secrets.shared_secret.zeroize();
+        let decrypted = seal::decrypt_dek(&secrets.key, &envelope, &mut secrets.dek);
+        secrets.key.zeroize();
+        if decrypted.is_ok() { Opened::Dek } else { Opened::AuthFailed }
+    });
+    match opened {
+        Ok(Opened::Dek) => {}
+        Ok(Opened::SeedDoesNotMatch) => {
+            return Err(refusal(
+                status::FILE_MALFORMED,
+                "this service's delivery key file holds a seed that does not derive the encapsulation key beside it; \
+                 nothing was decapsulated. Restore the file from backup, or rotate the delivery key",
+            ))
+        }
+        Ok(Opened::AuthFailed) => {
+            return Err(refusal(
+                status::ENVELOPE_AUTH_FAILED,
+                "the envelope's DEK failed authentication after decapsulation: its ciphertext is damaged, or it was sealed \
+                 with another key than the one it names",
+            ))
+        }
+        Err(e) => return Err(e), // the mapping, and whatever it holds, is wiped as it drops
+    }
 
     // 9. Wrap, exactly as a plaintext DEK is wrapped.
     let wrapped = crypto::wrap(service, &secrets.dek);

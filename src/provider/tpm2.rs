@@ -477,7 +477,7 @@ use crate::key_dir::LOCK_WAIT;
 ///
 /// The lock is on a file of its own in the key directory, `.lock`, which
 /// only [`key_owner`] can open (mode `0600`) -- not on the directory: see
-/// [`crate::key_dir::LockFile::Private`]. Nor does the wait go on for ever:
+/// [`crate::key_dir::Lock::acquire`]. Nor does the wait go on for ever:
 /// after [`LOCK_WAIT`] it fails, saying so.
 struct KeyDirLock {
     _lock: crate::key_dir::Lock,
@@ -490,9 +490,7 @@ impl KeyDirLock {
 
     fn acquire_within(wait: std::time::Duration) -> Result<KeyDirLock> {
         let dir = checked_key_dir()?;
-        let lock = crate::key_dir::Lock::acquire(&TPM_KEY_DIR, &dir, crate::key_dir::LockFile::Private, wait)?
-            .ok_or_else(|| Error::Provider("the TPM key directory's lock file could not be created".into()))?;
-        Ok(KeyDirLock { _lock: lock })
+        Ok(KeyDirLock { _lock: crate::key_dir::Lock::acquire(&TPM_KEY_DIR, &dir, wait)? })
     }
 }
 

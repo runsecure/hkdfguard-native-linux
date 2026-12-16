@@ -10,7 +10,8 @@ hkdfguard (0.9.4-1) trixie; urgency=medium
     unchanged, and is refused only for the services a policy opts in with
     delivery.require_signed_delivery.
   * New commands: delivery-key create|rotate|retire (host, root),
-    delivery-signer fingerprint, and for the pipeline signer-key create,
+    delivery-key show (reads the public key again; no root, KEK or
+    provider), delivery-signer fingerprint, and for the pipeline signer-key create,
     seal-dek and attach-signature, which need no policy, provider or KEK.
   * New policy table [delivery]: key_dir, max_envelope_lifetime_seconds,
     clock_skew_seconds, require_signed_delivery and pinned_signers. A
@@ -23,6 +24,10 @@ hkdfguard (0.9.4-1) trixie; urgency=medium
   * New reason codes -128 to -138, for the CLI's messages and audit
     records. No C function returns them: the C ABI and the symbols file
     are unchanged.
+  * Key operations of envelope delivery (ML-KEM, ML-DSA, the key
+    derivation and the DEK's encryption) run on a stack of the library's
+    own, wiped and unmapped when they return, so that no seed, shared
+    secret or key is left in the caller's dead stack frames.
   * New dependencies, each pinned to an exact version: RustCrypto ml-kem
     0.3.8 and ml-dsa 0.1.3, held to NIST's ACVP known-answer vectors by the
     test suite.

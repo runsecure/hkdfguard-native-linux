@@ -35,7 +35,11 @@ pub(crate) mod host;
 #[cfg(feature = "delivery")]
 pub(crate) mod seal;
 #[cfg(all(test, feature = "delivery"))]
+mod review;
+#[cfg(all(test, feature = "delivery"))]
 mod tests;
+#[cfg(feature = "delivery")]
+pub(crate) mod wiped_stack;
 
 /// An ML-KEM-1024 encapsulation key: a delivery key's public half.
 pub const ENCAPSULATION_KEY_LEN: usize = 1568;
@@ -158,6 +162,24 @@ pub fn create_delivery_key(service: &str) -> Result<DeliveryKey, AdminError> {
     #[cfg(not(feature = "delivery"))]
     {
         let _ = service;
+        Err(unsupported())
+    }
+}
+
+/// `delivery-key show`: the service's current delivery key -- with
+/// `previous`, the one a rotation kept -- read from its file. Read-only:
+/// no provider or KEK is reached, nothing is created, and the caller need
+/// only be able to read the delivery directory (root, or its group).
+/// `DELIVERY_KEY_NOT_FOUND` when the service has no such key.
+pub fn show_delivery_key(service: &str, previous: bool) -> Result<DeliveryKey, AdminError> {
+    let service = normalized_service(service)?;
+    #[cfg(feature = "delivery")]
+    {
+        host::show_delivery_key(&service, previous).map(DeliveryKey::from)
+    }
+    #[cfg(not(feature = "delivery"))]
+    {
+        let _ = (service, previous);
         Err(unsupported())
     }
 }
@@ -356,7 +378,7 @@ pub fn seal_dek(request: &SealRequest<'_>) -> Result<SealedDek, AdminError> {
             ));
         }
         let signer_pubkey: Box<[u8; SIGNER_PUBLIC_KEY_LEN]> = match request.signer {
-            SealSigner::Key(seed) => Box::new(seal::signer_public_from_seed(seed)),
+            SealSigner::Key(seed) => wiped_stack::run(|| Box::new(seal::signer_public_from_seed(seed)))?,
             SealSigner::External(file) => Box::new(*seal::signer_public_key(file).map_err(|why| {
                 refusal(status::INVALID_ARGUMENT, format!("the signer's public key can't be used: {why}"))
             })?),
@@ -375,7 +397,10 @@ pub fn seal_dek(request: &SealRequest<'_>) -> Result<SealedDek, AdminError> {
             .map_err(|_| refusal(status::INTERNAL_ERROR, "this machine's clock is set before 1970"))?;
         let expires_at = created_at + request.lifetime_seconds;
 
-        let unsigned = seal::seal_unsigned(&seal::SealInputs {
+        // On a stack of its own, wiped when the call returns: the shared
+        // secret and K pass through the crates' frames (see `wiped_stack`).
+        let unsigned = wiped_stack::run(|| {
+            seal::seal_unsigned(&seal::SealInputs {
             service: &service,
             ek,
             signer_pubkey: &signer_pubkey,
@@ -386,15 +411,16 @@ pub fn seal_dek(request: &SealRequest<'_>) -> Result<SealedDek, AdminError> {
             nonce: &nonce,
             dek: request.dek,
         })
+        })?
         .map_err(|why| refusal(status::CRYPTO_ERROR, why))?;
         let message = format::message(&unsigned);
         match request.signer {
             SealSigner::Key(seed) => {
                 let mut rnd = Zeroizing::new([0u8; 32]);
                 getrandom::fill(&mut rnd[..]).map_err(rng_failed)?;
-                let signature = seal::sign(seed, &message, &rnd);
+                let signature = wiped_stack::run(|| Box::new(seal::sign(seed, &message, &rnd)))?;
                 let mut envelope = unsigned;
-                envelope.extend_from_slice(&signature);
+                envelope.extend_from_slice(&signature[..]);
                 Ok(SealedDek { envelope, signing_input: None, envelope_id, created_at, expires_at })
             }
             SealSigner::External(_) => {
@@ -456,7 +482,7 @@ pub fn generate_signer_key(seed: &mut [u8; SIGNER_SEED_LEN]) -> Result<Box<[u8; 
     #[cfg(feature = "delivery")]
     {
         getrandom::fill(seed).map_err(|_| refusal(status::CRYPTO_ERROR, "the OS random number generator failed"))?;
-        Ok(Box::new(seal::signer_public_from_seed(seed)))
+        wiped_stack::run(|| Box::new(seal::signer_public_from_seed(seed)))
     }
     #[cfg(not(feature = "delivery"))]
     {

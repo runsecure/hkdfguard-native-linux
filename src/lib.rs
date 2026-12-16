@@ -50,7 +50,7 @@ pub mod admin {
     /// reachable from Rust only: the C ABI has none of it.
     pub use delivery::{
         attach_signature, create_delivery_key, generate_signer_key, refuse_plaintext_delivery, retire_delivery_key,
-        rotate_delivery_key, seal_dek, signer_fingerprint, wrap_from_envelope, DeliveryKey, PendingDelivery, SealRequest,
+        rotate_delivery_key, seal_dek, show_delivery_key, signer_fingerprint, wrap_from_envelope, DeliveryKey, PendingDelivery, SealRequest,
         SealSigner, SealedDek, ENCAPSULATION_KEY_LEN, ENVELOPE_ID_LEN, MAX_ENVELOPE_LEN, MAX_LIFETIME_SECONDS,
         MAX_UNSIGNED_ENVELOPE_LEN, MIN_LIFETIME_SECONDS, MU_LEN, SIGNATURE_LEN, SIGNER_PUBLIC_KEY_DER_LEN,
         SIGNER_PUBLIC_KEY_LEN, SIGNER_SEED_LEN,
@@ -4087,7 +4087,9 @@ pub mod fuzz_support {
         )
         .map_err(|e| e.status)?;
         let state = state.and_then(|bytes| crate::delivery::files::ReplayState::from_bytes(bytes).ok());
-        host::check_replay(&envelope, state.as_ref()).map_err(|e| e.status)
+        host::check_replay(&envelope, state.as_ref(), envelope_host::NOW, envelope_host::CLOCK_SKEW_SECONDS)
+            .map(|_| ())
+            .map_err(|e| e.status)
     }
 
     /// The delivery key file parser (`DeliveryKeyFile::from_bytes`): the
@@ -4098,23 +4100,24 @@ pub mod fuzz_support {
         crate::delivery::files::DeliveryKeyFile::from_bytes(bytes).ok().map(|file| file.to_bytes())
     }
 
-    /// A replay state file, parsed (`ReplayState::from_bytes`): the latest
-    /// `created_at`, the envelope IDs accepted with it, and the file
-    /// re-encoded. `None` when it is refused as `FILE_MALFORMED`.
+    /// A replay state file, parsed (`ReplayState::from_bytes`): its floor,
+    /// the envelopes it remembers as `(created_at, envelope_id)`, and the
+    /// file re-encoded. `None` when it is refused as `FILE_MALFORMED`.
     #[cfg(feature = "delivery")]
-    pub fn delivery_state_file_parse(bytes: &[u8]) -> Option<(u64, Vec<[u8; 16]>, Vec<u8>)> {
-        crate::delivery::files::ReplayState::from_bytes(bytes).ok().map(|s| (s.created_at, s.ids.clone(), s.to_bytes()))
+    #[allow(clippy::type_complexity)]
+    pub fn delivery_state_file_parse(bytes: &[u8]) -> Option<(u64, Vec<(u64, [u8; 16])>, Vec<u8>)> {
+        crate::delivery::files::ReplayState::from_bytes(bytes).ok().map(|s| (s.floor, s.entries.clone(), s.to_bytes()))
     }
 
-    /// The replay check of §5.3 against the state in `state` (`None`:
-    /// nothing accepted yet), and the state file after accepting the
-    /// envelope when the check passes.
+    /// The replay check of §5.3 against the state in `state` (`None`, or
+    /// bytes that are no state file: nothing accepted yet), for an
+    /// envelope checked when the clock reads `now`: the state file after
+    /// accepting it, or `None` when it is refused.
     #[cfg(feature = "delivery")]
-    pub fn delivery_replay_step(state: Option<&[u8]>, created_at: u64, envelope_id: &[u8; 16]) -> Option<Vec<u8>> {
+    pub fn delivery_replay_step(state: Option<&[u8]>, created_at: u64, envelope_id: &[u8; 16], now: u64) -> Option<Vec<u8>> {
         use crate::delivery::files;
         let state = state.and_then(|bytes| files::ReplayState::from_bytes(bytes).ok());
-        files::replay_check_passes(state.as_ref(), created_at, envelope_id)
-            .then(|| files::state_after_accepting(state.as_ref(), created_at, envelope_id).to_bytes())
+        files::accept(state.as_ref(), created_at, envelope_id, now).ok().map(|next| next.to_bytes())
     }
 
     /// `secure_file::resolve_trusted` under the developer-model rule for
