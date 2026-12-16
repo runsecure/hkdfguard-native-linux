@@ -507,6 +507,7 @@ fn walk_chain(
     service: &str,
     create_if_missing: fn(ProviderType) -> bool,
     not_found_err: Error,
+    holds_no_key: Option<ProviderType>,
 ) -> Result<(Arc<dyn KekProvider>, Box<dyn KekHandle>)> {
     // Every provider this call passed over, and why: if a later one serves
     // the call, an operator should know a preferred one didn't.
@@ -521,6 +522,12 @@ fn walk_chain(
                 home.as_str(),
                 provider_type.as_str()
             );
+            continue;
+        }
+        if holds_no_key == Some(provider_type) {
+            // Known to hold no key for the service: present, and declining,
+            // without being asked (see `find_before_create`).
+            any_present = true;
             continue;
         }
         let Some(provider) = construct_provider(provider_type) else {
@@ -613,9 +620,35 @@ fn attribute(provider_type: ProviderType, e: Error) -> Error {
 /// (see [`walk_chain`]), or [`Error::NoProviderAvailable`] if every allowed
 /// provider is absent or declined.
 pub fn create_kek(service: &str) -> Result<(Arc<dyn KekProvider>, Box<dyn KekHandle>)> {
-    match select_existing(service) {
-        Err(Error::KekNotFound) => walk_chain(service, |_| true, Error::NoProviderAvailable),
+    match find_before_create(service, ephemeral_refused()) {
+        Err(Error::KekNotFound) => walk_chain(service, |_| true, Error::NoProviderAvailable, None),
         found_or_failed => found_or_failed,
+    }
+}
+
+/// [`select_existing`], as [`create_kek`] asks it before creating anything.
+///
+/// In a process that refuses ephemeral keys (the CLI), the Ephemeral
+/// provider answers every `load_kek` with that refusal, so that `wrap`
+/// says why it can't be used. Asked here, the refusal would end the walk,
+/// and a provider ahead of it in the policy order -- PKCS#11, TPM2, able
+/// to create the key -- would never get [`create_kek`]'s second pass. Such
+/// a process has never created an ephemeral key, so it holds none: the
+/// provider is passed over as present and holding no key for `service`.
+/// Asked to create one, in the second pass, it still refuses and says why.
+fn find_before_create(service: &str, ephemeral_refused: bool) -> Result<(Arc<dyn KekProvider>, Box<dyn KekHandle>)> {
+    let holds_no_key = ephemeral_refused.then_some(ProviderType::Ephemeral);
+    walk_chain(service, |_| false, Error::KekNotFound, holds_no_key)
+}
+
+fn ephemeral_refused() -> bool {
+    #[cfg(feature = "ephemeral")]
+    {
+        ephemeral::refused_in_this_process()
+    }
+    #[cfg(not(feature = "ephemeral"))]
+    {
+        false
     }
 }
 
@@ -631,7 +664,7 @@ pub fn create_kek(service: &str) -> Result<(Arc<dyn KekProvider>, Box<dyn KekHan
 /// [`create_kek`] would: root couldn't create one either.
 pub fn create_kek_unprivileged(service: &str) -> Result<(Arc<dyn KekProvider>, Box<dyn KekHandle>)> {
     let created = match select_existing(service) {
-        Err(Error::KekNotFound) => walk_chain(service, |provider_type| provider_type == ProviderType::Ephemeral, Error::KekNotFound),
+        Err(Error::KekNotFound) => walk_chain(service, |provider_type| provider_type == ProviderType::Ephemeral, Error::KekNotFound, None),
         found_or_failed => found_or_failed,
     };
     match created {
@@ -650,7 +683,7 @@ pub fn create_kek_unprivileged(service: &str) -> Result<(Arc<dyn KekProvider>, B
 /// first -- or [`Error::NoProviderAvailable`] if no allowed provider is
 /// present to walk.
 pub fn select_existing(service: &str) -> Result<(Arc<dyn KekProvider>, Box<dyn KekHandle>)> {
-    walk_chain(service, |_| false, Error::KekNotFound)
+    walk_chain(service, |_| false, Error::KekNotFound, None)
 }
 
 /// Walks the policy-allowed chain checking whether a persistent KEK already
@@ -975,6 +1008,31 @@ mod tests {
         // provider that can.
         let (provider, _) = create_kek("com.company.stayshome.new").unwrap();
         assert_eq!(provider.provider_type(), ProviderType::Ephemeral);
+    }
+
+    // The CLI refuses ephemeral keys, and the Ephemeral provider answers
+    // its every `load_kek` with that refusal. `create_kek`'s look for an
+    // existing key must pass it over, not stop there: under the -dev
+    // overlay's ["pkcs11", "ephemeral"], provisioning stopped at the
+    // refusal, and PKCS#11 never got the pass in which it creates the key.
+    // (Refusing is process-wide, so the test passes the flag in, and shows
+    // the provider is not asked by planting a key it would have found.)
+    #[test]
+    #[serial]
+    #[cfg(feature = "ephemeral")]
+    fn create_kek_looks_past_an_ephemeral_provider_this_process_refuses() {
+        let _order = write_policy("[selection]\nmode = \"require\"\nprovider = \"ephemeral\"\n");
+        let planted = "com.company.refusedlookup.planted";
+        create_kek(planted).unwrap();
+
+        // Not refused: the key is found, as ever.
+        let (provider, _) = find_before_create(planted, false).unwrap();
+        assert_eq!(provider.provider_type(), ProviderType::Ephemeral);
+        // Refused: passed over without being asked -- the walk reports no
+        // key (so create_kek goes on to its creating pass), not the
+        // refusal, and not "no provider present".
+        assert!(matches!(find_before_create(planted, true), Err(Error::KekNotFound)));
+        assert!(matches!(find_before_create("com.company.refusedlookup.none", true), Err(Error::KekNotFound)));
     }
 
     #[test]

@@ -83,11 +83,19 @@ static PROCESS_KEYS: OnceLock<Arc<Mutex<KeyStore>>> = OnceLock::new();
 /// Set by [`refuse_in_this_process`].
 static REFUSED: AtomicBool = AtomicBool::new(false);
 
-/// Makes this provider refuse every `load_kek` in this process from now on
-/// (see the module docs). `kek_exists` still answers "no", so a policy that
-/// lists a persistent provider ahead of this one keeps working.
+/// Makes this provider refuse every `load_kek` in this process from now on,
+/// saying why (see the module docs). `kek_exists` still answers "no", and
+/// `create_kek` passes this provider over when it looks for an existing
+/// key ([`refused_in_this_process`]), so a policy that lists a persistent
+/// provider ahead of this one keeps working.
 pub fn refuse_in_this_process() {
     REFUSED.store(true, Ordering::SeqCst);
+}
+
+/// Whether [`refuse_in_this_process`] has been called: if so, this process
+/// has never created an ephemeral key, and holds none.
+pub(crate) fn refused_in_this_process() -> bool {
+    REFUSED.load(Ordering::SeqCst)
 }
 
 /// What every key page starts with ([`KeyPage::intact`]). No byte of it is
@@ -371,6 +379,9 @@ impl KekProvider for EphemeralProvider {
     }
 
     fn load_kek(&self, service: &str, create_if_missing: bool) -> Result<Box<dyn KekHandle>> {
+        // A lookup is refused too, not answered "none here": `wrap` in the
+        // CLI must say why it can't use this provider, not send the user to
+        // provision a key it would then refuse to create.
         if REFUSED.load(Ordering::SeqCst) {
             return Err(Error::Provider(
                 "ephemeral keys exist only inside the process that creates them, so a key created here would \
