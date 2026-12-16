@@ -1336,6 +1336,11 @@ mod tests {
     #[test]
     #[serial]
     fn a_provider_failure_that_fails_the_call_is_logged_once() {
+        // Root's own group-readable secret is allowed (root:<group> 0440 is
+        // how a service that isn't root is given one): nothing fails.
+        if crate::secure_file::skip_as_root() {
+            return;
+        }
         #[cfg(feature = "external-secret")]
         {
             let service = "com.company.logonce";
@@ -1394,6 +1399,10 @@ mod tests {
     #[test]
     #[serial]
     fn a_failing_provider_stops_the_chain_instead_of_falling_back_to_a_weaker_one() {
+        // As above: root's group-readable secret is not an untrusted one.
+        if crate::secure_file::skip_as_root() {
+            return;
+        }
         #[cfg(all(feature = "external-secret", feature = "ephemeral"))]
         {
             // The platform's secret drifted to a group-readable mode. Policy

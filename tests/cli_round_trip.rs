@@ -155,6 +155,24 @@ fn unwrap_via_library(service: &str, wrapped: &[u8]) -> (c_int, [u8; 32]) {
     (rc, recovered)
 }
 
+// Whether a test that only proves anything as a non-root user should skip,
+// because this process is root: root reads what modes forbid others,
+// owns every file it makes, and is not bound by resource limits. As the
+// library's own tests do (`secure_file::skip_as_root`): where the suite is
+// meant to run unprivileged, HKDFGUARD_TESTS_MUST_NOT_RUN_AS_ROOT makes
+// such a test fail instead of passing without having run.
+fn skip_as_root() -> bool {
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    if unsafe { libc::geteuid() } != 0 {
+        return false;
+    }
+    assert!(
+        std::env::var_os("HKDFGUARD_TESTS_MUST_NOT_RUN_AS_ROOT").is_none(),
+        "running as root, but HKDFGUARD_TESTS_MUST_NOT_RUN_AS_ROOT is set: this test only proves anything as a non-root user"
+    );
+    true
+}
+
 fn stderr_of(o: &Output) -> String {
     String::from_utf8_lossy(&o.stderr).into_owned()
 }
@@ -1017,6 +1035,11 @@ fn cli_protect_refuses_to_read_the_secret_from_a_terminal() {
 fn cli_protect_reports_a_provider_failure_by_its_status() {
     // A KEK file the provider refuses (group-readable): not "no KEK", so
     // no advice to provision -- the library's status, described.
+    // Root's own group-readable secret is allowed (root:<group> 0440 is how
+    // a service that isn't root is given one), so as root nothing fails.
+    if skip_as_root() {
+        return;
+    }
     let dir = tempdir().unwrap();
     let kek = dir.path().join("com.example.loosekek");
     fs::write(&kek, [7u8; 32]).unwrap();
@@ -1036,6 +1059,10 @@ fn cli_protect_reports_a_provider_failure_by_its_status() {
 fn cli_protect_warns_when_the_secret_buffer_cannot_be_locked() {
     // RLIMIT_MEMLOCK 0: mlock of the scratch buffer fails. The run goes on
     // (the buffer is still wiped), and says the secret could reach swap.
+    // Root holds CAP_IPC_LOCK, which the limit does not bind: nothing fails.
+    if skip_as_root() {
+        return;
+    }
     with_provisioned_external_secret("com.example.nomlock", || {
         let output = run_protect_stdin_in("com.example.nomlock", "vault.password", b"hunter2", &["--stdout"], || {
             set_limit(libc::RLIMIT_MEMLOCK, 0)
