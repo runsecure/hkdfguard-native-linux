@@ -39,15 +39,23 @@ fn failed(why: String) -> AdminError {
 /// be made: `f` has then not run. A panic in `f` is carried back to the
 /// caller, after the wipe.
 pub(crate) fn run<R: Send>(f: impl FnOnce() -> R + Send) -> Result<R, AdminError> {
-    if cfg!(miri) {
-        return Ok(f()); // Miri has no pthread_attr_setstack; it checks the closure's own code
-    }
+    // Miri has no pthread_attr_setstack; it checks the closure's own code.
+    #[cfg(miri)]
+    return Ok(f());
+    #[cfg(not(miri))]
+    run_on_own_stack(f)
+}
+
+#[cfg(not(miri))]
+fn run_on_own_stack<R: Send>(f: impl FnOnce() -> R + Send) -> Result<R, AdminError> {
     let pages = SecurePages::new(STACK_LEN, Options { guard_pages: true, secretmem: false })
         .map_err(|e| failed(format!("the stack could not be mapped ({e})")))?;
     // Best effort: with a small RLIMIT_MEMLOCK the stack stays swappable,
     // as the caller's own stack is. It is wiped either way, and where the
     // whole process is locked (the CLI as root) so is this.
-    let _ = pages.lock();
+    // (`lock` here is mlock(2) and returns an `io::Result<()>`: there is
+    // no guard to keep, so nothing is lost by not binding it.)
+    pages.lock().ok();
 
     let mut f = Some(f);
     let mut outcome: Option<std::thread::Result<R>> = None;
@@ -80,6 +88,12 @@ extern "C" fn trampoline(arg: *mut c_void) -> *mut c_void {
 
 /// Runs `job` on a new thread whose stack is `stack`, and waits for it.
 fn spawn_and_join(stack: &SecurePages, job: &mut &mut (dyn FnMut() + Send)) -> std::io::Result<()> {
+    #[cfg(test)]
+    match test_seams::take() {
+        Some(test_seams::Fault::ThreadNotStarted) => return Err(std::io::Error::from_raw_os_error(libc::EAGAIN)),
+        Some(test_seams::Fault::JobNotRun) => return Ok(()),
+        None => {}
+    }
     let check = |rc: libc::c_int| if rc == 0 { Ok(()) } else { Err(std::io::Error::from_raw_os_error(rc)) };
     // SAFETY: `attr` is initialised by `pthread_attr_init` before any
     // other use and destroyed exactly once. The stack is `stack`'s usable
@@ -102,8 +116,49 @@ fn spawn_and_join(stack: &SecurePages, job: &mut &mut (dyn FnMut() + Send)) -> s
 }
 
 #[cfg(test)]
+pub(crate) mod test_seams {
+    //! Faults the tests inject: the two ways `run` can fail to run its
+    //! closure, neither of which a test can provoke for real.
+    use std::cell::Cell;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Fault {
+        /// `pthread_create` fails (EAGAIN: no more threads).
+        ThreadNotStarted,
+        /// The thread ends without having run the closure.
+        JobNotRun,
+    }
+
+    thread_local! {
+        static NEXT: Cell<Option<Fault>> = const { Cell::new(None) };
+    }
+
+    /// The next `run` on this thread fails with `fault`.
+    pub(crate) fn fail_next(fault: Fault) {
+        NEXT.with(|n| n.set(Some(fault)));
+    }
+
+    pub(super) fn take() -> Option<Fault> {
+        NEXT.with(Cell::take)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stack_that_cannot_be_used_fails_the_call_without_running_it() {
+        for fault in [test_seams::Fault::ThreadNotStarted, test_seams::Fault::JobNotRun] {
+            test_seams::fail_next(fault);
+            let mut ran = false;
+            let e = run(|| ran = true).unwrap_err();
+            assert_eq!(e.status, status::MEMORY_PROTECTION_FAILED, "{fault:?}");
+            assert!(e.message.contains("protected stack"), "{}", e.message);
+            assert!(!ran, "{fault:?}: the operation must not have run");
+        }
+        assert_eq!(run(|| 1).unwrap(), 1, "the fault is for one call");
+    }
 
     #[test]
     fn the_closure_runs_on_another_stack_and_its_result_comes_back() {

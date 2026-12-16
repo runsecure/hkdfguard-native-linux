@@ -334,3 +334,113 @@ pub(crate) fn write_file(
 pub(crate) fn sync_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::File::open(dir)?.sync_all()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy::test_support::TestPolicy;
+    use serial_test::serial;
+
+    const KIND: Kind = Kind { noun: "test key directory", keys: "test keys", how_to_create: |dir| format!("Create {}.", dir.display()), lock_held_for: "testing" };
+
+    fn chmod(path: &Path, mode: u32) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn message(e: Error) -> String {
+        e.to_string()
+    }
+
+    #[test]
+    #[serial]
+    fn a_key_directory_must_exist_and_be_its_owner_s_alone() {
+        let _policy = TestPolicy::minimal();
+        let dir = crate::secure_file::private_tempdir();
+        assert_eq!(checked(&KIND, dir.path()).unwrap(), std::fs::canonicalize(dir.path()).unwrap());
+        // Missing: the message says how to create it.
+        let missing = dir.path().join("missing");
+        let e = message(checked(&KIND, &missing).unwrap_err());
+        assert!(e.contains("test key directory") && e.contains("does not exist. Create "), "{e}");
+        // A path that can't be resolved for another reason.
+        std::fs::write(dir.path().join("file"), b"").unwrap();
+        let e = message(checked(&KIND, &dir.path().join("file/below")).unwrap_err());
+        assert!(e.contains("test key directory") && !e.contains("does not exist"), "{e}");
+        // Writable by its group.
+        chmod(dir.path(), 0o770);
+        let e = message(checked(&KIND, dir.path()).unwrap_err());
+        chmod(dir.path(), 0o700);
+        assert!(e.contains("can't be trusted"), "{e}");
+    }
+
+    #[test]
+    #[serial]
+    fn the_lock_is_its_owner_s_file_and_the_wait_for_it_is_bounded() {
+        let _policy = TestPolicy::minimal();
+        let dir = crate::secure_file::private_tempdir();
+        let short = std::time::Duration::from_millis(120);
+        let held = Lock::acquire(&KIND, dir.path(), short).unwrap();
+        let lock_file = dir.path().join(LOCK_FILE_NAME);
+        assert_eq!(std::fs::metadata(&lock_file).unwrap().mode() & 0o7777, 0o600);
+        let started = std::time::Instant::now();
+        let e = message(Lock::acquire(&KIND, dir.path(), short).unwrap_err());
+        assert!(started.elapsed() >= short);
+        assert!(e.contains("the test key directory's lock") && e.contains("still held after 0 seconds") && e.contains("testing"), "{e}");
+        drop(held);
+        Lock::acquire(&KIND, dir.path(), short).expect("released, it can be taken again");
+
+        // A directory where the lock file belongs can't be opened as one...
+        std::fs::remove_file(&lock_file).unwrap();
+        std::fs::create_dir(&lock_file).unwrap();
+        let e = message(Lock::acquire(&KIND, dir.path(), short).unwrap_err());
+        assert!(e.contains("could not be opened") && e.contains("test keys"), "{e}");
+        std::fs::remove_dir(&lock_file).unwrap();
+        // ...and a FIFO there is opened without blocking, and refused.
+        let c_path = std::ffi::CString::new(lock_file.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY (test only): a NUL-terminated path this test owns, and a mode.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let e = message(Lock::acquire(&KIND, dir.path(), short).unwrap_err());
+        assert!(e.contains("is not a regular file"), "{e}");
+    }
+
+    #[test]
+    #[serial]
+    fn the_writer_never_leaves_a_partial_file_and_replaces_only_when_asked() {
+        let _policy = TestPolicy::minimal();
+        let dir = crate::secure_file::private_tempdir();
+        let write = |name: &str, contents: &[u8], publish| write_file(&KIND, dir.path(), name, "test key", contents, Readers::DirGroup, publish);
+        let names = || {
+            let mut names: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+            names.sort();
+            names
+        };
+        write("a.key", b"first", Publish::New).unwrap();
+        assert_eq!(std::fs::metadata(dir.path().join("a.key")).unwrap().mode() & 0o7737, 0o400);
+        // The name is taken: left as it is, and what was to be written discarded.
+        assert!(matches!(write("a.key", b"second", Publish::New), Err(WriteError::Exists(path)) if path.ends_with("a.key")));
+        assert_eq!(std::fs::read(dir.path().join("a.key")).unwrap(), b"first");
+        write("a.key", b"third", Publish::Replace).unwrap();
+        assert_eq!(std::fs::read(dir.path().join("a.key")).unwrap(), b"third");
+        // Who may read a file besides its owner is root's to say: written
+        // by anyone else it is the writer's alone, whatever was asked.
+        // SAFETY: getegid takes no arguments and cannot fail.
+        let gid = unsafe { libc::getegid() };
+        for (name, readers, as_root) in [("group.key", Readers::Group(gid), 0o440), ("owner.key", Readers::OwnerOnly, 0o400)] {
+            write_file(&KIND, dir.path(), name, "test key", b"x", readers, Publish::New).unwrap();
+            let meta = std::fs::metadata(dir.path().join(name)).unwrap();
+            assert_eq!(meta.mode() & 0o7777, if running_as_root() { as_root } else { 0o400 }, "{name}");
+            std::fs::remove_file(dir.path().join(name)).unwrap();
+        }
+        // A directory can't be replaced by a file.
+        std::fs::create_dir(dir.path().join("b.key")).unwrap();
+        let refused = write("b.key", b"x", Publish::Replace);
+        assert!(matches!(refused, Err(WriteError::Failed(e)) if e.to_string().contains("could not replace test key file")));
+        assert_eq!(names(), ["a.key", "b.key"], "no temporary file is left behind");
+        // Nothing can be written at all.
+        (!crate::secure_file::skip_as_root()).then(|| {
+            chmod(dir.path(), 0o500);
+            let refused = write("c.key", b"x", Publish::New);
+            chmod(dir.path(), 0o700);
+            assert!(matches!(refused, Err(WriteError::Failed(e)) if e.to_string().contains("could not write test key file")));
+        });
+    }
+}

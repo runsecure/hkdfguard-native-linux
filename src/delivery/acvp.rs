@@ -121,14 +121,9 @@ mod ml_kem_1024 {
         assert_eq!(all.len(), 10);
         for (_, test) in all {
             let ek: [u8; 1568] = bytes(test, "ek").try_into().unwrap();
+            let what = format!("tcId {} ({})", test["tcId"].as_i64(), test["reason"].as_str());
             // The library's own check, as `seal-dek` applies it to --to.
-            assert_eq!(
-                super::super::seal::encapsulation_key_is_valid(&ek),
-                flag(test, "testPassed"),
-                "tcId {} ({})",
-                test["tcId"].as_i64(),
-                test["reason"].as_str()
-            );
+            assert_eq!(super::super::seal::encapsulation_key_is_valid(&ek), flag(test, "testPassed"), "{what}");
         }
     }
 
@@ -138,13 +133,8 @@ mod ml_kem_1024 {
         let all = cases(&doc, |g| is(g, "function", "decapsulationKeyCheck"));
         assert_eq!(all.len(), 10);
         for (_, test) in all {
-            assert_eq!(
-                dk_from_expanded(&bytes(test, "dk")).is_ok(),
-                flag(test, "testPassed"),
-                "tcId {} ({})",
-                test["tcId"].as_i64(),
-                test["reason"].as_str()
-            );
+            let what = format!("tcId {} ({})", test["tcId"].as_i64(), test["reason"].as_str());
+            assert_eq!(dk_from_expanded(&bytes(test, "dk")).is_ok(), flag(test, "testPassed"), "{what}");
         }
     }
 }

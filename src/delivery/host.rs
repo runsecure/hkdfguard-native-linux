@@ -259,7 +259,7 @@ fn service_lock(state_dir: &Path, service: &str, trust: &dyn PrincipalTrust) -> 
         &path,
         &format!("the delivery lock of service \"{service}\""),
         "delivering an envelope to it",
-        key_dir::LOCK_WAIT,
+        lock_wait(),
     )?)
 }
 
@@ -373,6 +373,15 @@ impl Drop for SecretMapping {
     }
 }
 
+/// How long a delivery or a delivery-key command waits for its lock.
+fn lock_wait() -> std::time::Duration {
+    #[cfg(test)]
+    if let Some(wait) = test_seams::lock_wait() {
+        return wait;
+    }
+    key_dir::LOCK_WAIT
+}
+
 // ---------------------------------------------------------------------
 // The clock.
 // ---------------------------------------------------------------------
@@ -441,7 +450,7 @@ fn begin_setup(service: &str) -> Result<(PathBuf, key_dir::Lock, provider::Provi
     let dir = checked_dir(&settings.key_dir)?;
     // The key-management lock: root's alone (`.lock`, mode 0600), so no
     // account that merely delivers envelopes can hold it against root.
-    let lock = key_dir::Lock::acquire(&DELIVERY_DIR, &dir, key_dir::LOCK_WAIT)?;
+    let lock = key_dir::Lock::acquire(&DELIVERY_DIR, &dir, lock_wait())?;
     Ok((dir, lock, provider.provider_type(), kek_fingerprint))
 }
 
@@ -526,23 +535,14 @@ pub(crate) fn create_delivery_key(service: &str) -> Result<DeliveryKey, AdminErr
             }
             Ok(key)
         }
-        Err(e) => Err(setup_failed(audit::Op::DeliveryKeyCreate, service, e)),
+        Err(e) => Err(setup_failed(audit::Op::DeliveryKeyCreate, "delivery-key create", service, e)),
     }
 }
 
-fn setup_failed(op: audit::Op, service: &str, e: AdminError) -> AdminError {
-    log::error!("hkdfguard: {} failed for service \"{service}\": {}", op_name(op), e.message);
+fn setup_failed(op: audit::Op, command: &str, service: &str, e: AdminError) -> AdminError {
+    log::error!("hkdfguard: {command} failed for service \"{service}\": {}", e.message);
     audit::operation_failed(op, service, e.status);
     e
-}
-
-fn op_name(op: audit::Op) -> &'static str {
-    match op {
-        audit::Op::DeliveryKeyCreate => "delivery-key create",
-        audit::Op::DeliveryKeyRotate => "delivery-key rotate",
-        audit::Op::DeliveryKeyRetire => "delivery-key retire",
-        _ => "wrap from an envelope",
-    }
 }
 
 /// `delivery-key rotate`: the current key becomes the previous one, and a
@@ -593,7 +593,7 @@ pub(crate) fn rotate_delivery_key(service: &str) -> Result<(DeliveryKey, [u8; FI
             audit::delivery_key_changed(audit::Op::DeliveryKeyRotate, service, &key.id, Some(&previous));
             Ok((key, previous))
         }
-        Err(e) => Err(setup_failed(audit::Op::DeliveryKeyRotate, service, e)),
+        Err(e) => Err(setup_failed(audit::Op::DeliveryKeyRotate, "delivery-key rotate", service, e)),
     }
 }
 
@@ -636,7 +636,7 @@ pub(crate) fn retire_delivery_key(service: &str, fingerprint: &[u8; FINGERPRINT_
             audit::delivery_key_changed(audit::Op::DeliveryKeyRetire, service, fingerprint, None);
             Ok(())
         }
-        Err(e) => Err(setup_failed(audit::Op::DeliveryKeyRetire, service, e)),
+        Err(e) => Err(setup_failed(audit::Op::DeliveryKeyRetire, "delivery-key retire", service, e)),
     }
 }
 
@@ -1107,6 +1107,25 @@ pub(crate) mod test_seams {
         Restore(NOW.with(|n| n.replace(Some(now))))
     }
 
+    thread_local! {
+        static LOCK_WAIT: Cell<Option<std::time::Duration>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn lock_wait() -> Option<std::time::Duration> {
+        LOCK_WAIT.with(Cell::get)
+    }
+
+    /// Shortens this thread's wait for a lock until the guard drops.
+    pub(crate) fn set_lock_wait(wait: std::time::Duration) -> impl Drop {
+        struct Restore(Option<std::time::Duration>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                LOCK_WAIT.with(|w| w.set(self.0));
+            }
+        }
+        Restore(LOCK_WAIT.with(|w| w.replace(Some(wait))))
+    }
+
     /// A protected mapping, as it was while it lived: its base, length and
     /// protection bits, and the kernel's own flags for it (`VmFlags` in
     /// `/proc/self/smaps`).
@@ -1137,5 +1156,37 @@ pub(crate) mod test_seams {
 
     pub(crate) fn last_mapping() -> Option<Mapping> {
         LAST_MAPPING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! What only this module can reach: the writer's two refusals.
+    use super::*;
+    use serial_test::serial;
+
+    #[test]
+    #[serial]
+    fn a_key_file_that_appeared_meanwhile_is_left_alone_and_a_failed_write_says_so() {
+        let _policy = crate::policy::allow_ephemeral_policy_for_tests();
+        let service = "com.company.dkwriter";
+        provider::create_kek(service).unwrap();
+        let dir = crate::secure_file::private_tempdir();
+        let file = generate(service).unwrap();
+        write_key_file(dir.path(), service, &file, Publish::New).unwrap();
+        // Something else put a key file there since the look that found none.
+        let other = generate(service).unwrap();
+        let e = write_key_file(dir.path(), service, &other, Publish::New).unwrap_err();
+        assert_eq!(e.status, status::PROVIDER_ERROR);
+        assert!(e.message.contains("appeared") && e.message.contains("left as it is"), "{}", e.message);
+        assert_eq!(read_key_file(dir.path(), &key_file_name(service)).unwrap().unwrap().id(), file.id());
+        // A directory nothing can be written to.
+        (!crate::secure_file::skip_as_root()).then(|| {
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+            let e = write_key_file(dir.path(), "com.company.dkwriter.other", &other, Publish::New).unwrap_err();
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(e.status == status::PROVIDER_ERROR && e.message.contains("could not write delivery key file"), "{}", e.message);
+        });
+        assert!(format!("{file:?}").contains("DeliveryKeyFile") && !format!("{file:?}").contains("wrapped_seed"));
     }
 }

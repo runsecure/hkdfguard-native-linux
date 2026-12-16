@@ -410,7 +410,8 @@ impl RawDeliveryPolicy {
         };
         // A build that cannot open an envelope cannot be told to accept
         // nothing else.
-        if !cfg!(feature = "delivery") && require_signed != RequireSigned::Nobody {
+        #[cfg(not(feature = "delivery"))]
+        if require_signed != RequireSigned::Nobody {
             return Err(Error::Policy(
                 "hkdfguard policy: delivery.require_signed_delivery is set, but this build of the library has no \
                  envelope delivery (it was built without the `delivery` feature) and could never accept an envelope"
@@ -2077,10 +2078,7 @@ mod tests {
 
     /// The message of the policy error `doc` must produce.
     fn delivery_error(doc: &str) -> String {
-        match delivery_of(doc) {
-            Err(Error::Policy(message)) => message,
-            other => panic!("expected a policy error for:\n{doc}\ngot {other:?}"),
-        }
+        delivery_of(doc).expect_err(doc).to_string()
     }
 
     const FP_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -2208,7 +2206,8 @@ mod tests {
         let message = delivery_error("[delivery]\nrequire_signed_delivery = true\n");
         assert!(message.contains("require_signed_delivery is true") && message.contains("[delivery.pinned_signers]"), "{message}");
 
-        if cfg!(feature = "delivery") {
+        #[cfg(feature = "delivery")]
+        {
             // With a pin, both forms are valid. Under `true`, a service
             // with no pin is found only when something is delivered to it.
             let all = delivery_of(&format!("[delivery]\nrequire_signed_delivery = true\n{pinned}")).unwrap();
@@ -2232,14 +2231,10 @@ mod tests {
         assert!(delivery_of(&format!("[delivery]\nkey_dir = \"/srv/delivery\"\nrequire_signed_delivery = false\n{pinned}")).is_ok());
         for required in ["true", "[\"com.company.orders\"]"] {
             let outcome = delivery_of(&format!("[delivery]\nrequire_signed_delivery = {required}\n{pinned}"));
-            if cfg!(feature = "delivery") {
-                assert!(outcome.is_ok(), "{required}");
-            } else {
-                match outcome {
-                    Err(Error::Policy(message)) => assert!(message.contains("`delivery` feature"), "{message}"),
-                    other => panic!("{required}: {other:?}"),
-                }
-            }
+            #[cfg(feature = "delivery")]
+            assert!(outcome.is_ok(), "{required}");
+            #[cfg(not(feature = "delivery"))]
+            assert!(outcome.expect_err(required).to_string().contains("`delivery` feature"));
         }
     }
 
@@ -3420,14 +3415,15 @@ mod tests {
             .replace("<64 hex chars>", &"ab".repeat(32));
         assert!(uncommented.contains("\nrequire_signed_delivery = [\"com.company.orders\"]\n"), "{uncommented}");
         let outcome = Policy::from_toml_str(&format!("[selection]\nmode = \"prefer\"\n{uncommented}"));
-        if cfg!(feature = "delivery") {
+        #[cfg(not(feature = "delivery"))]
+        assert!(outcome.is_err(), "a build without delivery refuses a policy that requires it");
+        #[cfg(feature = "delivery")]
+        {
             let delivery = outcome.unwrap().delivery().clone();
             assert_eq!(delivery.key_dir, PathBuf::from(DEFAULT_DELIVERY_KEY_DIR));
             assert_eq!((delivery.max_envelope_lifetime_seconds, delivery.clock_skew_seconds), (3600, 300));
             assert!(delivery.requires_signed_delivery("com.company.orders"));
             assert_eq!(delivery.pinned_signers("com.company.orders"), &[[0xab; 32]]);
-        } else {
-            assert!(outcome.is_err(), "a build without delivery refuses a policy that requires it");
         }
     }
 

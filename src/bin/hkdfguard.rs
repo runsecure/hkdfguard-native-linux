@@ -3199,16 +3199,11 @@ fn run_wrap_envelope(
     prepare_service(&mut service_name)?;
     let envelope = read_envelope(&source)?;
 
-    let (wrapped, pending) = admin::wrap_from_envelope(&service_name, &envelope).map_err(|e| {
-        if e.status == status::KEK_NOT_FOUND {
-            format!(
-                "no KEK is provisioned for service \"{service_name}\"; run `{PROGRAM_NAME} provision --service-name \
-                 {service_name}` first"
-            )
-        } else {
-            format!("the envelope was not accepted: {}; nothing was written", describe_admin_error(&e))
-        }
-    })?;
+    // Every refusal carries the library's own sentence and its reason
+    // code. (A service whose KEK is gone is refused when the delivery
+    // key's seed is unwrapped, as a provider failure that says so.)
+    let (wrapped, pending) = admin::wrap_from_envelope(&service_name, &envelope)
+        .map_err(|e| format!("the envelope was not accepted: {}; nothing was written", describe_admin_error(&e)))?;
 
     // Dropping `pending` on either failure below records nothing: the
     // envelope may be delivered again.
@@ -5216,10 +5211,15 @@ mod tests {
             (&["--dek-stdin"], DekSource::Stdin),
             (&["--dek-file", "d"], DekSource::File("d".to_string())),
         ] {
-            match expect_run(argv(&wrap(source))) {
-                Command::Wrap { dek_source, .. } => assert_eq!(dek_source, expected),
-                other => panic!("{other:?}"),
-            }
+            let wrap_command = |dek_source| Command::Wrap {
+                key_file_path: "k".into(),
+                service_name: "svc".into(),
+                dek_source,
+                force: false,
+                group: None,
+                expected_fingerprint: None,
+            };
+            assert_eq!(expect_run(argv(&wrap(source))), wrap_command(expected));
         }
         // Two plaintext sources: the message it has always been.
         assert_eq!(expect_parse_err(argv(&wrap(&["--dek-stdin", "--dek-file", "d"]))), "give exactly one of --dek-stdin or --dek-file");
@@ -5237,12 +5237,17 @@ mod tests {
         // None at all still names the two it always named.
         assert!(expect_parse_err(argv(&wrap(&[]))).starts_with("wrap: missing required --dek-stdin or --dek-file <path>"));
         // The shared options mean the same with an envelope.
-        match expect_run(argv(&wrap(&["--dek-envelope-file", "e", "--force", "-g", "grp", "-fp", FP]))) {
-            Command::Wrap { force, group, expected_fingerprint, .. } => {
-                assert!(force && group.as_deref() == Some("grp") && expected_fingerprint.is_some());
+        assert_eq!(
+            expect_run(argv(&wrap(&["--dek-envelope-file", "e", "--force", "-g", "grp", "-fp", FP]))),
+            Command::Wrap {
+                key_file_path: "k".into(),
+                service_name: "svc".into(),
+                dek_source: DekSource::EnvelopeFile("e".into()),
+                force: true,
+                group: Some("grp".into()),
+                expected_fingerprint: Some(parse_fingerprint_hex(FP).unwrap()),
             }
-            other => panic!("{other:?}"),
-        }
+        );
         // The envelope flags belong to `wrap`.
         for command in ["provision", "retire"] {
             let err = expect_parse_err(argv(&["prog", command, "-sn", "svc", "--dek-envelope-stdin"]));
@@ -5260,10 +5265,10 @@ mod tests {
             expect_run(argv(&["prog", "delivery-key", "rotate", "--service-name", "svc", "--public-key-out", "ek"])),
             Command::DeliveryKeyRotate { service_name: "svc".into(), public_key_out: "ek".into() }
         );
-        match expect_run(argv(&["prog", "delivery-key", "retire", "-sn", "svc", "--fingerprint", FP])) {
-            Command::DeliveryKeyRetire { service_name, fingerprint } => assert_eq!((service_name.as_str(), fingerprint[1]), ("svc", 0x11)),
-            other => panic!("{other:?}"),
-        }
+        assert_eq!(
+            expect_run(argv(&["prog", "delivery-key", "retire", "-sn", "svc", "--fingerprint", FP])),
+            Command::DeliveryKeyRetire { service_name: "svc".into(), fingerprint: parse_fingerprint_hex(FP).unwrap() }
+        );
         for (args, needle) in [
             (&["prog", "delivery-key"][..], "missing action"),
             (&["prog", "delivery-key", "destroy"], "unknown action"),
@@ -5328,6 +5333,9 @@ mod tests {
         );
         for (args, needle) in [
             (&["prog", "delivery-signer", "print"][..], "unknown action"),
+            (&["prog", "delivery-signer", "fingerprint", "--public-key", "pk", "--force"], "--force is not valid for `delivery-signer fingerprint`"),
+            (&["prog", "attach-signature", "--envelope", "e", "--signature", "s", "--out", "o", "--stdout"], "--stdout is not valid for `attach-signature`"),
+            (&["prog", "attach-signature", "--bogus"], "unrecognized argument for `attach-signature`: --bogus"),
             (&["prog", "delivery-signer", "fingerprint"], "missing required --public-key"),
             (&["prog", "signer-key", "make"], "unknown action"),
             (&["prog", "signer-key", "create", "--public-key-out", "pk"], "missing required --private-key-out"),
@@ -5361,23 +5369,29 @@ mod tests {
             let base = ["prog", "seal-dek", "-sn", "svc", "--to", "ek", "--to-fingerprint", FP, "--expires-in", "15m", "--out", "env"];
             [&base[..], more].concat()
         }
-        match expect_run(argv(&with(&["--dek-stdin", "--sign-key", "sk"]))) {
-            Command::SealDek(args) => {
-                assert_eq!((args.service_name.as_str(), args.to.as_str(), args.out.as_str(), args.lifetime_seconds), ("svc", "ek", "env", 900));
-                assert_eq!(args.to_fingerprint[15], 0xff);
-                assert_eq!(args.dek_source, DekSource::Stdin);
-                assert_eq!(args.signing, SealSigning::Key("sk".into()));
-            }
-            other => panic!("{other:?}"),
-        }
+        let sealed = |dek_source, signing| {
+            Command::SealDek(Box::new(SealDekArgs {
+                service_name: "svc".into(),
+                to: "ek".into(),
+                to_fingerprint: parse_fingerprint_hex(FP).unwrap(),
+                lifetime_seconds: 900,
+                dek_source,
+                out: "env".into(),
+                signing,
+            }))
+        };
+        assert_eq!(
+            expect_run(argv(&with(&["--dek-stdin", "--sign-key", "sk"]))),
+            sealed(DekSource::Stdin, SealSigning::Key("sk".into()))
+        );
         let unsigned = ["--dek-file", "d", "--unsigned", "--signer-public-key", "pk", "--message-out", "m", "--mu-out", "mu"];
-        match expect_run(argv(&with(&unsigned))) {
-            Command::SealDek(args) => {
-                assert_eq!(args.dek_source, DekSource::File("d".into()));
-                assert_eq!(args.signing, SealSigning::External { signer_public_key: "pk".into(), message_out: "m".into(), mu_out: "mu".into() });
-            }
-            other => panic!("{other:?}"),
-        }
+        assert_eq!(
+            expect_run(argv(&with(&unsigned))),
+            sealed(
+                DekSource::File("d".into()),
+                SealSigning::External { signer_public_key: "pk".into(), message_out: "m".into(), mu_out: "mu".into() }
+            )
+        );
         for (more, needle) in [
             (&["--dek-stdin"][..], "missing required --sign-key"),
             (&["--sign-key", "sk"], "missing required --dek-stdin or --dek-file"),
@@ -5462,5 +5476,56 @@ mod tests {
         assert!(!std::path::Path::new(&path("target")).exists());
         write_new_file("--public-key-out", &path("public"), b"pk", 0o644).unwrap();
         assert_eq!(std::fs::metadata(path("public")).unwrap().permissions().mode() & 0o7777, 0o644);
+    }
+
+    #[test]
+    fn every_delivery_command_has_help_at_each_position() {
+        for args in [
+            &["prog", "delivery-signer", "--help"][..],
+            &["prog", "delivery-signer", "fingerprint", "-h"],
+            &["prog", "signer-key", "-h"],
+            &["prog", "signer-key", "create", "--help"],
+            &["prog", "seal-dek", "--help"],
+            &["prog", "attach-signature", "-h"],
+            &["prog", "delivery-key", "show", "--help"],
+        ] {
+            assert!(matches!(parse_args(argv(args)), Ok(ParseOutcome::Help)), "{args:?}");
+        }
+    }
+
+    // An envelope is the library's to open: the two decoders refuse to be
+    // handed one, whatever a later change to `run_wrap` might do.
+    #[test]
+    fn an_envelope_source_is_never_decoded_as_a_dek_or_a_secret() {
+        for source in [DekSource::EnvelopeStdin, DekSource::EnvelopeFile("e".into())] {
+            let mut dek = DekScratch::new();
+            assert!(load_dek(&source, &mut dek).unwrap_err().contains("never decoded as a DEK"));
+            let mut secret = SecretScratch::new();
+            assert!(load_secret(&source, false, &mut secret).unwrap_err().contains("never read from an envelope"));
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "delivery")]
+    fn a_key_whose_file_cannot_be_written_is_reported_with_its_fingerprint() {
+        let dir = private_tempdir();
+        let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+        // A folder that isn't there: not "already exists".
+        let err = write_new_file("--out", &path("no-such-folder/out"), b"x", 0o600).unwrap_err();
+        assert!(err.starts_with("failed to create --out") && !err.contains("already exists"), "{err}");
+
+        // The delivery key exists on the host, and its public key file
+        // could not be written: the fingerprint is given all the same.
+        let key = admin::DeliveryKey { encapsulation_key: Box::new([7u8; admin::ENCAPSULATION_KEY_LEN]), id: [0xab; 32], created: true };
+        std::fs::write(path("taken"), b"").unwrap();
+        let err = publish_delivery_key(&key, &path("taken"), "the delivery key exists").unwrap_err();
+        assert!(err.starts_with("the delivery key exists, but its public key was not written"), "{err}");
+        assert!(err.contains(&"ab".repeat(32)) && err.contains("delivery-key create --public-key-out"), "{err}");
+
+        // signer-key create: a signing key with no public key beside it is
+        // removed again.
+        let err = run_signer_key_create(path("signer.key"), path("no-such-folder/signer.pub")).unwrap_err();
+        assert!(err.contains("the signing key was removed again"), "{err}");
+        assert!(!std::path::Path::new(&path("signer.key")).exists());
     }
 }

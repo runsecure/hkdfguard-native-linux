@@ -1778,6 +1778,38 @@ fn delivery_pipeline_commands_need_no_policy_and_no_provider() {
     assert_refused(&attached, "ENVELOPE_SIGNATURE_INVALID");
     assert!(stderr_of(&attached).contains("non-empty context") && !pipeline.path("attached").exists());
 
+    // A genuine signature completes the envelope: here the one seal-dek
+    // made itself, taken off a signed envelope over the same bytes.
+    let signed = fs::read(&envelope).unwrap();
+    let (body, signature) = signed.split_at(signed.len() - 4627);
+    let (body_file, signature_file, completed) = (pipeline.path("body"), pipeline.path("good.sig"), pipeline.path("completed"));
+    fs::write(&body_file, body).unwrap();
+    fs::write(&signature_file, signature).unwrap();
+    let attached = run(&["attach-signature", "--envelope", path_str(&body_file), "--signature", path_str(&signature_file), "--out", path_str(&completed)]);
+    assert_ok(&attached, "attach-signature");
+    assert!(stdout_of(&attached).contains("signature verified"));
+    assert_eq!((fs::read(&completed).unwrap(), mode_of(&completed)), (signed.clone(), 0o600));
+    // It belongs to that envelope only.
+    let mismatched = run(&["attach-signature", "--envelope", path_str(&unsigned), "--signature", path_str(&signature_file), "--out", path_str(&pipeline.path("mismatched"))]);
+    assert_refused(&mismatched, "ENVELOPE_SIGNATURE_INVALID");
+
+    // A signing key file that is not the 32-byte seed.
+    let short_key = pipeline.path("short.key");
+    fs::write(&short_key, [1u8; 31]).unwrap();
+    fs::set_permissions(&short_key, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut child = cli()
+        .args(["seal-dek", "-sn", "com.company.orders", "--to", path_str(&ek), "--to-fingerprint", &id, "--expires-in", "1h"])
+        .args(["--dek-stdin", "--out", path_str(&pipeline.path("short.envelope")), "--sign-key", path_str(&short_key)])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdin.take());
+    let refused = child.wait_with_output().unwrap();
+    assert!(refused.status.code() == Some(1) && stderr_of(&refused).contains("is 31 bytes"), "{}", stderr_of(&refused));
+    assert!(!pipeline.path("short.envelope").exists());
+
     // Usage errors exit 2 and print the usage text.
     for args in [
         &["seal-dek", "--service-name", "svc"][..],
@@ -2201,5 +2233,85 @@ fn without_the_delivery_feature_plaintext_wrap_works_and_an_envelope_is_unsuppor
         let o = run_wrap_stdin(&dir.path().join("k"), "com.example.nodelivery", &[1u8; 32], &[]);
         assert_eq!(o.status.code(), Some(1));
         assert!(stderr_of(&o).contains("policy"), "{}", stderr_of(&o));
+    });
+}
+
+// An envelope is binary: typed or pasted at a terminal it could only be
+// garbage, so a terminal on standard input is refused before it is read.
+#[test]
+#[serial]
+#[cfg(feature = "delivery")]
+#[cfg_attr(not(hkdfguard_test_paths), ignore = "needs a library that reads its own policy: RUSTFLAGS=\"--cfg hkdfguard_test_paths\" (the test scripts set it)")]
+fn cli_refuses_to_read_an_envelope_from_a_terminal() {
+    use std::os::fd::FromRawFd;
+    let (mut controller, mut device) = (-1, -1);
+    // SAFETY: openpty writes two descriptors into the given ints; the rest are optional (NULL).
+    let rc = unsafe { libc::openpty(&mut controller, &mut device, std::ptr::null_mut(), std::ptr::null(), std::ptr::null()) };
+    assert_eq!(rc, 0, "no pseudo-terminal available: {}", std::io::Error::last_os_error());
+    // SAFETY: both descriptors were just returned by openpty and are owned here.
+    let (controller, device) = unsafe { (fs::File::from_raw_fd(controller), fs::File::from_raw_fd(device)) };
+    let host = DeliveryHost::new(&[DELIVERY_SERVICE]);
+    with_policy(&host.policy("", &[]), || {
+        let key_path = host.key("terminal.key");
+        let output = cli()
+            .args(["wrap", "-kf", path_str(&key_path), "-sn", DELIVERY_SERVICE, "--dek-envelope-stdin"])
+            .stdin(Stdio::from(device))
+            .output()
+            .unwrap();
+        drop(controller);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(stderr_of(&output).contains("interactive terminal") && stderr_of(&output).contains("--dek-envelope-file"), "{}", stderr_of(&output));
+        assert!(!key_path.exists(), "nothing written");
+    });
+}
+
+#[test]
+#[serial]
+#[cfg(feature = "delivery")]
+#[cfg_attr(not(hkdfguard_test_paths), ignore = "needs a library that reads its own policy: RUSTFLAGS=\"--cfg hkdfguard_test_paths\" (the test scripts set it)")]
+fn cli_reports_what_the_host_could_not_do_for_a_delivery() {
+    let pipeline = Pipeline::new();
+    let host = DeliveryHost::new(&[DELIVERY_SERVICE]);
+    let pins = [(DELIVERY_SERVICE, pipeline.fingerprint.as_str())];
+
+    // No delivery directory: the library's own sentence, and its code.
+    let nowhere = host.policy("", &pins).replace(path_str(host.delivery.path()), path_str(&host.delivery.path().join("not-here")));
+    with_policy(&nowhere, || {
+        let refused = run(&["delivery-key", "create", "-sn", DELIVERY_SERVICE, "--public-key-out", path_str(&host.key("nowhere.ek"))]);
+        assert_refused(&refused, "PROVIDER_ERROR");
+        assert!(stderr_of(&refused).contains("could not create a delivery key") && stderr_of(&refused).contains("install -d -m 0750"), "{}", stderr_of(&refused));
+        assert!(!host.key("nowhere.ek").exists());
+    });
+
+    with_policy(&host.policy("", &pins), || {
+        let (ek, ek_fingerprint) = host.create_delivery_key(DELIVERY_SERVICE, "host.ek");
+        let first = pipeline.sealed("first", DELIVERY_SERVICE, &ek, &ek_fingerprint, &DELIVERY_DEK);
+        assert_ok(&wrap_envelope_file(&host.key("first.key"), DELIVERY_SERVICE, &first, &[]), "wrap --dek-envelope-file");
+
+        // The key file is written, and then the envelope can't be
+        // recorded: exit 1, saying both, and the key file stays.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let second = pipeline.sealed("second", DELIVERY_SERVICE, &ek, &ek_fingerprint, &[0x5a; 32]);
+        let state = host.delivery.path().join("state");
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o500)).unwrap();
+        let unrecorded = wrap_envelope_file(&host.key("second.key"), DELIVERY_SERVICE, &second, &[]);
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+        if unsafe { libc::geteuid() } != 0 {
+            assert_eq!(unrecorded.status.code(), Some(1), "{}", stderr_of(&unrecorded));
+            assert!(stderr_of(&unrecorded).contains("the wrapped key was written to") && stderr_of(&unrecorded).contains("was not recorded as accepted"), "{}", stderr_of(&unrecorded));
+            assert!(stdout_of(&unrecorded).is_empty());
+        }
+        assert_eq!(unwrap_via_library(DELIVERY_SERVICE, &fs::read(host.key("second.key")).unwrap()), (status::OK, [0x5a; 32]));
+
+        // The service's KEK is gone: its delivery key can no longer be
+        // opened, and the provider's own reason is given.
+        // (A fresh envelope: as root the read-only state directory above
+        // stops nothing, and the second one was recorded after all.)
+        let third = pipeline.sealed("third", DELIVERY_SERVICE, &ek, &ek_fingerprint, &[0x5b; 32]);
+        fs::remove_file(host.secrets.path().join(DELIVERY_SERVICE)).unwrap();
+        let no_kek = wrap_envelope_file(&host.key("third.key"), DELIVERY_SERVICE, &third, &[]);
+        assert_refused(&no_kek, "PROVIDER_ERROR");
+        assert!(stderr_of(&no_kek).contains("no secret file provisioned for this service"), "{}", stderr_of(&no_kek));
+        assert!(!host.key("third.key").exists());
     });
 }

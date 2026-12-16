@@ -193,10 +193,7 @@ fn accept(service: &str, envelope: &[u8]) -> Vec<u8> {
 }
 
 fn refused(service: &str, envelope: &[u8]) -> AdminError {
-    match deliver(service, envelope) {
-        Ok(_) => panic!("the envelope was accepted"),
-        Err(e) => e,
-    }
+    deliver(service, envelope).map(|_| ()).expect_err("the envelope was accepted")
 }
 
 fn reason(service: &str, envelope: &[u8]) -> &'static str {
@@ -780,9 +777,10 @@ fn create_is_idempotent_and_needs_a_kek() {
 #[test]
 #[serial]
 fn under_the_production_model_only_root_manages_delivery_keys() {
-    if crate::secure_file::skip_as_root() {
-        return;
-    }
+    (!crate::secure_file::skip_as_root()).then(only_root_manages_delivery_keys);
+}
+
+fn only_root_manages_delivery_keys() {
     let service = "com.company.dkroot";
     let host = fresh_host(service);
     let policy = Host::policy_text(host.dir.path(), "", &[]);
@@ -928,11 +926,11 @@ fn show_reveals_the_public_key_without_a_provider_and_changes_nothing() {
 
     // It needs no KEK and no root: under the production model, as an
     // ordinary user, where create is refused.
-    if !crate::secure_file::skip_as_root() {
+    (!crate::secure_file::skip_as_root()).then(|| {
         let _production = TestPolicy::write(&format!("security_model = \"production\"\n{}", Host::policy_text(host.dir.path(), "", &[])));
         assert_eq!(create_delivery_key(service).err().unwrap().status, status::KEK_ACCESS_DENIED);
         assert_eq!(show_delivery_key(service, false).unwrap().id, new.id);
-    }
+    });
     // An untrusted or malformed key file is refused, never shown.
     chmod(&host.path(&format!("{service}.dk")), 0o444);
     assert_eq!(show_delivery_key(service, false).err().unwrap().status, status::FILE_UNTRUSTED);
@@ -1347,6 +1345,7 @@ fn a_delivery_key_file_round_trips_and_every_other_shape_is_malformed() {
 // The `envelope` fuzz target's fixed host is the vectors' host: its
 // constants are spelled out in `fuzz_support`, and held to the file here.
 #[test]
+#[serial]
 #[cfg(hkdfguard_test_paths)]
 fn the_fuzz_target_s_fixed_host_is_the_vectors_host() {
     use crate::fuzz_support::{envelope_check, envelope_host, envelope_parse};
@@ -1360,6 +1359,17 @@ fn the_fuzz_target_s_fixed_host_is_the_vectors_host() {
     // invalid vector that needs no decryption its reason.
     let base = unhex(v["valid"].as_array()[2]["envelope"].as_str());
     assert_eq!(envelope_check(&base, None), Ok(()));
+    // The two file parsers and the replay rule, as the fuzz targets reach them.
+    use crate::fuzz_support::{delivery_key_file_parse, delivery_replay_step, delivery_state_file_parse};
+    let state = delivery_replay_step(None, 100, &[7; 16], 500).unwrap();
+    assert_eq!(delivery_state_file_parse(&state), Some((100, vec![(100, [7; 16])], state.clone())));
+    assert_eq!(delivery_replay_step(Some(&state), 100, &[7; 16], 500), None);
+    assert_eq!(delivery_state_file_parse(b"HKDS"), None);
+    assert_eq!(delivery_key_file_parse(b"HKDK"), None);
+    let _policy = crate::policy::allow_ephemeral_policy_for_tests();
+    provider::create_kek("com.company.fuzzsupport").unwrap();
+    let key_file = DeliveryKeyFile { created_at: 1, ek: vector_ek(), wrapped_seed: crypto::wrap_delivery_seed("com.company.fuzzsupport", &[1; 64]).unwrap() };
+    assert_eq!(delivery_key_file_parse(&key_file.to_bytes()), Some(key_file.to_bytes()));
     assert_eq!(envelope_parse(&base).unwrap().service, envelope_host::SERVICE);
     for case in v["invalid"].as_array() {
         let expected = case["reason"].as_str();
@@ -1370,4 +1380,222 @@ fn the_fuzz_target_s_fixed_host_is_the_vectors_host() {
             assert_eq!(got.map_err(audit::code_name), Err(expected), "{}", case["name"].as_str());
         }
     }
+}
+
+// ---------------------------------------------------------------------
+// The failures a host can meet that are not the envelope's doing.
+// ---------------------------------------------------------------------
+
+#[test]
+#[serial]
+fn files_and_directories_this_account_cannot_use_are_refused_by_name() {
+    let unprivileged = !crate::secure_file::skip_as_root();
+    let service = "com.company.dkaccess";
+    let host = fresh_host(service);
+    let _now = test_seams::set_now(vector_now());
+    let key = create_delivery_key(service).unwrap();
+    let envelope = |id: u8| Sealed { ek: key.encapsulation_key.clone(), ..Sealed::new(service, id) }.bytes();
+    accept(service, &envelope(1));
+    let (dk, state, lock) = (host.path(&format!("{service}.dk")), host.path(&format!("state/{service}.state")), host.path(&format!("state/{service}.lock")));
+
+    // What the OS refuses to open is FILE_ACCESS_DENIED, not "untrusted".
+    unprivileged.then(|| {
+        for (file, mode) in [(&dk, 0o400), (&state, 0o640), (&lock, 0o640)] {
+            chmod(file, 0o000);
+            let e = refused(service, &envelope(2));
+            chmod(file, mode);
+            assert_eq!(e.status, status::FILE_ACCESS_DENIED, "{}: {}", file.display(), e.message);
+            assert!(e.message.contains("can't be read by this account"), "{}", e.message);
+        }
+        // A delivery directory that can't be searched.
+        chmod(host.dir.path(), 0o600);
+        let e = refused(service, &envelope(2));
+        chmod(host.dir.path(), 0o700);
+        assert_eq!(e.status, status::FILE_UNTRUSTED, "{}", e.message);
+        // A state directory nothing can be created in, for a service's first delivery.
+        std::fs::remove_file(&lock).unwrap();
+        chmod(&host.path("state"), 0o500);
+        let e = refused(service, &envelope(2));
+        chmod(&host.path("state"), 0o700);
+        assert_eq!(e.status, status::PROVIDER_ERROR);
+        assert!(e.message.contains("delivery lock file") && e.message.contains("could not be created"), "{}", e.message);
+    });
+
+    // A symlink where the delivery lock belongs is not followed.
+    let _ = std::fs::remove_file(&lock);
+    std::os::unix::fs::symlink(&state, &lock).unwrap();
+    let e = refused(service, &envelope(3));
+    assert_eq!(e.status, status::FILE_UNTRUSTED, "{}", e.message);
+    std::fs::remove_file(&lock).unwrap();
+    // A file where the state directory belongs.
+    let aside = host.path("state-aside");
+    std::fs::rename(host.path("state"), &aside).unwrap();
+    std::fs::write(host.path("state"), b"").unwrap();
+    let e = refused(service, &envelope(4));
+    assert!(e.status == status::FILE_UNTRUSTED && e.message.contains("is not a directory"), "{}", e.message);
+    std::fs::remove_file(host.path("state")).unwrap();
+    std::fs::rename(&aside, host.path("state")).unwrap();
+    accept(service, &envelope(5));
+
+    // A key file holding an encapsulation key that fails the FIPS 203 check.
+    let mut bad = std::fs::read(&dk).unwrap();
+    bad[14..14 + EK_LEN].fill(0xff);
+    host.write_private(&format!("{service}.dk"), &bad);
+    let e = show_delivery_key(service, false).err().unwrap();
+    assert!(e.status == status::FILE_MALFORMED && e.message.contains("not a valid ML-KEM-1024 key"), "{}", e.message);
+
+    // A delivery directory whose path can't be resolved at all.
+    std::fs::write(host.path("plain-file"), b"").unwrap();
+    let _policy = TestPolicy::write(&Host::policy_text(&host.path("plain-file/below"), "", &[]));
+    let e = create_delivery_key(service).err().unwrap();
+    assert!(e.status == status::PROVIDER_ERROR && e.message.starts_with("delivery directory") && !e.message.contains("does not exist"), "{}", e.message);
+}
+
+#[test]
+#[serial]
+fn a_delivery_waits_for_the_service_s_lock_and_then_gives_up() {
+    use std::os::unix::io::AsRawFd;
+    let _host = Host::with_vector_key(&[ORDERS]);
+    let _now = test_seams::set_now(vector_now());
+    accept(ORDERS, &Sealed::new(ORDERS, 1).bytes());
+    let held = std::fs::File::open(_host.path(&format!("state/{ORDERS}.lock"))).unwrap();
+    // SAFETY (test only): a descriptor this test owns, and integer flags.
+    assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+    let _wait = test_seams::set_lock_wait(std::time::Duration::from_millis(150));
+    let e = refused(ORDERS, &Sealed::new(ORDERS, 2).bytes());
+    assert_eq!(e.status, status::PROVIDER_ERROR);
+    assert!(e.message.contains(&format!("the delivery lock of service \"{ORDERS}\"")) && e.message.contains("still held"), "{}", e.message);
+    drop(held);
+    accept(ORDERS, &Sealed::new(ORDERS, 2).bytes());
+}
+
+#[test]
+#[serial]
+fn a_key_file_written_but_an_envelope_not_recorded_is_reported() {
+    let host = Host::with_vector_key(&[ORDERS]);
+    let _now = test_seams::set_now(vector_now());
+    accept(ORDERS, &Sealed::new(ORDERS, 1).bytes());
+    let (wrapped, pending) = deliver(ORDERS, &Sealed::new(ORDERS, 2).bytes()).unwrap();
+    assert!(format!("{pending:?}").contains("PendingDelivery") && format!("{pending:?}").contains(ORDERS));
+    (!crate::secure_file::skip_as_root()).then(|| {
+        // The state directory stops taking writes after the wrap.
+        chmod(&host.path("state"), 0o500);
+        let e = pending.commit().unwrap_err();
+        chmod(&host.path("state"), 0o700);
+        assert_eq!(e.status, status::PROVIDER_ERROR);
+        assert!(e.message.contains("could not be recorded"), "{}", e.message);
+        let record = audit::captured_containing("op=wrap_envelope result=PROVIDER_ERROR").pop().unwrap();
+        assert!(record.contains("event=2005 "), "{record}");
+        // Not recorded: it may be delivered again, and no temporary file is left.
+        assert_eq!(host.state(ORDERS).unwrap().entries.len(), 1);
+        assert!(std::fs::read_dir(host.path("state")).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().starts_with('.')));
+        accept(ORDERS, &Sealed::new(ORDERS, 2).bytes());
+    });
+    assert_eq!(opens_to(ORDERS, &wrapped), vector_dek());
+}
+
+#[test]
+#[serial]
+fn a_protected_stack_that_cannot_be_made_fails_the_call_and_leaves_nothing() {
+    use super::wiped_stack::test_seams::{fail_next, Fault};
+    let service = "com.company.dkstack";
+    let host = fresh_host(service);
+    let _now = test_seams::set_now(vector_now());
+    // Key generation.
+    fail_next(Fault::ThreadNotStarted);
+    let e = create_delivery_key(service).err().unwrap();
+    assert_eq!(e.status, status::MEMORY_PROTECTION_FAILED, "{}", e.message);
+    assert!(!host.path(&format!("{service}.dk")).exists(), "no key file is written");
+    let key = create_delivery_key(service).unwrap();
+    // Step 8.
+    let envelope = Sealed { ek: key.encapsulation_key, ..Sealed::new(service, 1) }.bytes();
+    fail_next(Fault::ThreadNotStarted);
+    let e = refused(service, &envelope);
+    assert_eq!(e.status, status::MEMORY_PROTECTION_FAILED, "{}", e.message);
+    assert!(host.state(service).is_none());
+    let record = audit::captured_containing("op=wrap_envelope result=MEMORY_PROTECTION_FAILED").pop().unwrap();
+    assert!(record.contains("event=2005 ") && record.contains(service), "{record}");
+    accept(service, &envelope);
+}
+
+#[test]
+#[serial]
+fn a_service_remembers_at_most_255_envelopes_of_one_second() {
+    let host = Host::with_vector_key(&[ORDERS]);
+    let now = vector_now();
+    let _now = test_seams::set_now(now);
+    let created_at = now - 60;
+    let full = ReplayState { floor: created_at, entries: (0..255u16).map(|n| (created_at, [n as u8; 16])).collect() };
+    std::fs::write(host.path(&format!("state/{ORDERS}.state")), full.to_bytes()).unwrap();
+    chmod(&host.path(&format!("state/{ORDERS}.state")), 0o640);
+    let e = refused(ORDERS, &Sealed { envelope_id: *b"the-256th-of-it!", ..Sealed::new(ORDERS, 0) }.bytes());
+    assert_eq!(e.status, status::ENVELOPE_REPLAYED);
+    assert!(e.message.contains("255 envelopes") && e.message.contains("the most a host keeps"), "{}", e.message);
+}
+
+#[test]
+#[serial]
+fn retiring_a_kek_reports_each_delivery_file_it_could_not_remove() {
+    let service = "com.company.dkleftover";
+    let host = fresh_host(service);
+    // No delivery directory at all: nothing to remove, nothing to report.
+    {
+        let _nowhere = TestPolicy::write(&Host::policy_text(&host.path("not-here"), "", &[]));
+        assert_eq!(host::remove_service_files(service), Vec::<String>::new());
+        // A path that can't be resolved, and a policy that can't be used.
+        std::fs::write(host.path("plain-file"), b"").unwrap();
+        let _unresolvable = TestPolicy::write(&Host::policy_text(&host.path("plain-file/below"), "", &[]));
+        let problems = host::remove_service_files(service);
+        assert!(problems.len() == 1 && problems[0].starts_with("delivery directory"), "{problems:?}");
+        let _broken = TestPolicy::exact("not a policy [");
+        let problems = host::remove_service_files(service);
+        assert!(problems.len() == 1 && problems[0].contains("could not be determined"), "{problems:?}");
+    }
+    // A delivery directory that can't be trusted is not touched.
+    create_delivery_key(service).unwrap();
+    chmod(host.dir.path(), 0o770);
+    let problems = host::remove_service_files(service);
+    chmod(host.dir.path(), 0o700);
+    assert!(problems.len() == 1 && problems[0].contains("can't be trusted"), "{problems:?}");
+    assert!(host.path(&format!("{service}.dk")).exists());
+    // Something at a file's name that is not a file.
+    std::fs::create_dir(host.path(&format!("{service}.dk-prev"))).unwrap();
+    let problems = host::remove_service_files(service);
+    assert!(problems.len() == 1 && problems[0].contains(".dk-prev could not be removed") && problems[0].contains("Delete it by hand"), "{problems:?}");
+    assert!(!host.path(&format!("{service}.dk")).exists(), "the rest is removed all the same");
+}
+
+#[test]
+fn an_external_signer_s_public_key_must_be_one() {
+    let (ek, id, dek) = (vector_ek(), arr::<32>(&vectors()["delivery_key"]["id"]), vector_dek());
+    let e = seal_dek(&seal_request(&ek[..], &id, &dek, SealSigner::External(&[0u8; 100]))).err().unwrap();
+    assert!(e.status == status::INVALID_ARGUMENT && e.message.contains("signer's public key can't be used"), "{}", e.message);
+}
+
+#[test]
+fn an_envelope_s_debug_form_holds_none_of_its_bytes() {
+    let bytes = unhex(vectors()["valid"].as_array()[2]["envelope"].as_str());
+    let shown = format!("{:?}", format::parse(&bytes).unwrap());
+    assert_eq!(shown, format!("Envelope {{ len: {}, signed: true }}", bytes.len()));
+}
+
+#[test]
+fn delivery_audit_records_degrade_without_losing_the_record() {
+    let fields = audit::EnvelopeFields {
+        envelope_service: "com.company.auditshape",
+        envelope_id: &[0x5e; 16],
+        signer: &[1; 32],
+        delivery_key_id: &[2; 32],
+        created_at: 10,
+        expires_at: 20,
+    };
+    // A payload that does not parse still gets its hash recorded.
+    audit::envelope_wrapped("com.company.auditshape", &fields, b"not a payload");
+    let record = audit::captured_containing(&hexs(&[0x5e; 16])).pop().unwrap();
+    assert!(record.contains("provider=(unknown) kek_fingerprint=(unavailable) payload_sha256="), "{record}");
+    // A reason this version has no sentence for is still a 2012 warning.
+    audit::envelope_refused("com.company.auditshape", status::DELIVERY_UNSUPPORTED, None);
+    let record = audit::captured_containing("reason=DELIVERY_UNSUPPORTED").pop().unwrap();
+    assert!(record.starts_with("<84>") && record.contains("event=2012 ") && record.contains("it could not be accepted"), "{record}");
+    assert_eq!(audit::code_name(status::DELIVERY_UNSUPPORTED), "DELIVERY_UNSUPPORTED");
 }
