@@ -15,6 +15,18 @@
 //! allows -- and zeroed and unmapped as soon as the call returns, whatever
 //! it left there. The caller's stack never sees the secrets.
 //!
+//! **No fork while such a stack exists.** A fork on another thread, taken
+//! while a key operation is on its stack, would hand the child a process
+//! in which that stack is wiped (`MADV_WIPEONFORK`) but still known to the
+//! C library: glibc keeps a thread's control block at the top of a stack
+//! it is given, linked into its list of threads, and the child inherits
+//! the list with one member zeroed. What the child's C library then does
+//! with it is its own affair and has differed between versions; a child
+//! that crashes in the first call it makes is among the outcomes. So a
+//! `pthread_atfork` handler makes any fork wait until the operation has
+//! finished and its stack is gone -- a few milliseconds -- and the child
+//! never sees one.
+//!
 //! What still leaves the stack: whatever the closure writes through its
 //! borrows (this library's own buffers, in the protected mapping of
 //! `super::host` or self-wiping), and its return value, which callers keep
@@ -48,6 +60,8 @@ pub(crate) fn run<R: Send>(f: impl FnOnce() -> R + Send) -> Result<R, AdminError
 
 #[cfg(not(miri))]
 fn run_on_own_stack<R: Send>(f: impl FnOnce() -> R + Send) -> Result<R, AdminError> {
+    // Held until the stack is wiped and unmapped: no fork in between.
+    let _no_fork = fork_gate::hold();
     let pages = SecurePages::new(STACK_LEN, Options { guard_pages: true, secretmem: false })
         .map_err(|e| failed(format!("the stack could not be mapped ({e})")))?;
     // Best effort: with a small RLIMIT_MEMLOCK the stack stays swappable,
@@ -67,11 +81,82 @@ fn run_on_own_stack<R: Send>(f: impl FnOnce() -> R + Send) -> Result<R, AdminErr
     let mut job: &mut (dyn FnMut() + Send) = &mut job;
     let spawned = spawn_and_join(&pages, &mut job);
     drop(pages); // zeroed, then unmapped
+    drop(_no_fork); // only now may a fork go ahead
     spawned.map_err(|e| failed(format!("its thread could not be started ({e})")))?;
     match outcome {
         Some(Ok(result)) => Ok(result),
         Some(Err(panic)) => std::panic::resume_unwind(panic),
         None => Err(failed("the operation did not run".to_string())),
+    }
+}
+
+/// Keeps `fork` out while a wiped stack exists (see the module docs): one
+/// process-wide mutex, held by [`run`] for the life of its stack and taken
+/// by every fork, in its `pthread_atfork` prepare handler, for the
+/// duration of the fork itself.
+#[cfg(not(miri))]
+mod fork_gate {
+    use std::cell::UnsafeCell;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Gate(UnsafeCell<libc::pthread_mutex_t>);
+    // SAFETY: a pthread mutex is made to be shared between threads; it is
+    // only ever touched through the pthread_mutex_* calls below.
+    unsafe impl Sync for Gate {}
+
+    static GATE: Gate = Gate(UnsafeCell::new(libc::PTHREAD_MUTEX_INITIALIZER));
+
+    /// Forks waiting for the gate. A pthread mutex is not fair: a thread
+    /// that releases it and takes it again at once, as back-to-back key
+    /// operations do, can keep a waiting fork out indefinitely. So an
+    /// operation about to start lets every waiting fork go first.
+    static FORKS_WAITING: AtomicUsize = AtomicUsize::new(0);
+
+    fn lock() {
+        // SAFETY: GATE is a statically initialised mutex that lives for
+        // the whole process.
+        unsafe { libc::pthread_mutex_lock(GATE.0.get()) };
+    }
+
+    extern "C" fn lock_for_fork() {
+        FORKS_WAITING.fetch_add(1, Ordering::SeqCst);
+        lock();
+        FORKS_WAITING.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    extern "C" fn unlock() {
+        // SAFETY: as above; called by the thread that locked it -- `Held`'s
+        // owner, or the forking thread after its prepare handler (in the
+        // child, the copy of that thread, which is the only one there).
+        unsafe { libc::pthread_mutex_unlock(GATE.0.get()) };
+    }
+
+    /// The gate, held: released when dropped.
+    pub(super) struct Held(());
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            unlock();
+        }
+    }
+
+    /// Takes the gate, registering the fork handlers the first time.
+    /// Operations therefore run one at a time, which costs nothing: each
+    /// is a few milliseconds, and the callers are setup commands.
+    pub(super) fn hold() -> Held {
+        static REGISTERED: std::sync::Once = std::sync::Once::new();
+        REGISTERED.call_once(|| {
+            // SAFETY: three `extern "C" fn()` handlers that only lock or
+            // unlock GATE: a fork takes it before forking and both sides
+            // release it after. Registration failing (ENOMEM) leaves the
+            // library as it was before this gate existed.
+            unsafe { libc::pthread_atfork(Some(lock_for_fork), Some(unlock), Some(unlock)) };
+        });
+        while FORKS_WAITING.load(Ordering::SeqCst) > 0 {
+            std::thread::sleep(std::time::Duration::from_micros(50));
+        }
+        lock();
+        Held(())
     }
 }
 
@@ -180,6 +265,82 @@ mod tests {
             if n == 0 { u32::from(pad[0]) } else { 1 + depth(n - 1) }
         }
         assert_eq!(run(|| depth(600)).unwrap(), 600);
+    }
+
+    // A process may fork at any moment, on any thread, while a key
+    // operation is on its stack on another. The child must be a working
+    // process: glibc keeps a thread's control block at the top of a stack
+    // it was given, and walks every thread's in the child of a fork.
+    #[test]
+    fn a_fork_during_a_key_operation_leaves_a_working_child() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static STOP: AtomicBool = AtomicBool::new(false);
+        let busy = std::thread::spawn(|| {
+            while !STOP.load(Ordering::Relaxed) {
+                run(|| std::thread::sleep(std::time::Duration::from_micros(300))).unwrap();
+            }
+        });
+        let mut statuses = Vec::new();
+        for _ in 0..300 {
+            // SAFETY (test only): fork has no preconditions; the child calls only _exit.
+            let child = unsafe { libc::fork() };
+            assert!(child >= 0, "fork failed");
+            if child == 0 {
+                // SAFETY: _exit takes an integer and never returns.
+                unsafe { libc::_exit(7) };
+            }
+            let mut status = 0;
+            // SAFETY: `child` is this process's child; `status` is a valid out-parameter.
+            assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+            statuses.push(status);
+        }
+        STOP.store(true, Ordering::Relaxed);
+        busy.join().unwrap();
+        let bad: Vec<_> = statuses.iter().filter(|s| !(libc::WIFEXITED(**s) && libc::WEXITSTATUS(**s) == 7)).collect();
+        assert!(bad.is_empty(), "{} of {} children did not exit normally: first status {:#x}", bad.len(), statuses.len(), bad[0]);
+    }
+
+    // The gate itself, shown directly: a fork taken while an operation is
+    // on its stack returns only once the operation has finished.
+    #[test]
+    fn a_fork_waits_for_a_key_operation_to_finish() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static STARTED: AtomicBool = AtomicBool::new(false);
+        static FINISHED: AtomicBool = AtomicBool::new(false);
+        let busy = std::thread::spawn(|| {
+            run(|| {
+                STARTED.store(true, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                FINISHED.store(true, Ordering::SeqCst);
+            })
+            .unwrap();
+        });
+        while !STARTED.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        // SAFETY (test only): fork has no preconditions; the child calls only _exit.
+        let child = unsafe { libc::fork() };
+        let finished_before_the_fork_returned = FINISHED.load(Ordering::SeqCst);
+        if child == 0 {
+            // SAFETY: _exit takes an integer and never returns.
+            unsafe { libc::_exit(if finished_before_the_fork_returned { 7 } else { 8 }) };
+        }
+        assert!(child > 0, "fork failed");
+        let mut status = 0;
+        // SAFETY: `child` is this process's child; `status` is a valid out-parameter.
+        assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+        busy.join().unwrap();
+        assert!(finished_before_the_fork_returned, "the fork did not wait for the operation");
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 7, "the child saw an unfinished operation: {status:#x}");
+        // And a fork with no operation running is not held up.
+        // SAFETY (test only): as above.
+        let child = unsafe { libc::fork() };
+        if child == 0 {
+            // SAFETY: as above.
+            unsafe { libc::_exit(0) };
+        }
+        // SAFETY: as above.
+        assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
     }
 
     #[test]

@@ -65,9 +65,12 @@ Requires(pre):  /usr/bin/getent
 Requires(pre):  /usr/sbin/groupadd
 # %%post creates the TPM key directory when it is missing.
 Requires(post): /usr/bin/install
-# The group %%pre creates. SUSE's rpm turns the TPM key directory's
-# %%attr group into a Requires on group(hkdfguard), so say who provides it.
+# The groups %%pre creates. SUSE's rpm turns the %%attr group of a
+# directory in %%files -- the TPM key directory's hkdfguard, the delivery
+# directory's hkdfguard-deployers -- into a Requires on group(<name>), so
+# say who provides each.
 Provides:       group(hkdfguard)
+Provides:       group(hkdfguard-deployers)
 
 %description -n %{libpkg} %{common_description}
 

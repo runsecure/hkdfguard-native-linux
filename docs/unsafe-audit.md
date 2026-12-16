@@ -39,9 +39,9 @@ comments and its own accommodations.
 ## Method
 
 1. **Inventory.** Every `unsafe` block, `unsafe impl` and `unsafe fn` in
-   the crate. At 0.9.4: 197 blocks (188 at 0.9.3, 176 before the December
-   review, 129 at 0.9.2), six `unsafe fn`s and two `unsafe impl`s, all in
-   the 0.9.3 code and listed below.
+   the crate. At 0.9.4: 212 blocks (188 at 0.9.3, 176 before the December
+   review, 129 at 0.9.2), six `unsafe fn`s and three `unsafe impl`s: two in
+   the 0.9.3 code and one, the fork gate's, in 0.9.4, all listed below.
 2. **Documentation.** `cargo clippy -- -W clippy::undocumented_unsafe_blocks`
    reports no block without a safety comment.
 3. **Review.** Each comment's claim checked against the surrounding code:
@@ -354,6 +354,19 @@ values in their own stack frames.
 | **`trampoline` turns its argument back into `&mut &mut (dyn FnMut() + Send)`.** The pointer is the one `spawn_and_join` passed, and its target outlives the thread. | The reference lives in `run`'s frame, which is blocked in `pthread_join` until the thread has ended; nothing else touches it meanwhile. The thread is always joined, never detached. |
 | No panic unwinds out of the `extern "C"` entry point. | The closure `run` builds wraps the caller's in `catch_unwind` and stores the result; `run` re-raises it on the calling thread, after the wipe. |
 | The closure's borrows are sound across threads. | `run` requires `Send` of the closure and its result, and returns only after the join, so the borrowed data is used by one thread at a time. |
+
+**The fork gate** (the same file). A fork on another thread while such a
+stack exists would give the child a C library that still lists a thread
+whose control block, at the top of that stack, has been wiped
+(`MADV_WIPEONFORK`). So every fork waits for the operation to finish:
+
+| Invariant | Where it is established |
+|---|---|
+| **`pthread_mutex_lock` and `unlock` on `GATE`** take a mutex that is initialised and lives for the whole process. | A `static` holding `PTHREAD_MUTEX_INITIALIZER`. |
+| It is unlocked only by the thread that locked it. | `run` locks it and unlocks it through a guard it owns. A fork locks it in its prepare handler and unlocks it in the parent and child handlers, which run on the forking thread and, in the child, on its only thread, the copy of that one. |
+| **`unsafe impl Sync for Gate`**: the cell is touched only through the pthread calls. | The module is private and has no other access. |
+| **`pthread_atfork`** is given three `extern "C" fn()` that only lock or unlock the gate and count waiting forks in an atomic. | Registered once (`Once`). They allocate nothing and call nothing else. |
+| No deadlock: the thread holding the gate never forks, and never waits for one that does. | The closures `run` is given are calls into the crypto crates and this crate's own buffers. A waiting fork is let in before the next operation starts (`FORKS_WAITING`), so back-to-back operations cannot starve it. |
 
 An overrun of that stack reaches a guard page and ends the process; it
 cannot reach another mapping. Under Miri, which has no
