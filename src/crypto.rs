@@ -114,6 +114,18 @@ const FINGERPRINT_LABEL: &[u8] = b"hkdfguard-kek-fingerprint-v1";
 /// [`is_valid_secret_name`]), so where the label ends is never ambiguous.
 const SECRET_LABEL_PREFIX: &[u8] = b"hkdfguard-secret-v1/";
 
+/// SP 800-108 label for the wrapping key of a delivery key's seed
+/// (docs/specs/dek-delivery-v1.md §5.2). Its own label, so a wrapped seed
+/// can never open as a DEK or a secret, and no DEK or secret as a seed.
+#[cfg(feature = "delivery")]
+const DELIVERY_KEY_LABEL: &[u8] = b"hkdfguard-delivery-key-v1";
+#[cfg(feature = "delivery")]
+const _: () = assert!(DELIVERY_KEY_LABEL.len() <= MAX_LABEL_LEN);
+
+/// The FIPS 203 seed (`d || z`) an ML-KEM-1024 delivery key is derived from.
+#[cfg(feature = "delivery")]
+pub(crate) const DELIVERY_SEED_LEN: usize = 64;
+
 /// Longest secret name, in bytes.
 pub const SECRET_NAME_MAX_LEN: usize = 64;
 
@@ -154,7 +166,7 @@ const OUTPUT_BITS: u32 = 256;
 /// One SP 800-108 counter-mode block, the input to a single PRF call:
 /// `[i]_32 || Label || 0x00 || Context || [L]_32` with `i = 1`, both
 /// integers big-endian as the standard specifies.
-fn kdf_block(label: &[u8], context: &[u8]) -> Vec<u8> {
+pub(crate) fn kdf_block(label: &[u8], context: &[u8]) -> Vec<u8> {
     let mut block = Vec::with_capacity(4 + label.len() + 1 + context.len() + 4);
     block.extend_from_slice(&1u32.to_be_bytes()); // [i]_32: the first and only block
     block.extend_from_slice(label);
@@ -229,6 +241,44 @@ pub const MAX_WRAPPED_LEN: usize = FIXED_WRAPPED_LEN + MAX_KEY_ID_LEN;
 /// as `HKDFGUARD_SECRET_WRAPPED_MAX_LEN` in `include/hkdfguard.h`.
 pub const MIN_SECRET_WRAPPED_LEN: usize = FIXED_WRAPPED_LEN - DEK_LEN + SECRET_BLOCK_LEN;
 pub const MAX_SECRET_WRAPPED_LEN: usize = MIN_SECRET_WRAPPED_LEN + MAX_KEY_ID_LEN;
+
+/// Smallest and largest wrapped delivery seed: as for a DEK, with the
+/// 64-byte seed in place of the DEK.
+#[cfg(feature = "delivery")]
+pub(crate) const MIN_DELIVERY_SEED_WRAPPED_LEN: usize = FIXED_WRAPPED_LEN - DEK_LEN + DELIVERY_SEED_LEN;
+#[cfg(feature = "delivery")]
+pub(crate) const MAX_DELIVERY_SEED_WRAPPED_LEN: usize = MIN_DELIVERY_SEED_WRAPPED_LEN + MAX_KEY_ID_LEN;
+
+/// Wraps a delivery key's seed for `service` under its KEK: the protocol
+/// of [`wrap`], under [`DELIVERY_KEY_LABEL`].
+#[cfg(feature = "delivery")]
+pub(crate) fn wrap_delivery_seed(service: &str, seed: &[u8; DELIVERY_SEED_LEN]) -> Result<Vec<u8>> {
+    seal(DELIVERY_KEY_LABEL, service, seed)
+}
+
+/// Reverses [`wrap_delivery_seed`] into the caller's buffers, as
+/// [`unwrap_into`] does for a DEK: the PRF outputs go to `prf_out`, and
+/// the seed is decrypted in place in `seed`. The wrapping key is wiped on
+/// return; on an error so are `seed` and the fingerprint.
+#[cfg(feature = "delivery")]
+pub(crate) fn unwrap_delivery_seed_into(
+    service: &str,
+    wrapped: &[u8],
+    prf_out: &mut [[u8; 32]; 2],
+    seed: &mut [u8; DELIVERY_SEED_LEN],
+) -> Result<()> {
+    open_core(DELIVERY_KEY_LABEL, service, wrapped, prf_out, &mut seed[..])
+}
+
+/// Whether `wrapped` has the shape [`wrap_delivery_seed`] produces: a
+/// well-formed payload holding a 64-byte plaintext, with a `key_id` no
+/// longer than any wrap records. Needs no key.
+#[cfg(feature = "delivery")]
+pub(crate) fn is_wrapped_delivery_seed(wrapped: &[u8]) -> bool {
+    (MIN_DELIVERY_SEED_WRAPPED_LEN..=MAX_DELIVERY_SEED_WRAPPED_LEN).contains(&wrapped.len())
+        && Payload::from_bytes(wrapped)
+            .is_ok_and(|p| p.ciphertext.len() == DELIVERY_SEED_LEN + TAG_LEN && p.key_id.len() <= MAX_KEY_ID_LEN)
+}
 
 /// The KEK fingerprint and a payload's wrapping key, from one PRF call to
 /// the provider (see the module doc). For tests, which want the wrapping

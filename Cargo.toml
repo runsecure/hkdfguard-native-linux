@@ -1,6 +1,6 @@
 [package]
 name = "hkdfguard"
-version = "0.9.3"
+version = "0.9.4"
 edition = "2021"
 license = "MPL-2.0"
 description = "Linux implementation of HKDFGuard: HMAC-SHA-256 KDF (SP 800-108) -> AES-256-GCM DEK wrapping with a pluggable, priority-ordered KEK provider chain (TPM2, PKCS#11, external secret, ephemeral)."
@@ -56,6 +56,21 @@ base64ct = { version = "1.8", features = ["alloc"] }
 serde = { version = "1", features = ["derive"] }
 toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
 
+# Envelope delivery (ADR-0004, docs/specs/dek-delivery-v1.md): the
+# `delivery` feature. Both crates are pre-1.0 and still changing, so each
+# is pinned to an exact version: a bump is its own reviewed change, and the
+# NIST ACVP vectors under tests/data/acvp/ must pass on it. ADR-0004 §7 is
+# the maintainer approval for these two as new cryptographic libraries.
+# ML-KEM-1024 (FIPS 203): the host's delivery key, which an envelope's DEK
+# is encapsulated to. zeroize: the expanded decapsulation key wipes itself
+# when dropped. alloc: that key is kept in one heap allocation, not moved
+# about on the stack.
+ml-kem = { version = "=0.3.8", optional = true, default-features = false, features = ["alloc", "zeroize"] }
+# ML-DSA-87 (FIPS 204): the signature a pinned signer puts on an envelope.
+# zeroize: a signing key (seal-dek --sign-key, in the pipeline) wipes
+# itself when dropped. alloc: as for ml-kem. The host only ever verifies.
+ml-dsa = { version = "=0.1.3", optional = true, default-features = false, features = ["alloc", "zeroize"] }
+
 # Optional hardware-backed provider dependencies. Not enabled by default
 # because they require system libraries (tpm2-tss / a PKCS#11 module) that
 # are not present on every build host. See README.md "Build & verification matrix".
@@ -86,9 +101,16 @@ toml = { version = "1", default-features = false, features = ["std", "parse", "s
 # software-backed (locally-generated, filesystem-encrypted-at-rest) KEK
 # provider: deployments without TPM2/PKCS#11 hardware are expected to
 # provision a KEK via external-secret instead.
-default = ["external-secret", "ephemeral"]
+default = ["external-secret", "ephemeral", "delivery"]
 external-secret = []
 ephemeral = []
+# Signed, ML-KEM-encrypted DEK delivery (ADR-0004,
+# docs/specs/dek-delivery-v1.md): `wrap --dek-envelope-*`, `delivery-key`,
+# `seal-dek` and the other pipeline commands. Pure Rust, so it ships in
+# `default` and in every distribution package. Without it those commands
+# and flags are still recognized and fail with DELIVERY_UNSUPPORTED, and a
+# policy that requires signed delivery is invalid.
+delivery = ["dep:ml-kem", "dep:ml-dsa"]
 # Hardware-backed providers: opt in per-deployment.
 tpm2 = ["dep:tss-esapi"]
 pkcs11 = ["dep:cryptoki"]

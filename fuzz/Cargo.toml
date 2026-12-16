@@ -132,3 +132,24 @@ path = "fuzz_targets/aead_threads.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "envelope"
+path = "fuzz_targets/envelope.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "delivery_key_file"
+path = "fuzz_targets/delivery_key_file.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "delivery_state_file"
+path = "fuzz_targets/delivery_state_file.rs"
+test = false
+doc = false
+bench = false

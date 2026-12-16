@@ -338,6 +338,8 @@ fn compiled_provider_types() -> Vec<ProviderType> {
 /// `pkcs11::MODULES`). That is a library handle, not authority -- every
 /// session and login is still per call.
 fn construct_provider(provider_type: ProviderType) -> Option<Arc<dyn KekProvider>> {
+    #[cfg(test)]
+    PROVIDERS_CONSTRUCTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     match provider_type {
         #[cfg(feature = "tpm2")]
         ProviderType::Tpm2 => Some(Arc::new(tpm2::Tpm2Provider::new())),
@@ -351,6 +353,12 @@ fn construct_provider(provider_type: ProviderType) -> Option<Arc<dyn KekProvider
         _ => None,
     }
 }
+
+/// Test-only: how many times a provider has been constructed, which every
+/// call that reaches a KEK does first. A test that must show a refusal
+/// reached no provider reads it before and after.
+#[cfg(test)]
+pub(crate) static PROVIDERS_CONSTRUCTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The provider types this process is currently allowed to use, in
 /// try-order: the compiled-in list ([`compiled_provider_types`]), filtered

@@ -44,8 +44,15 @@ FLAGS = [
     "--secret-name", "-sid", "--secret-stdin", "--secret-file", "--base64", "--stdout", "--secret-name=x",
     "--algorithm", "-alg", "--value", "-v", "--value-stdin", "--value-file", "--purpose", "--aad-hex", "--raw",
     "aesgcm256", "chachapoly", "configuration", "cache", "none",
+    # Envelope delivery (docs/specs/dek-delivery-v1.md §8).
+    "--dek-envelope-stdin", "--dek-envelope-file", "--public-key-out", "--private-key-out", "--public-key", "--to",
+    "--to-fingerprint", "--expires-in", "--out", "--sign-key", "--unsigned", "--signer-public-key", "--message-out",
+    "--mu-out", "--envelope", "--signature", "create", "rotate", "fingerprint", "15m", "1h", "59", "86401", "--expires-in=1h",
 ]
-SUBCOMMANDS = ["provision", "wrap", "protect", "retire", "decrypt", "Wrap", "Protect", "Decrypt", "unwrap", "", "--help", "help", "-h"]
+SUBCOMMANDS = [
+    "provision", "wrap", "protect", "retire", "decrypt", "Wrap", "Protect", "Decrypt", "unwrap", "", "--help", "help", "-h",
+    "delivery-key", "delivery-signer", "signer-key", "seal-dek", "attach-signature", "Seal-Dek", "delivery",
+]
 ALGORITHMS = ["aesgcm256", "chachapoly", "aesgcm256", "chachapoly", "aes-256-gcm", "AESGCM256", "", "1", "chacha"]
 PURPOSES = ["configuration", "cache", "none", "Configuration", "", "secrets"]
 SECRET_NAMES = ["vault.password", "ssl.certificate", "a", "0", "db_admin-2", "x" * 64]
@@ -240,11 +247,20 @@ class Worker:
         if sub == "wrap":
             argv += [r.choice(["--key-file-path", "-kf"]), self.key_path()]
             argv += [r.choice(["--service-name", "-sn"]), svc]
-            if r.random() < 0.6:
+            source = r.random()
+            if source < 0.5:
                 argv.append("--dek-stdin")
                 stdin = self.stdin_content()
-            else:
+            elif source < 0.8:
                 argv += ["--dek-file", self.dek_file()]
+            elif source < 0.9:
+                # An envelope: whatever the DEK inputs are, as raw bytes.
+                # Never accepted (no delivery key, no pinned signer here),
+                # so the key file must never be written.
+                argv.append("--dek-envelope-stdin")
+                stdin = self.stdin_content()
+            else:
+                argv += ["--dek-envelope-file", self.dek_file()]
             if r.random() < 0.3:
                 argv.append(r.choice(["--force", "-f"]))
             if r.random() < 0.3:

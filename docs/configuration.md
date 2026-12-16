@@ -12,6 +12,7 @@ is read from environment variables.
 - [Example policies](#example-policies)
 - [Security model: who may provision, wrap and unwrap](#security-model-who-may-provision-wrap-and-unwrap)
 - [Who can use the keys](#who-can-use-the-keys)
+- [Envelope delivery](#envelope-delivery): [the delivery directory](#the-delivery-directory)
 - [Policy reference](#policy-reference)
 
 ## How the provider is chosen
@@ -893,6 +894,11 @@ permissions so that only the service's own account can do both.
 | External secret `<dir>/<service>` | root, `0400`; or `root:<group> 0440`; the service's user only under the developer model or with a pinned key | Only that service (or the pod's `fsGroup`) |
 | Wrapped key files (CLI output) | root or a deployer, `:<service-group> 0640` | Only that service can read its wrapped DEK; under the production model, only root's and deployers' are trusted |
 | Folder holding key files | root or a deployer; `root:hkdfguard-deployers 2775` to share it | Nobody untrusted can replace a key file |
+| `/var/lib/hkdfguard/delivery/` | `root:hkdfguard-deployers 0750` (the packages create it) | Envelope delivery: only root may add or replace a delivery key; its group is whoever delivers envelopes. See [The delivery directory](#the-delivery-directory) |
+| `/var/lib/hkdfguard/delivery/<service>.dk`, `<service>.dk-prev` | `root:<directory's group> 0440` (`delivery-key create` and `rotate` set it) | The service's current and previous delivery keys: the public key, and the private half sealed under the service's KEK |
+| `/var/lib/hkdfguard/delivery/.lock` | `root:<directory's group> 0440` (created with the first delivery key) | Empty; held while a delivery key is created, rotated or retired, or an envelope delivered |
+| `/var/lib/hkdfguard/delivery/state/` | `root:hkdfguard-deployers 2770` (the packages create it) | Deployers record accepted envelopes here |
+| `/var/lib/hkdfguard/delivery/state/<service>.state` | whoever ran `wrap`, `:<directory's group> 0640` | The service's replay state |
 
 The packages create two groups, from `packaging/hkdfguard.sysusers`
 (`/usr/lib/sysusers.d/hkdfguard.conf`), and never remove them, on
@@ -987,6 +993,162 @@ max_refresh_failures = 0
 allow_fail_open = true
 ```
 
+## Envelope delivery
+
+`hkdfguard wrap` can take a DEK in a signed, ML-KEM-encrypted *envelope*
+instead of as plaintext ([usage.md](usage.md#delivering-a-dek-in-an-envelope)
+has the workflow and the commands). The `[delivery]` table governs it.
+Every setting is optional, and with no `[delivery]` table at all plaintext
+delivery works exactly as before and every envelope is refused, because no
+signer is pinned.
+
+```toml
+[delivery]
+require_signed_delivery = ["com.company.orders"]
+
+[delivery.pinned_signers]
+"com.company.orders" = ["<64 hex>", "<64 hex>"]
+```
+
+| Setting | Default | Range | What it does |
+|---|---|---|---|
+| `key_dir` | `/var/lib/hkdfguard/delivery` | an absolute path | The delivery directory: each service's delivery keys and replay state (below). It is not the TPM key directory: a PKCS#11 or external-secret host has one too. |
+| `max_envelope_lifetime_seconds` | 3600 | 60–86400 | The longest lifetime (`expires_at − created_at`) an envelope may have and still be accepted. One setting for the host, not per service. The sender chooses a lifetime with `seal-dek --expires-in` and cannot see this limit, so keep the pipeline's value at or below it. |
+| `clock_skew_seconds` | 300 | 0–3600 | How far in the future, by this host's clock, an envelope's creation time may be. |
+| `require_signed_delivery` | nobody | `true`, `false`, or a list of service names | The services for which `hkdfguard wrap` refuses a plaintext DEK (`--dek-stdin`, `--dek-file`) with `SIGNED_DELIVERY_REQUIRED` and audit event 2013. `true` covers every service. |
+| `[delivery.pinned_signers]` | empty | per service: a list of 1 to 16 fingerprints, each exactly 64 hex characters | Who may sign envelopes for the service: the SHA-256 fingerprint of each allowed ML-DSA-87 public key. A service with no entry accepts no envelope (`ENVELOPE_SIGNER_UNTRUSTED`). |
+
+**Pinning a signer.** The library never writes the policy.
+`hkdfguard delivery-signer fingerprint --public-key <file> --service-name
+<service>` prints the line to add under `[delivery.pinned_signers]`; put it
+there as you put any other setting. A pin is a list so that a signer can be
+rotated with an overlap: add the new fingerprint, move the pipeline to the
+new key, remove the old one. Removing a fingerprint revokes that signer at
+the next `wrap`. Service names are quoted and compared case-insensitively,
+as in the `pinned_keys` tables.
+
+**A signer key signs delivery envelopes and nothing else.** Do not pin a
+key that has any other use. What tells an envelope's signature from any
+other signature by the same key is a label at the front of the signed
+bytes, which holds only while the key signs no other kind of message.
+
+**What makes the policy invalid.** As everywhere in the policy, a mistake
+here fails closed: every call fails with `HKDFGUARD_ERR_POLICY_INVALID`
+(-9), for every service, until it is corrected. The message names the key
+and the service.
+
+- An unknown key in `[delivery]`, a value of the wrong type, or one out of
+  range (`delivery.max_envelope_lifetime_seconds is ..., outside
+  60..=86400`).
+- A service name, in either place, that is not a valid service name, or
+  listed twice (two spellings that differ only in case are the same
+  service).
+- A fingerprint that is not exactly 64 hex characters, an empty list, a
+  list of more than 16, or the same fingerprint twice for one service. To
+  stop accepting envelopes for a service, remove its entry: an empty list
+  is refused.
+- `require_signed_delivery` naming a service with no entry in
+  `[delivery.pinned_signers]` (`... names "com.company.orders", which has no
+  entry in [delivery.pinned_signers], so nothing could be delivered to
+  it`). Plaintext would be refused by the setting and every envelope for
+  want of a signer.
+- `require_signed_delivery = true` with no signer pinned for any service.
+  With at least one pinned, `true` is valid, and a service with no pin of
+  its own can then receive nothing, plaintext or envelope, which is found
+  only when something is delivered to it.
+- `require_signed_delivery` set to `true` or to a non-empty list on a
+  build of the library without the `delivery` feature, which could never
+  accept an envelope. Every package is built with the feature.
+
+**Upgrade the library, then the policy.** A library from before envelope
+delivery refuses unknown tables like unknown keys, so it treats a policy
+containing `[delivery]` as invalid and fails every call. On each host,
+install the new library first and add the table afterwards. Rolling the
+library back means removing the table first.
+
+**`require_signed_delivery` is not a security boundary against local
+processes.** It is a rule of the CLI's `wrap`: the refusal is made from the
+command line and the policy alone, before the DEK is read. The C API never
+consults it. An application allowed to call the library can still call
+`hkdfguard_wrap_dek` with a DEK of its own for any service, as it always
+could. The setting governs the deployment workflow: it makes sure that what
+deployers deliver arrives signed.
+
+### The delivery directory
+
+```text
+<key_dir>/                       root:hkdfguard-deployers 0750
+<key_dir>/.lock                  root:<directory's group> 0440
+<key_dir>/<service>.dk           root:<directory's group> 0440   current delivery key
+<key_dir>/<service>.dk-prev      root:<directory's group> 0440   previous delivery key, after a rotation
+<key_dir>/state/                 root:hkdfguard-deployers 2770
+<key_dir>/state/<service>.state  <who ran wrap>:<directory's group> 0640   replay state
+```
+
+The packages create `/var/lib/hkdfguard/delivery` and its `state/` with
+these owners and modes, and leave existing ones as they are. The library
+never creates either. If you set another `key_dir`, or installed without
+the packages, create them as root; the error for a missing directory gives
+the same commands:
+
+```sh
+sudo install -d -m 0750 -o root -g hkdfguard-deployers /var/lib/hkdfguard/delivery
+sudo install -d -m 2770 -o root -g hkdfguard-deployers /var/lib/hkdfguard/delivery/state
+```
+
+- **The directory and the key files** are held to the TPM key directory's
+  rules: the directory and every directory above it must be owned by
+  whoever may create KEKs (root, under the production security model) and
+  changeable by nobody else; a key file must be a regular file, never a
+  symlink, with no access for others, and group-readable only when root
+  owns it. `delivery-key create` and `rotate` write the key files and the
+  lock file; nothing else should.
+- **`state/` and the state files** are held to the key-file rule instead,
+  because whoever runs `wrap` writes them: owned by root or a deployer, and
+  group-writable only through a deployer group. `state/` is setgid so that
+  a state file keeps the directory's group.
+- Under the developer security model both rules relax as they do for TPM
+  key files and wrapped key files.
+- **Whoever delivers an envelope must be in the directory's group**, to
+  read the delivery key, hold the lock and write the state. With the
+  packaged layout that is `hkdfguard-deployers`. Reading a `.dk` file
+  grants nothing by itself: the private half inside it is sealed under the
+  service's KEK.
+- A file that is present but untrusted or malformed is an error
+  (`FILE_UNTRUSTED`, `FILE_MALFORMED`), never treated as missing, so a
+  planted or damaged file can't pass for "no delivery key" or "nothing
+  delivered yet".
+- One lock (`.lock`) serializes `delivery-key create`, `rotate` and
+  `retire` and every envelope delivery on the host. A command waits up to
+  30 seconds for it.
+
+**Keep it on persistent storage.** The delivery directory is state, not
+configuration. A host that loses it (a container without a volume for it,
+on restart) loses its delivery keys, so envelopes sealed to them can no
+longer be opened, and its replay state. The pipeline must then be given,
+and pin, a new delivery key.
+
+**Replay state, and who can reset it.** After each accepted envelope the
+host records, per service, the creation time of the latest envelope
+accepted and the IDs of the envelopes accepted with that time. An envelope
+that was accepted before, or is older than the last one accepted, is
+refused (`ENVELOPE_REPLAYED`), which is what stops a recorded envelope
+being delivered again to put a retired DEK back. Three consequences:
+
+- Envelopes for a service must be delivered in the order they were sealed.
+  Those sealed in the same second may arrive in any order.
+- The state is per service, not per key file: a service with several key
+  files shares one sequence.
+- A deployer can delete or rewrite a state file, since deployers write
+  them, and restoring one from a backup has the same effect. The protection
+  then falls back to the envelope's own expiry: only an envelope that has
+  not yet expired can be replayed, one hour at most with the default
+  `max_envelope_lifetime_seconds`. A shorter limit narrows that window.
+  Someone who is neither root nor a deployer cannot change the file.
+
+`hkdfguard retire`, which deletes a service's KEK, also removes its `.dk`,
+`.dk-prev` and `.state` files.
+
 ## Policy reference
 
 Every setting, with its default. Only `[selection]` is required.
@@ -1056,6 +1218,16 @@ require_pinned_keys = true                       # only the services below have 
 
 [pkcs11.pinned_keys]                             # default: none
 "com.company.orders" = "<64 hex chars>"          # the fingerprint provision prints; or a list of them
+
+[delivery]                                       # envelope delivery; see "Envelope delivery"
+key_dir = "/var/lib/hkdfguard/delivery"          # delivery keys and replay state
+max_envelope_lifetime_seconds = 3600             # 60..86400
+clock_skew_seconds = 300                         # 0..3600
+require_signed_delivery = false                  # true | false | ["com.company.orders", ...]; default: nobody.
+                                                 # Every service it covers needs a pinned signer below
+
+[delivery.pinned_signers]                        # default: none (no envelope is accepted)
+"com.company.orders" = ["<64 hex chars>"]        # 1 to 16 fingerprints; the line delivery-signer fingerprint prints
 ```
 
 Notes:
@@ -1063,6 +1235,8 @@ Notes:
 - Set `provider` only with `mode = "require"`, and `level` only with
   `mode = "require-level"`. Any other combination is rejected.
 - All paths must be absolute.
+- A library older than envelope delivery refuses a policy containing
+  `[delivery]`. Upgrade the library on a host before adding the table.
 - Settings are checked whenever the policy is read, whichever provider ends
   up being used. For example, a `session_encryption` value other than
   `on` or `off` makes every call fail, even on a host that never uses its

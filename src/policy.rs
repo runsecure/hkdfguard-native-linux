@@ -208,6 +208,217 @@ struct PolicyFile {
     audit: AuditPolicy,
     #[serde(default)]
     session: RawSessionPolicy,
+    #[serde(default)]
+    delivery: RawDeliveryPolicy,
+}
+
+/// Envelope delivery (`[delivery]`): where the host keeps its delivery
+/// keys, how long an envelope may live, who may sign one for each service,
+/// and the services for which `wrap` takes nothing else
+/// (docs/specs/dek-delivery-v1.md §6). Every key is optional. Parsed and
+/// validated in every build, with or without the `delivery` feature, so
+/// one policy file serves both.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawDeliveryPolicy {
+    key_dir: Option<String>,
+    max_envelope_lifetime_seconds: Option<u32>,
+    clock_skew_seconds: Option<u32>,
+    require_signed_delivery: Option<RawRequireSigned>,
+    /// Per service: the SHA-256 fingerprints, as hex, of the ML-DSA-87
+    /// public keys allowed to sign its envelopes.
+    #[serde(default)]
+    pinned_signers: BTreeMap<String, Vec<String>>,
+}
+
+/// `delivery.require_signed_delivery`: `true` or `false` for every service,
+/// or the list of services it applies to.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RawRequireSigned {
+    All(bool),
+    Services(Vec<String>),
+}
+
+/// The services `delivery.require_signed_delivery` covers.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+enum RequireSigned {
+    #[default]
+    Nobody,
+    Everyone,
+    /// Normalized service names.
+    Services(std::collections::BTreeSet<String>),
+}
+
+/// A signer's fingerprint: SHA-256 of its ML-DSA-87 public key.
+pub(crate) const SIGNER_FINGERPRINT_LEN: usize = 32;
+
+/// Where delivery keys and replay state live when the policy names no
+/// `delivery.key_dir`.
+pub(crate) const DEFAULT_DELIVERY_KEY_DIR: &str = "/var/lib/hkdfguard/delivery";
+
+/// Most signers that may be pinned for one service.
+const MAX_PINNED_SIGNERS: usize = 16;
+
+/// The validated `[delivery]` settings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DeliverySettings {
+    /// The delivery directory.
+    pub key_dir: PathBuf,
+    /// T: the longest `expires_at - created_at` accepted (60..=86400).
+    pub max_envelope_lifetime_seconds: u64,
+    /// S: how far in the future `created_at` may be (0..=3600).
+    pub clock_skew_seconds: u64,
+    require_signed: RequireSigned,
+    /// Normalized service name -> every signer fingerprint pinned for it.
+    pinned_signers: BTreeMap<String, Vec<[u8; SIGNER_FINGERPRINT_LEN]>>,
+}
+
+impl Default for DeliverySettings {
+    fn default() -> Self {
+        DeliverySettings {
+            key_dir: PathBuf::from(DEFAULT_DELIVERY_KEY_DIR),
+            max_envelope_lifetime_seconds: 3600,
+            clock_skew_seconds: 300,
+            require_signed: RequireSigned::Nobody,
+            pinned_signers: BTreeMap::new(),
+        }
+    }
+}
+
+impl DeliverySettings {
+    /// Whether `wrap` refuses a plaintext DEK for `service` (normalized).
+    pub(crate) fn requires_signed_delivery(&self, service: &str) -> bool {
+        match &self.require_signed {
+            RequireSigned::Nobody => false,
+            RequireSigned::Everyone => true,
+            RequireSigned::Services(services) => services.contains(service),
+        }
+    }
+
+    /// The signer fingerprints pinned for `service` (normalized): empty
+    /// when none is, and every envelope for it is then refused.
+    #[cfg_attr(not(feature = "delivery"), allow(dead_code))]
+    pub(crate) fn pinned_signers(&self, service: &str) -> &[[u8; SIGNER_FINGERPRINT_LEN]] {
+        self.pinned_signers.get(service).map(Vec::as_slice).unwrap_or_default()
+    }
+}
+
+impl RawDeliveryPolicy {
+    fn validate(&self) -> Result<DeliverySettings> {
+        let d = DeliverySettings::default();
+        let ranged = |name: &str, value: Option<u32>, default: u64, lo: u64, hi: u64| -> Result<u64> {
+            let v = value.map(u64::from).unwrap_or(default);
+            if !(lo..=hi).contains(&v) {
+                return Err(Error::Policy(format!("hkdfguard policy: delivery.{name} is {v}, outside {lo}..={hi}")));
+            }
+            Ok(v)
+        };
+        let key_dir = match self.key_dir.as_deref() {
+            Some(dir) => absolute_path("delivery.key_dir", dir)?,
+            None => d.key_dir,
+        };
+        let max_envelope_lifetime_seconds =
+            ranged("max_envelope_lifetime_seconds", self.max_envelope_lifetime_seconds, d.max_envelope_lifetime_seconds, 60, 86_400)?;
+        let clock_skew_seconds = ranged("clock_skew_seconds", self.clock_skew_seconds, d.clock_skew_seconds, 0, 3_600)?;
+
+        let mut pinned_signers = BTreeMap::new();
+        for (service, hexes) in &self.pinned_signers {
+            let field = format!("delivery.pinned_signers[\"{}\"]", service.escape_debug());
+            let key = service_key("delivery.pinned_signers", service)?;
+            if hexes.is_empty() {
+                return Err(Error::Policy(format!(
+                    "hkdfguard policy: {field} is an empty list; remove the entry to stop accepting envelopes for the service"
+                )));
+            }
+            if hexes.len() > MAX_PINNED_SIGNERS {
+                return Err(Error::Policy(format!(
+                    "hkdfguard policy: {field} lists {} signers, more than the {MAX_PINNED_SIGNERS} a service may have",
+                    hexes.len()
+                )));
+            }
+            let mut fingerprints: Vec<[u8; SIGNER_FINGERPRINT_LEN]> = Vec::with_capacity(hexes.len());
+            for hex in hexes {
+                // Exactly 64 hex characters: a fingerprint is pasted from
+                // `delivery-signer fingerprint`, and a strict format keeps a
+                // truncated paste from ever looking valid.
+                let fingerprint: [u8; SIGNER_FINGERPRINT_LEN] = (hex.len() == 2 * SIGNER_FINGERPRINT_LEN)
+                    .then(|| parse_hex(hex))
+                    .flatten()
+                    .and_then(|bytes| bytes.try_into().ok())
+                    .ok_or_else(|| {
+                        Error::Policy(format!(
+                            "hkdfguard policy: {field} holds a value that is not 64 hex characters (the SHA-256 fingerprint \
+                             of an ML-DSA-87 public key, as `hkdfguard delivery-signer fingerprint` prints it)"
+                        ))
+                    })?;
+                if fingerprints.contains(&fingerprint) {
+                    return Err(Error::Policy(format!("hkdfguard policy: {field} lists the same fingerprint more than once")));
+                }
+                fingerprints.push(fingerprint);
+            }
+            if pinned_signers.insert(key, fingerprints).is_some() {
+                return Err(Error::Policy(format!(
+                    "hkdfguard policy: delivery.pinned_signers lists \"{}\" more than once (names are compared \
+                     case-insensitively)",
+                    service.escape_debug()
+                )));
+            }
+        }
+
+        let require_signed = match &self.require_signed_delivery {
+            None | Some(RawRequireSigned::All(false)) => RequireSigned::Nobody,
+            Some(RawRequireSigned::All(true)) => {
+                // Nothing could be delivered to any service: plaintext
+                // refused by this setting, every envelope for want of a
+                // pinned signer.
+                if pinned_signers.is_empty() {
+                    return Err(Error::Policy(
+                        "hkdfguard policy: delivery.require_signed_delivery is true but [delivery.pinned_signers] pins \
+                         no signer for any service, so nothing could be delivered: pin at least one signer \
+                         (\"<service>\" = [\"<64 hex>\"])"
+                            .into(),
+                    ));
+                }
+                RequireSigned::Everyone
+            }
+            Some(RawRequireSigned::Services(names)) => {
+                let mut services = std::collections::BTreeSet::new();
+                for name in names {
+                    let key = service_key("delivery.require_signed_delivery", name)?;
+                    if !pinned_signers.contains_key(&key) {
+                        return Err(Error::Policy(format!(
+                            "hkdfguard policy: delivery.require_signed_delivery names \"{key}\", which has no entry in \
+                             [delivery.pinned_signers], so nothing could be delivered to it: add \"{key}\" = [\"<64 \
+                             hex>\"] there"
+                        )));
+                    }
+                    if !services.insert(key) {
+                        return Err(Error::Policy(format!(
+                            "hkdfguard policy: delivery.require_signed_delivery lists \"{}\" more than once (names are \
+                             compared case-insensitively)",
+                            name.escape_debug()
+                        )));
+                    }
+                }
+                if services.is_empty() {
+                    RequireSigned::Nobody
+                } else {
+                    RequireSigned::Services(services)
+                }
+            }
+        };
+        // A build that cannot open an envelope cannot be told to accept
+        // nothing else.
+        if !cfg!(feature = "delivery") && require_signed != RequireSigned::Nobody {
+            return Err(Error::Policy(
+                "hkdfguard policy: delivery.require_signed_delivery is set, but this build of the library has no \
+                 envelope delivery (it was built without the `delivery` feature) and could never accept an envelope"
+                    .into(),
+            ));
+        }
+        Ok(DeliverySettings { key_dir, max_envelope_lifetime_seconds, clock_skew_seconds, require_signed, pinned_signers })
+    }
 }
 
 /// Encrypt and decrypt sessions (`[session]`): how each key file's cached
@@ -790,6 +1001,7 @@ pub struct Policy {
     pinned_pkcs11_keys: BTreeMap<String, Vec<[u8; FINGERPRINT_LEN]>>,
     audit_unwrap_success: bool,
     session: SessionSettings,
+    delivery: DeliverySettings,
 }
 
 impl Policy {
@@ -1007,7 +1219,13 @@ impl Policy {
             pinned_pkcs11_keys,
             audit_unwrap_success: raw.audit.unwrap_success,
             session: raw.session.validate()?,
+            delivery: raw.delivery.validate()?,
         })
+    }
+
+    /// The `[delivery]` settings.
+    pub(crate) fn delivery(&self) -> &DeliverySettings {
+        &self.delivery
     }
 
     /// The security model (`security_model`); Production unless set.
@@ -1402,6 +1620,13 @@ pub(crate) fn session_settings() -> Result<SessionSettings> {
     load().map(|policy| policy.session())
 }
 
+/// The `[delivery]` settings, for a delivery-key command, an envelope, or
+/// the question of whether a plaintext DEK may be wrapped. A missing or
+/// invalid policy is an error: delivery fails closed (`POLICY_INVALID`).
+pub(crate) fn delivery_settings() -> Result<DeliverySettings> {
+    load().map(|policy| policy.delivery().clone())
+}
+
 /// The administrator-pinned TPM Name for `service`, if any.
 ///
 /// This is the part of Name checking that actually resists substitution.
@@ -1651,7 +1876,7 @@ pub(crate) mod test_support {
     /// Tables a layered policy merges key by key; every other top-level key
     /// (`[selection]` above all) is replaced whole, so a test's selection is
     /// never a blend of its own and the harness's.
-    const MERGED_TABLES: &[&str] = &["tpm", "pkcs11", "external_secret", "session"];
+    const MERGED_TABLES: &[&str] = &["tpm", "pkcs11", "external_secret", "session", "delivery"];
 
     struct Layer {
         path: PathBuf,
@@ -1842,6 +2067,180 @@ mod tests {
         assert_eq!(s.max_refresh_failures, 0);
         // Allowing it changes nothing by itself.
         assert_eq!(session_of("[session]\nallow_fail_open = true\n").unwrap().max_refresh_failures, 3);
+    }
+
+    // ---- [delivery] (docs/specs/dek-delivery-v1.md §6) ----
+
+    fn delivery_of(doc: &str) -> Result<DeliverySettings> {
+        Policy::from_toml_str(&format!("[selection]\nmode = \"prefer\"\n{doc}")).map(|p| p.delivery().clone())
+    }
+
+    /// The message of the policy error `doc` must produce.
+    fn delivery_error(doc: &str) -> String {
+        match delivery_of(doc) {
+            Err(Error::Policy(message)) => message,
+            other => panic!("expected a policy error for:\n{doc}\ngot {other:?}"),
+        }
+    }
+
+    const FP_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const FP_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    #[test]
+    fn delivery_settings_default_when_the_table_is_absent() {
+        for doc in ["", "[delivery]\n", "[delivery.pinned_signers]\n"] {
+            let d = delivery_of(doc).unwrap();
+            assert_eq!(d, DeliverySettings::default(), "{doc:?}");
+            assert_eq!(d.key_dir, PathBuf::from("/var/lib/hkdfguard/delivery"));
+            assert_eq!((d.max_envelope_lifetime_seconds, d.clock_skew_seconds), (3600, 300));
+            // Plaintext is allowed everywhere, and no envelope anywhere.
+            assert!(!d.requires_signed_delivery("com.company.orders"));
+            assert!(d.pinned_signers("com.company.orders").is_empty());
+        }
+    }
+
+    #[test]
+    fn delivery_settings_are_read_and_range_checked() {
+        // A build without the feature refuses the requirement itself (rule 6).
+        let required = if cfg!(feature = "delivery") { "require_signed_delivery = [\"Com.Company.Orders\"]\n" } else { "" };
+        let d = delivery_of(&format!(
+            "[delivery]\nkey_dir = \"/srv/delivery\"\nmax_envelope_lifetime_seconds = 60\nclock_skew_seconds = 0\n\
+             {required}[delivery.pinned_signers]\n\
+             \"com.company.ORDERS\" = [\"{FP_A}\", \"{}\"]\n\"com.company.billing\" = [\"{FP_B}\"]\n",
+            FP_B.to_uppercase()
+        ))
+        .unwrap();
+        assert_eq!(d.key_dir, PathBuf::from("/srv/delivery"));
+        assert_eq!((d.max_envelope_lifetime_seconds, d.clock_skew_seconds), (60, 0));
+        // Names are normalized, in both places.
+        assert_eq!(d.pinned_signers("com.company.orders"), &[[0xaa; 32], [0xbb; 32]]);
+        assert_eq!(d.pinned_signers("com.company.billing"), &[[0xbb; 32]]);
+        assert!(d.pinned_signers("com.company.other").is_empty());
+        assert_eq!(d.requires_signed_delivery("com.company.orders"), cfg!(feature = "delivery"));
+        assert!(!d.requires_signed_delivery("com.company.billing"));
+
+        let limits = delivery_of("[delivery]\nmax_envelope_lifetime_seconds = 86400\nclock_skew_seconds = 3600\n").unwrap();
+        assert_eq!((limits.max_envelope_lifetime_seconds, limits.clock_skew_seconds), (86_400, 3_600));
+
+        // Rule 1: an unknown key, a wrong type, a value out of range.
+        for bad in [
+            "max_envelope_lifetime_seconds = 59",
+            "max_envelope_lifetime_seconds = 86401",
+            "max_envelope_lifetime_seconds = -1",
+            "max_envelope_lifetime_seconds = \"3600\"",
+            "clock_skew_seconds = 3601",
+            "clock_skew_seconds = -1",
+            "key_dir = \"relative/dir\"",
+            "key_dir = 7",
+            "require_signed_delivery = \"com.company.orders\"",
+            "require_signed_delivery = 1",
+            "unknown_key = 1",
+            "pinned_signers = [\"x\"]",
+        ] {
+            assert!(delivery_of(&format!("[delivery]\n{bad}\n")).is_err(), "{bad} must make the policy invalid");
+        }
+        for (key, value) in [("max_envelope_lifetime_seconds", "59"), ("clock_skew_seconds", "3601")] {
+            let message = delivery_error(&format!("[delivery]\n{key} = {value}\n"));
+            assert!(message.contains(&format!("delivery.{key}")) && message.contains(value), "{message}");
+        }
+        // An unknown table beside it is refused as any unknown table is.
+        assert!(delivery_of("[deliveries]\n").is_err());
+    }
+
+    #[test]
+    fn delivery_service_names_must_be_service_names_and_not_repeat() {
+        // Rule 2, in pinned_signers...
+        let message = delivery_error(&format!("[delivery.pinned_signers]\n\"com.company_orders\" = [\"{FP_A}\"]\n"));
+        assert!(message.contains("delivery.pinned_signers") && message.contains("com.company_orders"), "{message}");
+        let message = delivery_error(&format!(
+            "[delivery.pinned_signers]\n\"com.company.orders\" = [\"{FP_A}\"]\n\"COM.company.orders\" = [\"{FP_B}\"]\n"
+        ));
+        assert!(message.contains("more than once"), "{message}");
+        // ...and in require_signed_delivery.
+        let pinned = format!("[delivery.pinned_signers]\n\"com.company.orders\" = [\"{FP_A}\"]\n");
+        let message = delivery_error(&format!("[delivery]\nrequire_signed_delivery = [\"..orders\"]\n{pinned}"));
+        assert!(message.contains("delivery.require_signed_delivery") && message.contains("..orders"), "{message}");
+        let message = delivery_error(&format!(
+            "[delivery]\nrequire_signed_delivery = [\"com.company.orders\", \"Com.Company.Orders\"]\n{pinned}"
+        ));
+        assert!(message.contains("more than once"), "{message}");
+    }
+
+    #[test]
+    fn a_pinned_signer_is_1_to_16_distinct_fingerprints_of_64_hex_characters() {
+        let entry = |list: &str| format!("[delivery.pinned_signers]\n\"com.company.orders\" = [{list}]\n");
+        // Rule 3.
+        let short = &FP_A[..62];
+        let long = format!("{FP_A}aa");
+        let not_hex = format!("{}zz", &FP_A[..62]);
+        let padded = format!(" {}", &FP_A[..63]); // 64 characters, one of them a space
+        for bad in [short, long.as_str(), not_hex.as_str(), padded.as_str(), ""] {
+            let message = delivery_error(&entry(&format!("\"{bad}\"")));
+            assert!(message.contains("com.company.orders") && message.contains("64 hex characters"), "{bad:?}: {message}");
+        }
+        let message = delivery_error(&entry(""));
+        assert!(message.contains("empty list") && message.contains("com.company.orders"), "{message}");
+        let message = delivery_error(&entry(&format!("\"{FP_A}\", \"{}\"", FP_A.to_uppercase())));
+        assert!(message.contains("same fingerprint more than once"), "{message}");
+        // A single string where the list belongs is a wrong type.
+        assert!(delivery_of(&format!("[delivery.pinned_signers]\n\"com.company.orders\" = \"{FP_A}\"\n")).is_err());
+
+        let fingerprints = |n: usize| (0..n).map(|i| format!("\"{:064x}\"", i + 1)).collect::<Vec<_>>().join(", ");
+        assert_eq!(delivery_of(&entry(&fingerprints(16))).unwrap().pinned_signers("com.company.orders").len(), 16);
+        let message = delivery_error(&entry(&fingerprints(17)));
+        assert!(message.contains("17 signers") && message.contains("com.company.orders"), "{message}");
+    }
+
+    #[test]
+    fn requiring_signed_delivery_without_a_pinned_signer_is_an_invalid_policy() {
+        let pinned = format!("[delivery.pinned_signers]\n\"com.company.orders\" = [\"{FP_A}\"]\n");
+        // Rule 4: a named service with no pinned signer. The message names
+        // the service and the table.
+        for doc in [
+            "[delivery]\nrequire_signed_delivery = [\"com.company.orders\"]\n".to_string(),
+            format!("[delivery]\nrequire_signed_delivery = [\"com.company.orders\", \"com.company.billing\"]\n{pinned}"),
+        ] {
+            let message = delivery_error(&doc);
+            assert!(message.contains("[delivery.pinned_signers]"), "{message}");
+            assert!(message.contains(if doc.contains("billing") { "com.company.billing" } else { "com.company.orders" }), "{message}");
+        }
+        // Rule 5: `true` with no signer pinned for any service.
+        let message = delivery_error("[delivery]\nrequire_signed_delivery = true\n");
+        assert!(message.contains("require_signed_delivery is true") && message.contains("[delivery.pinned_signers]"), "{message}");
+
+        if cfg!(feature = "delivery") {
+            // With a pin, both forms are valid. Under `true`, a service
+            // with no pin is found only when something is delivered to it.
+            let all = delivery_of(&format!("[delivery]\nrequire_signed_delivery = true\n{pinned}")).unwrap();
+            assert!(all.requires_signed_delivery("com.company.orders") && all.requires_signed_delivery("com.company.billing"));
+            assert!(all.pinned_signers("com.company.billing").is_empty());
+            let one = delivery_of(&format!("[delivery]\nrequire_signed_delivery = [\"com.company.orders\"]\n{pinned}")).unwrap();
+            assert!(one.requires_signed_delivery("com.company.orders") && !one.requires_signed_delivery("com.company.billing"));
+        }
+        // `false` and an empty list ask for nothing, pins or no pins.
+        for off in ["require_signed_delivery = false", "require_signed_delivery = []"] {
+            assert!(!delivery_of(&format!("[delivery]\n{off}\n")).unwrap().requires_signed_delivery("com.company.orders"));
+            assert!(!delivery_of(&format!("[delivery]\n{off}\n{pinned}")).unwrap().requires_signed_delivery("com.company.orders"));
+        }
+    }
+
+    // Rule 6: a build that cannot open an envelope cannot be told to
+    // accept nothing else. The table itself is parsed in every build.
+    #[test]
+    fn a_build_without_delivery_refuses_a_policy_that_requires_it() {
+        let pinned = format!("[delivery.pinned_signers]\n\"com.company.orders\" = [\"{FP_A}\"]\n");
+        assert!(delivery_of(&format!("[delivery]\nkey_dir = \"/srv/delivery\"\nrequire_signed_delivery = false\n{pinned}")).is_ok());
+        for required in ["true", "[\"com.company.orders\"]"] {
+            let outcome = delivery_of(&format!("[delivery]\nrequire_signed_delivery = {required}\n{pinned}"));
+            if cfg!(feature = "delivery") {
+                assert!(outcome.is_ok(), "{required}");
+            } else {
+                match outcome {
+                    Err(Error::Policy(message)) => assert!(message.contains("`delivery` feature"), "{message}"),
+                    other => panic!("{required}: {other:?}"),
+                }
+            }
+        }
     }
 
     // ---- KeyProtectionLevel / ProviderType mapping ----
@@ -3001,6 +3400,35 @@ mod tests {
         assert!(policy.tpm_auth_group("com.company.orders").is_none());
         assert!(policy.external_secret_dir().is_none());
         assert_eq!(policy.pkcs11(), &Pkcs11Settings::default());
+        // Plaintext delivery as it always was, and no envelope for anyone.
+        assert_eq!(policy.delivery(), &DeliverySettings::default());
+    }
+
+    // ...and every setting the example shows commented out is one this
+    // library accepts: uncommented, the [delivery] part is a valid policy.
+    #[test]
+    fn the_example_policy_s_delivery_settings_are_valid_when_uncommented() {
+        let start = EXAMPLE_POLICY.find("\n[delivery]\n").expect("the example has a [delivery] table");
+        let uncommented: String = EXAMPLE_POLICY[start..]
+            .lines()
+            .map(|line| match line.strip_prefix('#') {
+                // A setting: `#key = value` or `#"service" = [...]`; prose is `# ...`.
+                Some(rest) if !rest.starts_with(' ') && !rest.is_empty() => format!("{rest}\n"),
+                _ => format!("{line}\n"),
+            })
+            .collect::<String>()
+            .replace("<64 hex chars>", &"ab".repeat(32));
+        assert!(uncommented.contains("\nrequire_signed_delivery = [\"com.company.orders\"]\n"), "{uncommented}");
+        let outcome = Policy::from_toml_str(&format!("[selection]\nmode = \"prefer\"\n{uncommented}"));
+        if cfg!(feature = "delivery") {
+            let delivery = outcome.unwrap().delivery().clone();
+            assert_eq!(delivery.key_dir, PathBuf::from(DEFAULT_DELIVERY_KEY_DIR));
+            assert_eq!((delivery.max_envelope_lifetime_seconds, delivery.clock_skew_seconds), (3600, 300));
+            assert!(delivery.requires_signed_delivery("com.company.orders"));
+            assert_eq!(delivery.pinned_signers("com.company.orders"), &[[0xab; 32]]);
+        } else {
+            assert!(outcome.is_err(), "a build without delivery refuses a policy that requires it");
+        }
     }
 
     #[test]

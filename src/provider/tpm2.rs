@@ -84,8 +84,11 @@ use crate::provider::tpm_key_file::{self, KeyBlob}; // the key file's on-disk fo
 use crate::provider::{Backend, KekHandle, KekProvider, PrfOutput, ProviderType, KEK_LEN}; // traits/types this module implements
 use crate::secure_file::{FileIdentity, Owner};
 use sha2::{Digest as ShaDigest, Sha256}; // the payload's key_id tag and TPM Names (aliased to avoid clashing with tss-esapi's own `Digest`)
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::io::AsRawFd; // the key directory lock file's descriptor, for flock
+use std::os::unix::fs::MetadataExt;
+#[cfg(test)]
+use std::os::unix::fs::PermissionsExt;
+#[cfg(test)]
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf}; // the key directory and key files
 use std::str::FromStr; // brings `TctiNameConf::from_str` into scope
 use std::sync::{Arc, Mutex, OnceLock}; // shared, lock-protected TPM context; `OnceLock` for the per-process conformance verdict
@@ -137,18 +140,9 @@ fn auth_file_path(dir: &Path, service: &str) -> PathBuf {
 }
 
 /// Who may own key files, and the directories above them: whoever may
-/// create KEKs. Root under the production model; root or this process's
-/// user under the developer model (and in test builds -- see
-/// [`crate::secure_file::config_owner`]). A key file anyone else could have
-/// written could hold a key they also hold a copy of.
+/// create KEKs (see [`crate::key_dir::key_owner`]).
 fn key_owner() -> Result<Owner> {
-    if crate::secure_file::config_owner() == Owner::RootOrCurrentUser {
-        return Ok(Owner::RootOrCurrentUser);
-    }
-    Ok(match crate::security_model::current()? {
-        crate::security_model::SecurityModel::Developer => Owner::RootOrCurrentUser,
-        crate::security_model::SecurityModel::Production => Owner::Root,
-    })
+    crate::key_dir::key_owner()
 }
 
 /// One service's key file, as read: its public area, its encrypted private
@@ -220,12 +214,7 @@ fn read_key_file(service: &str) -> Result<Option<KeyFile>> {
 /// [`key_owner`], readable by nobody else except the group of a root-owned
 /// file (`root:<group> 0440`), and not a symlink.
 fn key_dir_file_requirements() -> Result<crate::secure_file::FileRequirements> {
-    Ok(crate::secure_file::FileRequirements {
-        owner: Some(key_owner()?),
-        forbidden_mode_bits: crate::secure_file::FORBID_GROUP_OTHER_ACCESS,
-        follow_symlinks: false,
-        allow_group_read_if_root_owned: true, // root:<group> 0440, for a service that doesn't run as root
-    })
+    crate::key_dir::file_requirements()
 }
 
 /// Reads `service`'s authValue file: exactly [`AUTH_VALUE_LEN`] bytes, held
@@ -412,10 +401,7 @@ fn auth_file_readers(service: &str) -> Result<Readers> {
     }
 }
 
-fn running_as_root() -> bool {
-    // SAFETY: geteuid has no preconditions.
-    unsafe { libc::geteuid() == 0 }
-}
+use crate::key_dir::running_as_root;
 
 /// `service`'s authValue, for a key file that exists. A key file whose
 /// authValue file is missing can't be used, and is an error rather than
@@ -441,19 +427,7 @@ fn write_key_file(service: &str, blob: &KeyBlob) -> Result<()> {
     write_key_dir_file(service, KEY_FILE_SUFFIX, "TPM key", pem.as_bytes(), Readers::DirGroup, Publish::NewKey).map(|_| ())
 }
 
-/// Who besides its owner may read a file root writes into the key
-/// directory. A file anyone else writes is always `0400`: a group-readable
-/// file its own (non-root) user owns is refused (see [`read_key_file`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Readers {
-    /// The key directory's group (`root:<key-users> 0440`): for key files,
-    /// useless without their authValue.
-    DirGroup,
-    /// One named group (`root:<group> 0440`).
-    Group(libc::gid_t),
-    /// Nobody (`root:root 0400`).
-    OwnerOnly,
-}
+use crate::key_dir::Readers; // who besides its owner may read a file root writes into the key directory
 
 /// What [`write_key_dir_file`] does when the file already exists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -468,35 +442,30 @@ enum Publish {
     New,
 }
 
+/// The TPM key directory, as [`crate::key_dir`] words it.
+const TPM_KEY_DIR: crate::key_dir::Kind = crate::key_dir::Kind {
+    noun: "TPM key directory",
+    keys: "TPM keys",
+    how_to_create: |dir| {
+        format!(
+            "Create it as root, with the group of the services that may use TPM keys: install -d -m 0750 -o root -g \
+             <key-users> {}",
+            dir.display()
+        )
+    },
+    lock_held_for: "provisioning or retiring a key",
+};
+
 /// The key directory, resolved and checked: it must already exist, set up
 /// by an administrator, and nobody but [`key_owner`] may be able to change
 /// it or anything above it.
 fn checked_key_dir() -> Result<PathBuf> {
-    let configured = key_dir()?;
-    let dir = match std::fs::canonicalize(&configured) {
-        Ok(dir) => dir,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(Error::Provider(format!(
-                "TPM key directory {dir} does not exist. Create it as root, with the group of the services \
-                 that may use TPM keys: install -d -m 0750 -o root -g <key-users> {dir}",
-                dir = configured.display()
-            )));
-        }
-        Err(e) => return Err(Error::Provider(format!("TPM key directory {}: {e}", configured.display()))),
-    };
-    crate::secure_file::check_dir_chain(&dir, key_owner()?)
-        .map_err(|e| Error::Provider(format!("TPM key directory {} can't be trusted: {e}", dir.display())))?;
-    Ok(dir)
+    crate::key_dir::checked(&TPM_KEY_DIR, &key_dir()?)
 }
 
-/// The lock file's name in the key directory. Hidden, like the temporary
-/// files [`write_key_dir_file`] makes: a service name never starts with '.'.
-const LOCK_FILE_NAME: &str = ".lock";
-
-/// How long [`KeyDirLock::acquire`] waits for another provisioner or
-/// retirer to finish before giving up. Each holds the lock for a handful of
-/// TPM commands, so this is far longer than any honest wait.
-const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+#[cfg(test)]
+use crate::key_dir::LOCK_FILE_NAME;
+use crate::key_dir::LOCK_WAIT;
 
 /// An exclusive `flock`, held while a service's files are created or
 /// deleted, so provisioning and retiring are one step each as far as every
@@ -507,14 +476,11 @@ const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 /// descriptor closes).
 ///
 /// The lock is on a file of its own in the key directory, `.lock`, which
-/// only [`key_owner`] can open (mode `0600`) -- not on the directory.
-/// `flock` needs no more than a descriptor opened for reading, and every
-/// service that uses TPM keys can open the directory (`root:<key-users>
-/// 0750`): any one of them could hold a lock on it for as long as it liked,
-/// and root could then neither provision nor retire a key. Nor does the
-/// wait go on for ever: after [`LOCK_WAIT`] it fails, saying so.
+/// only [`key_owner`] can open (mode `0600`) -- not on the directory: see
+/// [`crate::key_dir::LockFile::Private`]. Nor does the wait go on for ever:
+/// after [`LOCK_WAIT`] it fails, saying so.
 struct KeyDirLock {
-    _file: std::fs::File,
+    _lock: crate::key_dir::Lock,
 }
 
 impl KeyDirLock {
@@ -524,69 +490,10 @@ impl KeyDirLock {
 
     fn acquire_within(wait: std::time::Duration) -> Result<KeyDirLock> {
         let dir = checked_key_dir()?;
-        let path = dir.join(LOCK_FILE_NAME);
-        let file = open_lock_file(&path)?;
-        let deadline = std::time::Instant::now() + wait;
-        loop {
-            // SAFETY: `file` is an open descriptor for the life of this call.
-            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-                return Ok(KeyDirLock { _file: file });
-            }
-            let e = std::io::Error::last_os_error();
-            match e.raw_os_error() {
-                Some(libc::EINTR) => {}
-                Some(libc::EWOULDBLOCK) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                }
-                Some(libc::EWOULDBLOCK) => {
-                    return Err(Error::Provider(format!(
-                        "the TPM key directory's lock ({}) is still held after {} seconds, by another process                          provisioning or retiring a key; nothing was changed. Run this again once that process has                          finished",
-                        path.display(),
-                        wait.as_secs()
-                    )));
-                }
-                _ => return Err(Error::Provider(format!("could not lock {}: {e}", path.display()))),
-            }
-        }
+        let lock = crate::key_dir::Lock::acquire(&TPM_KEY_DIR, &dir, crate::key_dir::LockFile::Private, wait)?
+            .ok_or_else(|| Error::Provider("the TPM key directory's lock file could not be created".into()))?;
+        Ok(KeyDirLock { _lock: lock })
     }
-}
-
-/// Opens the key directory's lock file, creating it if this is the first
-/// lock taken there. The directory is already known to be writable by
-/// nobody but [`key_owner`] (see [`checked_key_dir`]), so whatever is at
-/// the name was put there by them; it is checked all the same, on the
-/// opened descriptor, and given mode `0600` with no ACL -- a default ACL on
-/// the directory would otherwise let whoever it names open the file, and
-/// so hold the lock.
-fn open_lock_file(path: &Path) -> Result<std::fs::File> {
-    use crate::secure_file::PrincipalTrust;
-
-    let fail = |why: String| Error::Provider(format!("TPM key directory lock file {}: {why}", path.display()));
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true) // `create` needs it; nothing is ever written
-        .create(true)
-        .mode(0o600)
-        // O_NOFOLLOW: never through a symlink. O_NONBLOCK: a FIFO at the
-        // name can't hang the open; the regular-file check then refuses it.
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC)
-        .open(path)
-        .map_err(|e| {
-            fail(format!(
-                "could not be opened ({e}). Only the account that may create TPM keys here can take the lock: root,                  under the production security model"
-            ))
-        })?;
-    let meta = file.metadata().map_err(|e| fail(e.to_string()))?;
-    if !meta.file_type().is_file() {
-        return Err(fail("is not a regular file".into()));
-    }
-    if !key_owner()?.trusts_owner(meta.uid()) {
-        return Err(fail(format!("is owned by uid {}, which may not create TPM keys here", meta.uid())));
-    }
-    crate::secure_file::strip_acl(&file).map_err(|e| fail(format!("could not remove its ACL: {e}")))?;
-    file.set_permissions(std::fs::Permissions::from_mode(0o600))
-        .map_err(|e| fail(format!("could not set its mode to 0600: {e}")))?;
-    Ok(file)
 }
 
 /// Writes `<service><suffix>` into the key directory. `what` names the file
@@ -597,7 +504,8 @@ fn open_lock_file(path: &Path) -> Result<std::fs::File> {
 /// its real name by a hard link, which fails if the name exists: nothing in
 /// the key directory is ever replaced, and what was to be written is
 /// discarded (`publish` chooses the error). A crash never leaves a partial
-/// file under the real name. Returns the identity of the file written.
+/// file under the real name. Returns the identity of the file written. See
+/// [`crate::key_dir::write_file`].
 fn write_key_dir_file(
     service: &str,
     suffix: &str,
@@ -606,85 +514,18 @@ fn write_key_dir_file(
     readers: Readers,
     publish: Publish,
 ) -> Result<FileIdentity> {
-    use std::io::Write;
+    use crate::key_dir::WriteError;
 
     let dir = checked_key_dir()?;
-    let dir_gid = std::fs::metadata(&dir)
-        .map_err(|e| Error::Provider(format!("TPM key directory {}: {e}", dir.display())))?
-        .gid();
-
-    let mut nonce = [0u8; 8];
-    getrandom::fill(&mut nonce).map_err(|_| Error::Crypto("the OS random number generator failed"))?;
-    let temp = dir.join(format!(".{service}{suffix}.{:016x}", u64::from_ne_bytes(nonce)));
-    let target = dir.join(format!("{service}{suffix}"));
-    let fail = |doing: &str, e: std::io::Error| Error::Provider(format!("could not {doing} {what} file {}: {e}", target.display()));
-
-    let written = (|| -> std::io::Result<FileIdentity> {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true) // O_EXCL: never through an existing file or symlink
-            .mode(0o400)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&temp)?;
-        // A default ACL on the key directory is copied onto every file made
-        // in it: removed before a byte is written, so the file is readable
-        // by exactly its owner and group below, never by someone that ACL
-        // names. Its mode is then set explicitly, since the ACL also decides
-        // the mode a new file is created with.
-        crate::secure_file::strip_acl(&file)?;
-        let mode = if running_as_root() {
-            // Explicitly, whatever group a setgid directory or root's own
-            // primary group would have given the file.
-            let (gid, mode) = match readers {
-                Readers::DirGroup => (dir_gid, 0o440),
-                Readers::Group(gid) => (gid, 0o440),
-                Readers::OwnerOnly => (0, 0o400),
-            };
-            std::os::unix::fs::fchown(&file, None, Some(gid))?;
-            mode
-        } else {
-            0o400
-        };
-        file.set_permissions(std::fs::Permissions::from_mode(mode))?;
-        file.write_all(contents)?;
-        file.sync_all()?;
-        // Read once everything that changes it is done: linking the file
-        // under its real name, below, changes none of what an identity holds.
-        FileIdentity::of_file(&file).ok_or_else(|| std::io::Error::other("the file just written can't be examined"))
-    })();
-    let identity = match written {
-        Ok(identity) => identity,
-        Err(e) => {
-            let _ = std::fs::remove_file(&temp);
-            return Err(fail("write", e));
-        }
-    };
-    let linked = std::fs::hard_link(&temp, &target);
-    let _ = std::fs::remove_file(&temp);
-    match linked {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            return Err(match publish {
-                Publish::NewKey => key_file_appeared(&target),
-                Publish::New => orphaned_auth_file(&target, &dir.join(format!("{service}{KEY_FILE_SUFFIX}"))),
-            });
-        }
-        Err(e) => return Err(fail("create", e)),
+    let name = format!("{service}{suffix}");
+    match crate::key_dir::write_file(&TPM_KEY_DIR, &dir, &name, what, contents, readers, crate::key_dir::Publish::New) {
+        Ok(identity) => Ok(identity),
+        Err(WriteError::Exists(target)) => Err(match publish {
+            Publish::NewKey => key_file_appeared(&target),
+            Publish::New => orphaned_auth_file(&target, &dir.join(format!("{service}{KEY_FILE_SUFFIX}"))),
+        }),
+        Err(WriteError::Failed(e)) => Err(e),
     }
-    if let Err(e) = sync_dir(&dir) {
-        // The name exists but may not survive a crash, and the caller is
-        // about to be told the file was not written: make that true. Left
-        // in place, a key file would outlive the authValue file its caller
-        // takes back on this error (and an authValue file would block the
-        // next attempt as an orphan), stranding the service either way.
-        // Nothing else can have put a file at this name meanwhile:
-        // provisioners hold `KeyDirLock`, and the link above never
-        // replaces.
-        let _ = std::fs::remove_file(&target);
-        let _ = sync_dir(&dir);
-        return Err(fail("persist", e));
-    }
-    Ok(identity)
 }
 
 /// A key file turned up at `key` while its service was being provisioned:
@@ -745,11 +586,7 @@ fn remove_leftover_temp_files(dir: &Path, service: &str) {
     }
 }
 
-/// Flushes `dir`'s entries to disk, so a created or deleted key file
-/// survives a crash.
-fn sync_dir(dir: &Path) -> std::io::Result<()> {
-    std::fs::File::open(dir)?.sync_all()
-}
+use crate::key_dir::sync_dir;
 
 /// Whether policy lets `service` use the key whose public area is `public`.
 /// `Err` when policy pins a different Name for the service: that is the

@@ -11,7 +11,10 @@
 mod aead; // hkdfguard_encrypt / hkdfguard_decrypt: implicit key-file sessions (ADR-0003)
 mod audit; // the audit trail: syslog (authpriv) records, the Windows build's Event Log events
 mod crypto; // KEK PRF -> AES-GCM protocol
+mod delivery; // signed, ML-KEM-encrypted DEK delivery for the CLI (ADR-0004); never in the C ABI
 mod error; // internal error type + public status codes
+#[cfg(any(feature = "tpm2", feature = "delivery"))]
+mod key_dir; // a directory of key files only the KEK administrator may change: checks, lock, writer
 mod key_file; // reading and checking a wrapped-DEK key file (hkdfguard_open_file)
 mod payload; // wrapped-payload wire format
 mod policy; // administrative key-selection policy (/etc/hkdfguard/policy.toml)
@@ -40,6 +43,18 @@ pub mod admin {
 
     pub use secure_file::{acl_grants_of_file, acl_problem, strip_acl, AclGrant, AclWho, DirProblem, Owner, PrincipalTrust};
     pub use security_model::{DEPLOYERS_GROUP, OVER_BROAD_GROUPS};
+
+    /// Envelope delivery (ADR-0004; docs/specs/dek-delivery-v1.md §9.1):
+    /// delivery keys, `wrap` from an envelope, the plaintext refusal, and
+    /// the pipeline's sealing operations. Like everything in this module,
+    /// reachable from Rust only: the C ABI has none of it.
+    pub use delivery::{
+        attach_signature, create_delivery_key, generate_signer_key, refuse_plaintext_delivery, retire_delivery_key,
+        rotate_delivery_key, seal_dek, signer_fingerprint, wrap_from_envelope, DeliveryKey, PendingDelivery, SealRequest,
+        SealSigner, SealedDek, ENCAPSULATION_KEY_LEN, ENVELOPE_ID_LEN, MAX_ENVELOPE_LEN, MAX_LIFETIME_SECONDS,
+        MAX_UNSIGNED_ENVELOPE_LEN, MIN_LIFETIME_SECONDS, MU_LEN, SIGNATURE_LEN, SIGNER_PUBLIC_KEY_DER_LEN,
+        SIGNER_PUBLIC_KEY_LEN, SIGNER_SEED_LEN,
+    };
 
     /// The first of `dir` and its ancestors, up to `/`, that `trust`
     /// refuses, and why: the library's own per-directory rule (owner, write
@@ -143,6 +158,14 @@ pub mod admin {
             }
             drop(handle);
             provider.retire_kek(&service, expected_fingerprint)?;
+            // The service's delivery keys were sealed under the KEK that
+            // is now gone, and its replay state belongs to them: removed
+            // with it (docs/specs/dek-delivery-v1.md §5.5). A file that
+            // can't be removed is reported, and undoes nothing.
+            #[cfg(feature = "delivery")]
+            for problem in delivery::host::remove_service_files(&service) {
+                log::warn!("hkdfguard: retired the KEK for service \"{service}\", but a delivery file is left: {problem}");
+            }
             Ok(provider.provider_type())
         });
         match result {
@@ -3978,6 +4001,121 @@ pub mod fuzz_support {
     }
 
     pub const TPM_AUTH_VALUE_LEN: usize = crate::provider::tpm_key_file::AUTH_VALUE_LEN;
+
+    /// The fixed host the `envelope` target checks every input against
+    /// (docs/specs/dek-delivery-v1.md §12.5): the service, delivery key,
+    /// pinned signer, clock and limits of the spec's envelope vectors
+    /// (docs/specs/dek-delivery-v1-vectors.json), whose valid envelopes it
+    /// therefore accepts.
+    #[cfg(feature = "delivery")]
+    pub mod envelope_host {
+        pub const SERVICE: &str = "com.company.orders";
+        /// `delivery_key.id` of the vectors.
+        pub const DELIVERY_KEY_ID: [u8; 32] = [
+            0xb8, 0x8c, 0xea, 0x32, 0xbb, 0x54, 0xed, 0x0f, 0x42, 0x24, 0xe9, 0xa3, 0xd9, 0x25, 0x6a, 0x63, 0x65, 0x05, 0xc2, 0x2e,
+            0x33, 0x9d, 0x1e, 0x1d, 0xbb, 0xa7, 0x30, 0x7a, 0x82, 0x82, 0x3b, 0xc0,
+        ];
+        /// `signer.fingerprint` of the vectors.
+        pub const PINNED_SIGNER: [u8; 32] = [
+            0x5c, 0x7f, 0x78, 0xc4, 0xe8, 0x1b, 0x02, 0x50, 0x18, 0x28, 0x89, 0x5f, 0xf6, 0x1f, 0x0b, 0xc5, 0xd8, 0xeb, 0xcd, 0x10,
+            0x4a, 0x13, 0xe1, 0x09, 0x66, 0xa5, 0x67, 0x9a, 0x41, 0xae, 0xe1, 0x9e,
+        ];
+        /// `host.now`, `host.max_envelope_lifetime_seconds` and
+        /// `host.clock_skew_seconds` of the vectors.
+        pub const NOW: u64 = 1_797_000_060;
+        pub const MAX_LIFETIME_SECONDS: u64 = 3_600;
+        pub const CLOCK_SKEW_SECONDS: u64 = 300;
+    }
+
+    /// What the envelope parser made of some bytes.
+    #[cfg(feature = "delivery")]
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ParsedEnvelope {
+        pub service: String,
+        pub created_at: u64,
+        pub expires_at: u64,
+        pub envelope_id: [u8; 16],
+        /// Its fields, concatenated in wire order after the 8-byte prefix
+        /// and the service name: what the input must be, byte for byte.
+        pub fields: Vec<u8>,
+    }
+
+    /// The envelope parser (`delivery::format::parse`): `None` when the
+    /// bytes are refused as `ENVELOPE_MALFORMED`.
+    #[cfg(feature = "delivery")]
+    pub fn envelope_parse(bytes: &[u8]) -> Option<ParsedEnvelope> {
+        let e = crate::delivery::format::parse(bytes).ok()?;
+        let mut fields = Vec::with_capacity(bytes.len());
+        fields.extend_from_slice(e.delivery_key_id());
+        fields.extend_from_slice(e.signer_pubkey());
+        fields.extend_from_slice(e.envelope_id());
+        fields.extend_from_slice(&e.created_at().to_le_bytes());
+        fields.extend_from_slice(&e.expires_at().to_le_bytes());
+        fields.extend_from_slice(e.kem_ciphertext());
+        fields.extend_from_slice(e.nonce());
+        fields.extend_from_slice(e.encrypted_dek());
+        fields.extend_from_slice(e.signature()?);
+        Some(ParsedEnvelope {
+            service: e.service().to_string(),
+            created_at: e.created_at(),
+            expires_at: e.expires_at(),
+            envelope_id: *e.envelope_id(),
+            fields,
+        })
+    }
+
+    /// Steps 1 to 7 of docs/specs/dek-delivery-v1.md §7.1 for `bytes`, on
+    /// the fixed host of [`envelope_host`]: structure, service, delivery
+    /// key, pinned signer, signature, time, replay. `state` is the
+    /// service's replay state file, if it has one; one that does not parse
+    /// counts as none. No secret, no provider, no file. `Err` is the
+    /// reason code of the refusal.
+    #[cfg(feature = "delivery")]
+    pub fn envelope_check(bytes: &[u8], state: Option<&[u8]>) -> Result<(), i32> {
+        use crate::delivery::host;
+        let envelope = crate::delivery::format::parse(bytes).map_err(|_| crate::status::ENVELOPE_MALFORMED)?;
+        host::check_service(&envelope, envelope_host::SERVICE).map_err(|e| e.status)?;
+        host::check_public(
+            &envelope,
+            &host::Acceptance {
+                delivery_key_ids: &[envelope_host::DELIVERY_KEY_ID],
+                pinned_signers: &[envelope_host::PINNED_SIGNER],
+                now: envelope_host::NOW,
+                max_lifetime_seconds: envelope_host::MAX_LIFETIME_SECONDS,
+                clock_skew_seconds: envelope_host::CLOCK_SKEW_SECONDS,
+            },
+        )
+        .map_err(|e| e.status)?;
+        let state = state.and_then(|bytes| crate::delivery::files::ReplayState::from_bytes(bytes).ok());
+        host::check_replay(&envelope, state.as_ref()).map_err(|e| e.status)
+    }
+
+    /// The delivery key file parser (`DeliveryKeyFile::from_bytes`): the
+    /// file re-encoded from what was parsed, or `None` when it is refused
+    /// as `FILE_MALFORMED`.
+    #[cfg(feature = "delivery")]
+    pub fn delivery_key_file_parse(bytes: &[u8]) -> Option<Vec<u8>> {
+        crate::delivery::files::DeliveryKeyFile::from_bytes(bytes).ok().map(|file| file.to_bytes())
+    }
+
+    /// A replay state file, parsed (`ReplayState::from_bytes`): the latest
+    /// `created_at`, the envelope IDs accepted with it, and the file
+    /// re-encoded. `None` when it is refused as `FILE_MALFORMED`.
+    #[cfg(feature = "delivery")]
+    pub fn delivery_state_file_parse(bytes: &[u8]) -> Option<(u64, Vec<[u8; 16]>, Vec<u8>)> {
+        crate::delivery::files::ReplayState::from_bytes(bytes).ok().map(|s| (s.created_at, s.ids.clone(), s.to_bytes()))
+    }
+
+    /// The replay check of §5.3 against the state in `state` (`None`:
+    /// nothing accepted yet), and the state file after accepting the
+    /// envelope when the check passes.
+    #[cfg(feature = "delivery")]
+    pub fn delivery_replay_step(state: Option<&[u8]>, created_at: u64, envelope_id: &[u8; 16]) -> Option<Vec<u8>> {
+        use crate::delivery::files;
+        let state = state.and_then(|bytes| files::ReplayState::from_bytes(bytes).ok());
+        files::replay_check_passes(state.as_ref(), created_at, envelope_id)
+            .then(|| files::state_after_accepting(state.as_ref(), created_at, envelope_id).to_bytes())
+    }
 
     /// `secure_file::resolve_trusted` under the developer-model rule for
     /// configuration (root or this user, nothing group- or other-writable).

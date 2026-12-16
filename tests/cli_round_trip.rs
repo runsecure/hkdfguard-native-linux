@@ -1514,3 +1514,672 @@ fn encrypt_for_cli(key_path: &Path, plaintext: &[u8], aad: &[u8]) -> String {
     out.truncate(out_len as usize);
     String::from_utf8(out).unwrap()
 }
+
+// ======================================================================
+// Envelope delivery (ADR-0004; docs/specs/dek-delivery-v1.md §12.3): the
+// pipeline commands, `delivery-key`, and `wrap --dek-envelope-*`, each run
+// as the real tool in a process of its own.
+// ======================================================================
+
+fn run(args: &[&str]) -> Output {
+    cli().args(args).stdin(Stdio::null()).output().expect("failed to run hkdfguard")
+}
+
+fn stdout_of(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+#[cfg(feature = "delivery")]
+fn assert_ok(o: &Output, what: &str) {
+    assert!(o.status.success(), "{what} failed (status {:?}): stdout={} stderr={}", o.status.code(), stdout_of(o), stderr_of(o));
+}
+
+// Exit status 1 -- an ordinary failure, not a usage error -- naming `reason`.
+fn assert_refused(o: &Output, reason: &str) {
+    assert_eq!(o.status.code(), Some(1), "expected exit 1 with {reason}: stdout={} stderr={}", stdout_of(o), stderr_of(o));
+    assert!(stderr_of(o).contains(reason), "expected {reason} in: {}", stderr_of(o));
+    assert!(stderr_of(o).contains("error: "), "{}", stderr_of(o));
+}
+
+fn path_str(p: &Path) -> &str {
+    p.to_str().unwrap()
+}
+
+#[cfg(feature = "delivery")]
+fn mode_of(p: &Path) -> u32 {
+    fs::metadata(p).unwrap().permissions().mode() & 0o7777
+}
+
+#[cfg(feature = "delivery")]
+fn is_fingerprint(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+#[cfg(feature = "delivery")]
+fn unhex(text: &str) -> Vec<u8> {
+    (0..text.len()).step_by(2).map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap()).collect()
+}
+
+// The first `"name": "<hex>"` in the envelope vectors: enough to borrow
+// their delivery key (an encapsulation key no host on this machine holds)
+// without a JSON parser.
+#[cfg(feature = "delivery")]
+fn delivery_vector(name: &str) -> String {
+    let text = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/docs/specs/dek-delivery-v1-vectors.json")).unwrap();
+    let key = format!("\"{name}\": \"");
+    let start = text.find(&key).unwrap_or_else(|| panic!("no {name} in the vectors")) + key.len();
+    text[start..start + text[start..].find('"').unwrap()].to_string()
+}
+
+// What a pipeline holds: a signer key pair made by `signer-key create`,
+// and somewhere to put envelopes.
+#[cfg(feature = "delivery")]
+struct Pipeline {
+    dir: tempfile::TempDir,
+    fingerprint: String,
+}
+
+#[cfg(feature = "delivery")]
+impl Pipeline {
+    fn new() -> Pipeline {
+        let dir = tempdir().unwrap();
+        let (private, public) = (dir.path().join("signer.key"), dir.path().join("signer.pub"));
+        let created = run(&["signer-key", "create", "--private-key-out", path_str(&private), "--public-key-out", path_str(&public)]);
+        assert_ok(&created, "signer-key create");
+        assert_eq!((fs::read(&private).unwrap().len(), mode_of(&private)), (32, 0o600), "the signing key: its 32-byte seed, owner-only");
+        assert_eq!((fs::read(&public).unwrap().len(), mode_of(&public)), (2592, 0o644));
+        let printed = run(&["delivery-signer", "fingerprint", "--public-key", path_str(&public)]);
+        assert_ok(&printed, "delivery-signer fingerprint");
+        let fingerprint = stdout_of(&printed).trim_end_matches('\n').to_string();
+        assert!(is_fingerprint(&fingerprint), "{fingerprint:?}");
+        assert!(stdout_of(&created).contains(&fingerprint), "signer-key create prints the same fingerprint");
+        Pipeline { dir, fingerprint }
+    }
+
+    fn path(&self, name: &str) -> std::path::PathBuf {
+        self.dir.path().join(name)
+    }
+
+    // `seal-dek ... --sign-key`, with the DEK on stdin; `name` is the
+    // envelope's file name here.
+    fn seal(&self, name: &str, service: &str, ek: &Path, ek_fingerprint: &str, expires_in: &str, dek: &[u8; 32]) -> Output {
+        let out = self.path(name);
+        let mut child = cli()
+            .args(["seal-dek", "--service-name", service, "--to", path_str(ek), "--to-fingerprint", ek_fingerprint])
+            .args(["--expires-in", expires_in, "--dek-stdin", "--out", path_str(&out)])
+            .args(["--sign-key", path_str(&self.path("signer.key"))])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("failed to spawn hkdfguard seal-dek");
+        let _ = child.stdin.as_mut().unwrap().write_all(STANDARD.encode(dek).as_bytes());
+        drop(child.stdin.take());
+        child.wait_with_output().unwrap()
+    }
+
+    fn sealed(&self, name: &str, service: &str, ek: &Path, ek_fingerprint: &str, dek: &[u8; 32]) -> std::path::PathBuf {
+        assert_ok(&self.seal(name, service, ek, ek_fingerprint, "15m", dek), "seal-dek");
+        self.path(name)
+    }
+}
+
+// A host: external-secret KEKs for `services`, a delivery directory, and a
+// policy naming both. `delivery` is extra `[delivery]` lines; `pinned`
+// lists (service, signer fingerprint).
+#[cfg(feature = "delivery")]
+struct DeliveryHost {
+    secrets: tempfile::TempDir,
+    delivery: tempfile::TempDir,
+    keys: tempfile::TempDir,
+}
+
+#[cfg(feature = "delivery")]
+impl DeliveryHost {
+    fn new(services: &[&str]) -> DeliveryHost {
+        let host = DeliveryHost { secrets: tempdir().unwrap(), delivery: tempdir().unwrap(), keys: tempdir().unwrap() };
+        for service in services {
+            let mut kek = [0u8; 32];
+            getrandom::fill(&mut kek).unwrap();
+            let path = host.secrets.path().join(service);
+            fs::write(&path, kek).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        fs::create_dir(host.delivery.path().join("state")).unwrap();
+        fs::set_permissions(host.delivery.path().join("state"), fs::Permissions::from_mode(0o700)).unwrap();
+        host
+    }
+
+    fn policy(&self, delivery: &str, pinned: &[(&str, &str)]) -> String {
+        let mut doc = format!(
+            "{}[startup_behavior]\nsetup_min_delay_ms = 0\n[delivery]\nkey_dir = \"{}\"\n{delivery}\n[delivery.pinned_signers]\n",
+            external_secret_policy(self.secrets.path()),
+            self.delivery.path().display()
+        );
+        for (service, fingerprint) in pinned {
+            doc.push_str(&format!("\"{service}\" = [\"{fingerprint}\"]\n"));
+        }
+        doc
+    }
+
+    fn key(&self, name: &str) -> std::path::PathBuf {
+        self.keys.path().join(name)
+    }
+
+    // `delivery-key create`: the public key file and the fingerprint printed.
+    fn create_delivery_key(&self, service: &str, out: &str) -> (std::path::PathBuf, String) {
+        let path = self.key(out);
+        let created = run(&["delivery-key", "create", "--service-name", service, "--public-key-out", path_str(&path)]);
+        assert_ok(&created, "delivery-key create");
+        let fingerprint = stdout_of(&created);
+        assert!(fingerprint.ends_with('\n') && is_fingerprint(fingerprint.trim_end()), "stdout is the fingerprint and nothing else: {fingerprint:?}");
+        assert_eq!((fs::read(&path).unwrap().len(), mode_of(&path)), (1568, 0o644));
+        (path, fingerprint.trim_end().to_string())
+    }
+}
+
+#[cfg(feature = "delivery")]
+fn wrap_envelope_file(key_path: &Path, service: &str, envelope: &Path, extra: &[&str]) -> Output {
+    cli()
+        .args(["wrap", "--key-file-path", path_str(key_path), "--service-name", service])
+        .args(["--dek-envelope-file", path_str(envelope)])
+        .args(extra)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+#[cfg(feature = "delivery")]
+const DELIVERY_SERVICE: &str = "com.example.delivery";
+#[cfg(feature = "delivery")]
+const DELIVERY_DEK: [u8; 32] = [
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14,
+    0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
+];
+
+// The four pipeline commands need no policy, no provider and no delivery
+// directory: this test gives them none (it runs in every build, where the
+// only policy the tool could read is one in /etc).
+#[test]
+#[cfg(feature = "delivery")]
+fn delivery_pipeline_commands_need_no_policy_and_no_provider() {
+    let pipeline = Pipeline::new();
+    let public = pipeline.path("signer.pub");
+
+    // delivery-signer fingerprint: the policy line, and both key forms.
+    let line = run(&["delivery-signer", "fingerprint", "--public-key", path_str(&public), "-sn", "Com.Company.Orders"]);
+    assert_ok(&line, "delivery-signer fingerprint --service-name");
+    assert_eq!(stdout_of(&line), format!("\"com.company.orders\" = [\"{}\"]\n", pipeline.fingerprint));
+    let der = pipeline.path("signer.der");
+    fs::write(&der, [&unhex("30820a32300b060960864801650304031303820a2100")[..], &fs::read(&public).unwrap()[..]].concat()).unwrap();
+    let from_der = run(&["delivery-signer", "fingerprint", "--public-key", path_str(&der)]);
+    assert_eq!(stdout_of(&from_der).trim_end(), pipeline.fingerprint, "the DER form gives the same fingerprint");
+    assert_refused(&run(&["delivery-signer", "fingerprint", "--public-key", path_str(&pipeline.path("signer.key"))]), "INVALID_ARGUMENT");
+    // signer-key create never replaces a file.
+    let again = run(&["signer-key", "create", "--private-key-out", path_str(&pipeline.path("signer.key")), "--public-key-out", path_str(&pipeline.path("other.pub"))]);
+    assert_eq!(again.status.code(), Some(1));
+    assert!(stderr_of(&again).contains("already exists") && !pipeline.path("other.pub").exists());
+
+    // seal-dek, to the vectors' delivery key.
+    let ek = pipeline.path("host.ek");
+    fs::write(&ek, unhex(&delivery_vector("ek"))).unwrap();
+    let id = delivery_vector("id");
+    let sealed = pipeline.seal("dek.envelope", "Com.Company.Orders", &ek, &id, "15m", &DELIVERY_DEK);
+    assert_ok(&sealed, "seal-dek");
+    let envelope = pipeline.path("dek.envelope");
+    assert_eq!((fs::read(&envelope).unwrap().len(), mode_of(&envelope)), (8919 + "com.company.orders".len(), 0o600));
+    assert!(fs::read(&envelope).unwrap().starts_with(b"HKDE\x01\x01"));
+    // Nothing secret on either stream.
+    for stream in [stdout_of(&sealed), stderr_of(&sealed)] {
+        assert!(!stream.contains(&STANDARD.encode(DELIVERY_DEK)) && !stream.contains("000102030405060708090a0b0c0d0e0f"), "{stream}");
+    }
+    // It never replaces a file, and pins the host by fingerprint.
+    assert!(stderr_of(&pipeline.seal("dek.envelope", "com.company.orders", &ek, &id, "15m", &DELIVERY_DEK)).contains("already exists"));
+    let wrong = "11".repeat(32);
+    let refused = pipeline.seal("wrong.envelope", "com.company.orders", &ek, &wrong, "15m", &DELIVERY_DEK);
+    assert_refused(&refused, "fingerprint");
+    assert!(!pipeline.path("wrong.envelope").exists());
+    // An encapsulation key that fails the FIPS 203 check.
+    let invalid = pipeline.path("invalid.ek");
+    fs::write(&invalid, [0xffu8; 1568]).unwrap();
+    assert_refused(&pipeline.seal("invalid.envelope", "com.company.orders", &invalid, &id, "15m", &DELIVERY_DEK), "not a valid ML-KEM-1024 key");
+    // A lifetime outside 60 seconds to 24 hours is a usage error.
+    for lifetime in ["59", "59s", "25h", "1441m", "86401", "1d", "m", ""] {
+        let o = pipeline.seal("lifetime.envelope", "com.company.orders", &ek, &id, lifetime, &DELIVERY_DEK);
+        assert_eq!(o.status.code(), Some(2), "--expires-in {lifetime:?}: {}", stderr_of(&o));
+    }
+    for (n, lifetime) in ["60", "60s", "1m", "24h", "86400"].iter().enumerate() {
+        assert_ok(&pipeline.seal(&format!("ok{n}.envelope"), "com.company.orders", &ek, &id, lifetime, &DELIVERY_DEK), "seal-dek");
+    }
+
+    // --unsigned: the unsigned envelope, M and mu; attach-signature
+    // refuses a signature that does not verify, and writes nothing.
+    let (unsigned, message, mu) = (pipeline.path("unsigned"), pipeline.path("message"), pipeline.path("mu"));
+    let mut child = cli()
+        .args(["seal-dek", "-sn", "com.company.orders", "--to", path_str(&ek), "--to-fingerprint", &id, "--expires-in", "1h"])
+        .args(["--dek-stdin", "--out", path_str(&unsigned), "--unsigned", "--signer-public-key", path_str(&der)])
+        .args(["--message-out", path_str(&message), "--mu-out", path_str(&mu)])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.as_mut().unwrap().write_all(STANDARD.encode(DELIVERY_DEK).as_bytes()).unwrap();
+    drop(child.stdin.take());
+    assert_ok(&child.wait_with_output().unwrap(), "seal-dek --unsigned");
+    let unsigned_bytes = fs::read(&unsigned).unwrap();
+    assert_eq!(unsigned_bytes.len(), 4292 + "com.company.orders".len());
+    assert_eq!(fs::read(&message).unwrap(), [&b"hkdfguard-dek-delivery-v1\0"[..], &unsigned_bytes[..]].concat());
+    assert_eq!(fs::read(&mu).unwrap().len(), 64);
+    assert_eq!((mode_of(&unsigned), mode_of(&message), mode_of(&mu)), (0o600, 0o600, 0o600));
+    let bad_signature = pipeline.path("bad.sig");
+    fs::write(&bad_signature, [0x5au8; 4627]).unwrap();
+    let attached = run(&["attach-signature", "--envelope", path_str(&unsigned), "--signature", path_str(&bad_signature), "--out", path_str(&pipeline.path("attached"))]);
+    assert_refused(&attached, "ENVELOPE_SIGNATURE_INVALID");
+    assert!(stderr_of(&attached).contains("non-empty context") && !pipeline.path("attached").exists());
+
+    // Usage errors exit 2 and print the usage text.
+    for args in [
+        &["seal-dek", "--service-name", "svc"][..],
+        &["seal-dek", "-sn", "svc", "--to", "k", "--to-fingerprint", &id, "--expires-in", "1h", "--dek-stdin", "--out", "o", "--sign-key", "k", "--unsigned"],
+        &["seal-dek", "-sn", "svc", "--key-file-path", "k"],
+        &["delivery-key"],
+        &["delivery-key", "destroy", "-sn", "svc"],
+        &["delivery-key", "create", "-sn", "svc"],
+        &["delivery-key", "create", "-sn", "svc", "--public-key-out", "a", "--fingerprint", &id],
+        &["delivery-key", "retire", "-sn", "svc"],
+        &["delivery-signer", "fingerprint"],
+        &["signer-key", "create", "--private-key-out", "a"],
+        &["attach-signature", "--envelope", "a", "--signature", "b"],
+        &["attach-signature", "--envelope", "a", "--envelope", "b", "--signature", "c", "--out", "d"],
+        &["wrap", "-kf", "k", "-sn", "svc", "--dek-stdin", "--dek-envelope-stdin"],
+        &["wrap", "-kf", "k", "-sn", "svc", "--dek-envelope-file", "a", "--dek-envelope-file", "b"],
+        &["wrap", "-kf", "k", "-sn", "svc", "--dek-envelope-file", "a", "--dek-file", "b"],
+        &["wrap", "-kf", "k", "-sn", "svc", "--dek-envelope-file"],
+    ] {
+        let o = run(args);
+        assert_eq!(o.status.code(), Some(2), "{args:?}: {}", stderr_of(&o));
+        assert!(stderr_of(&o).contains("Usage:") && stdout_of(&o).is_empty(), "{args:?}");
+    }
+    assert!(stderr_of(&run(&["seal-dek", "-sn", "svc", "--key-file-path", "k"])).contains("--key-file-path is not valid for `seal-dek`"));
+}
+
+#[test]
+#[serial]
+#[cfg(feature = "delivery")]
+#[cfg_attr(not(hkdfguard_test_paths), ignore = "needs a library that reads its own policy: RUSTFLAGS=\"--cfg hkdfguard_test_paths\" (the test scripts set it)")]
+fn cli_delivers_a_dek_in_an_envelope_and_it_unwraps_as_a_plaintext_one_does() {
+    let pipeline = Pipeline::new();
+    let host = DeliveryHost::new(&[DELIVERY_SERVICE]);
+    with_policy(&host.policy("", &[(DELIVERY_SERVICE, &pipeline.fingerprint)]), || {
+        // The host: a delivery key, created once.
+        let (ek, ek_fingerprint) = host.create_delivery_key(DELIVERY_SERVICE, "host.ek");
+        let (again, same) = host.create_delivery_key(DELIVERY_SERVICE, "host-again.ek");
+        assert_eq!(same, ek_fingerprint, "create returns the key the service has");
+        assert_eq!(fs::read(&again).unwrap(), fs::read(&ek).unwrap());
+        let taken = run(&["delivery-key", "create", "-sn", DELIVERY_SERVICE, "--public-key-out", path_str(&ek)]);
+        assert!(taken.status.code() == Some(1) && stderr_of(&taken).contains("already exists"), "{}", stderr_of(&taken));
+        assert_eq!(mode_of(&host.delivery.path().join(format!("{DELIVERY_SERVICE}.dk"))) & 0o7737, 0o400);
+
+        // The pipeline seals; the host wraps from the envelope.
+        let envelope = pipeline.sealed("first.envelope", DELIVERY_SERVICE, &ek, &ek_fingerprint, &DELIVERY_DEK);
+        let from_envelope = host.key("from-envelope.key");
+        let wrapped = wrap_envelope_file(&from_envelope, DELIVERY_SERVICE, &envelope, &[]);
+        assert_ok(&wrapped, "wrap --dek-envelope-file");
+        // The same DEK, delivered in plaintext.
+        let from_plaintext = host.key("from-plaintext.key");
+        let plain = run_wrap_stdin(&from_plaintext, DELIVERY_SERVICE, &DELIVERY_DEK, &[]);
+        assert_ok(&plain, "wrap --dek-stdin");
+
+        // Same output, same file, same DEK.
+        let shape = |o: &Output, path: &Path| stdout_of(o).replace(path_str(path), "<key file>");
+        assert_eq!(shape(&wrapped, &from_envelope), shape(&plain, &from_plaintext), "wrap prints what it always has");
+        assert_eq!(mode_of(&from_envelope), 0o600);
+        let (a, b) = (fs::read(&from_envelope).unwrap(), fs::read(&from_plaintext).unwrap());
+        assert_eq!(a.len(), b.len());
+        assert_eq!(unwrap_via_library(DELIVERY_SERVICE, &a), (status::OK, DELIVERY_DEK));
+        assert_eq!(unwrap_via_library(DELIVERY_SERVICE, &b), (status::OK, DELIVERY_DEK));
+        assert_eq!(open_via_library(&from_envelope).0, status::OK, "hkdfguard_open_file reads it like any key file");
+        // Neither the DEK nor anything else secret reaches the terminal.
+        for stream in [stdout_of(&wrapped), stderr_of(&wrapped)] {
+            assert!(!stream.contains(&STANDARD.encode(DELIVERY_DEK)), "{stream}");
+        }
+
+        // Delivered once: a second time it is a replay, and nothing changes.
+        let replay = wrap_envelope_file(&from_envelope, DELIVERY_SERVICE, &envelope, &["--force"]);
+        assert_refused(&replay, "ENVELOPE_REPLAYED");
+        assert_eq!(fs::read(&from_envelope).unwrap(), a, "the key file is untouched");
+        assert_refused(&wrap_envelope_file(&host.key("replayed.key"), DELIVERY_SERVICE, &envelope, &[]), "ENVELOPE_REPLAYED");
+        assert!(!host.key("replayed.key").exists());
+        assert_eq!(mode_of(&host.delivery.path().join(format!("state/{DELIVERY_SERVICE}.state"))), 0o640);
+
+        // --force and --fingerprint mean what they mean for a plaintext DEK.
+        std::thread::sleep(std::time::Duration::from_millis(1100)); // a later second: envelopes are delivered in sealing order
+        let second_dek = [0xabu8; 32];
+        let second = pipeline.sealed("second.envelope", DELIVERY_SERVICE, &ek, &ek_fingerprint, &second_dek);
+        let existing = wrap_envelope_file(&from_envelope, DELIVERY_SERVICE, &second, &[]);
+        assert!(existing.status.code() == Some(1) && stderr_of(&existing).contains("pass --force"), "{}", stderr_of(&existing));
+        let wrong_kek = "22".repeat(32);
+        let mismatch = wrap_envelope_file(&from_envelope, DELIVERY_SERVICE, &second, &["--force", "--fingerprint", &wrong_kek]);
+        assert!(mismatch.status.code() == Some(1) && stderr_of(&mismatch).contains("fingerprint mismatch"), "{}", stderr_of(&mismatch));
+        assert_eq!(fs::read(&from_envelope).unwrap(), a, "nothing was written");
+        // ...and an envelope whose key file was not written is not used up.
+        let kek_fingerprint = stdout_of(&wrapped).lines().find_map(|l| l.strip_prefix("fingerprint: ")).unwrap()[..64].to_string();
+        let forced = wrap_envelope_file(&from_envelope, DELIVERY_SERVICE, &second, &["--force", "--fingerprint", &kek_fingerprint]);
+        assert_ok(&forced, "wrap --dek-envelope-file --force --fingerprint");
+        assert!(stdout_of(&forced).contains("(confirmed)"));
+        assert_eq!(unwrap_via_library(DELIVERY_SERVICE, &fs::read(&from_envelope).unwrap()), (status::OK, second_dek));
+
+        // From standard input: raw bytes, not base64.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let third = pipeline.sealed("third.envelope", DELIVERY_SERVICE, &ek, &ek_fingerprint, &DELIVERY_DEK);
+        let from_stdin = host.key("from-stdin.key");
+        let piped = cli()
+            .args(["wrap", "-kf", path_str(&from_stdin), "-sn", DELIVERY_SERVICE, "--dek-envelope-stdin"])
+            .stdin(fs::File::open(&third).unwrap())
+            .output()
+            .unwrap();
+        assert_ok(&piped, "wrap --dek-envelope-stdin");
+        assert_eq!(unwrap_via_library(DELIVERY_SERVICE, &fs::read(&from_stdin).unwrap()), (status::OK, DELIVERY_DEK));
+    });
+}
+
+#[test]
+#[serial]
+#[cfg(feature = "delivery")]
+#[cfg_attr(not(hkdfguard_test_paths), ignore = "needs a library that reads its own policy: RUSTFLAGS=\"--cfg hkdfguard_test_paths\" (the test scripts set it)")]
+fn cli_refuses_an_envelope_with_its_reason_and_leaves_the_key_file_alone() {
+    let (pipeline, stranger) = (Pipeline::new(), Pipeline::new());
+    let other_service = "com.example.delivery.other";
+    let host = DeliveryHost::new(&[DELIVERY_SERVICE, other_service, "com.example.delivery.nokey"]);
+    let pins = [(DELIVERY_SERVICE, pipeline.fingerprint.as_str()), ("com.example.delivery.nokey", pipeline.fingerprint.as_str())];
+    with_policy(&host.policy("max_envelope_lifetime_seconds = 60", &pins), || {
+        let (ek, ek_fingerprint) = host.create_delivery_key(DELIVERY_SERVICE, "host.ek");
+        let (other_ek, other_fingerprint) = host.create_delivery_key(other_service, "other.ek");
+        // The key file every refusal must leave exactly as it was.
+        let key_file = host.key("existing.key");
+        assert_ok(&run_wrap_stdin(&key_file, DELIVERY_SERVICE, &[7u8; 32], &[]), "wrap --dek-stdin");
+        let before = fs::read(&key_file).unwrap();
+        let seal = |p: &Pipeline, name: &str, service: &str, ek: &Path, fingerprint: &str, lifetime: &str| {
+            assert_ok(&p.seal(name, service, ek, fingerprint, lifetime, &DELIVERY_DEK), "seal-dek");
+            p.path(name)
+        };
+
+        let good = seal(&pipeline, "good", DELIVERY_SERVICE, &ek, &ek_fingerprint, "60");
+        let truncated = pipeline.path("truncated");
+        fs::write(&truncated, &fs::read(&good).unwrap()[..5000]).unwrap();
+        let mut tampered_bytes = fs::read(&good).unwrap();
+        tampered_bytes[4000] ^= 1;
+        let tampered = pipeline.path("tampered");
+        fs::write(&tampered, tampered_bytes).unwrap();
+        let vector_ek = pipeline.path("vector.ek");
+        fs::write(&vector_ek, unhex(&delivery_vector("ek"))).unwrap();
+
+        let cases = [
+            ("ENVELOPE_MALFORMED", truncated, DELIVERY_SERVICE),
+            ("ENVELOPE_WRONG_SERVICE", seal(&pipeline, "other-service", other_service, &other_ek, &other_fingerprint, "60"), DELIVERY_SERVICE),
+            ("ENVELOPE_WRONG_DELIVERY_KEY", seal(&pipeline, "other-key", DELIVERY_SERVICE, &vector_ek, &delivery_vector("id"), "60"), DELIVERY_SERVICE),
+            ("ENVELOPE_SIGNER_UNTRUSTED", seal(&stranger, "stranger", DELIVERY_SERVICE, &ek, &ek_fingerprint, "60"), DELIVERY_SERVICE),
+            ("ENVELOPE_SIGNATURE_INVALID", tampered, DELIVERY_SERVICE),
+            ("ENVELOPE_EXPIRED", seal(&pipeline, "long-lived", DELIVERY_SERVICE, &ek, &ek_fingerprint, "61"), DELIVERY_SERVICE),
+            // Pinned, with a KEK, and no delivery key.
+            ("DELIVERY_KEY_NOT_FOUND", seal(&pipeline, "no-key", "com.example.delivery.nokey", &vector_ek, &delivery_vector("id"), "60"), "com.example.delivery.nokey"),
+            // A service with no pinned signer accepts no envelope.
+            ("ENVELOPE_SIGNER_UNTRUSTED", seal(&pipeline, "unpinned", other_service, &other_ek, &other_fingerprint, "60"), other_service),
+        ];
+        for (reason, envelope, service) in &cases {
+            let refused = wrap_envelope_file(&key_file, service, envelope, &["--force"]);
+            assert_refused(&refused, reason);
+            assert!(stdout_of(&refused).is_empty(), "{reason}: nothing on stdout");
+            assert!(stderr_of(&refused).contains("nothing was written"), "{reason}: {}", stderr_of(&refused));
+            assert_eq!(fs::read(&key_file).unwrap(), before, "{reason}: the key file is untouched");
+            let fresh = host.key(&format!("{reason}-{service}.key"));
+            assert_eq!(wrap_envelope_file(&fresh, service, envelope, &[]).status.code(), Some(1));
+            assert!(!fresh.exists(), "{reason}: no key file is created");
+        }
+        assert!(!host.delivery.path().join(format!("state/{DELIVERY_SERVICE}.state")).exists(), "a refused envelope is not recorded");
+
+        // An envelope file that is a symlink, or not a regular file.
+        let link = pipeline.path("link");
+        std::os::unix::fs::symlink(&good, &link).unwrap();
+        let through_link = wrap_envelope_file(&host.key("link.key"), DELIVERY_SERVICE, &link, &[]);
+        assert!(through_link.status.code() == Some(1) && stderr_of(&through_link).contains("symlink"), "{}", stderr_of(&through_link));
+        assert_eq!(wrap_envelope_file(&host.key("dir.key"), DELIVERY_SERVICE, pipeline.dir.path(), &[]).status.code(), Some(1));
+
+        // And the good one is still good.
+        assert_ok(&wrap_envelope_file(&host.key("good.key"), DELIVERY_SERVICE, &good, &[]), "wrap --dek-envelope-file");
+    });
+}
+
+#[test]
+#[serial]
+#[cfg(feature = "delivery")]
+#[cfg_attr(not(hkdfguard_test_paths), ignore = "needs a library that reads its own policy: RUSTFLAGS=\"--cfg hkdfguard_test_paths\" (the test scripts set it)")]
+fn cli_refuses_a_plaintext_dek_where_the_policy_requires_an_envelope_before_reading_it() {
+    let pipeline = Pipeline::new();
+    let free_service = "com.example.delivery.free";
+    let host = DeliveryHost::new(&[DELIVERY_SERVICE, free_service]);
+    let pins = [(DELIVERY_SERVICE, pipeline.fingerprint.as_str())];
+
+    // Before the setting: a key file, by plaintext delivery.
+    let key_file = host.key("existing.key");
+    with_policy(&host.policy("", &pins), || {
+        assert_ok(&run_wrap_stdin(&key_file, DELIVERY_SERVICE, &[7u8; 32], &[]), "wrap --dek-stdin");
+    });
+    let before = fs::read(&key_file).unwrap();
+
+    with_policy(&host.policy(&format!("require_signed_delivery = [\"{DELIVERY_SERVICE}\"]"), &pins), || {
+        // Standard input is a pipe nobody writes to or closes: a tool that
+        // read it would wait for ever. It must refuse without reading.
+        let mut child = cli()
+            .args(["wrap", "-kf", path_str(&key_file), "-sn", "Com.Example.Delivery", "--dek-stdin", "--force"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let held_open = child.stdin.take().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while child.try_wait().unwrap().is_none() {
+            assert!(std::time::Instant::now() < deadline, "wrap is waiting on standard input: it read the DEK it must refuse");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        drop(held_open);
+        let refused = child.wait_with_output().unwrap();
+        assert_refused(&refused, "SIGNED_DELIVERY_REQUIRED");
+        for needle in [DELIVERY_SERVICE, "require_signed_delivery", "--dek-envelope-stdin", "--dek-envelope-file"] {
+            assert!(stderr_of(&refused).contains(needle), "{needle}: {}", stderr_of(&refused));
+        }
+        assert!(!stderr_of(&refused).contains("Usage:"), "an ordinary failure, not a usage error");
+        assert_eq!(fs::read(&key_file).unwrap(), before, "the existing key file is left exactly as it was");
+
+        // --dek-file: the DEK file is not opened, and the key file's
+        // folder not looked at -- neither exists.
+        let nowhere = host.key("no-such-folder/key");
+        let refused = cli()
+            .args(["wrap", "-kf", path_str(&nowhere), "-sn", DELIVERY_SERVICE, "--dek-file", "/nonexistent/dek"])
+            .output()
+            .unwrap();
+        assert_refused(&refused, "SIGNED_DELIVERY_REQUIRED");
+
+        // A service the setting does not name: exactly as before.
+        let free = run_wrap_stdin(&host.key("free.key"), free_service, &DELIVERY_DEK, &[]);
+        assert_ok(&free, "wrap --dek-stdin for another service");
+        assert!(!stderr_of(&free).contains("envelope") && !stderr_of(&free).contains("deprecated"), "no extra output: {}", stderr_of(&free));
+        assert_eq!(unwrap_via_library(free_service, &fs::read(host.key("free.key")).unwrap()), (status::OK, DELIVERY_DEK));
+
+        // For the service it names, an envelope works as for any other...
+        let (ek, ek_fingerprint) = host.create_delivery_key(DELIVERY_SERVICE, "host.ek");
+        let envelope = pipeline.sealed("dek.envelope", DELIVERY_SERVICE, &ek, &ek_fingerprint, &DELIVERY_DEK);
+        assert_ok(&wrap_envelope_file(&key_file, DELIVERY_SERVICE, &envelope, &["--force"]), "wrap --dek-envelope-file");
+        assert_eq!(unwrap_via_library(DELIVERY_SERVICE, &fs::read(&key_file).unwrap()), (status::OK, DELIVERY_DEK));
+        // ...and an application calling the C ABI is not bound by it.
+        let service = CString::new(DELIVERY_SERVICE).unwrap();
+        let mut out = [0u8; 512];
+        let mut out_len = out.len() as c_int;
+        assert_eq!(hkdfguard::hkdfguard_wrap_dek(service.as_ptr(), DELIVERY_DEK.as_ptr(), 32, out.as_mut_ptr(), &mut out_len), status::OK);
+    });
+
+    // `true` covers every service.
+    with_policy(&host.policy("require_signed_delivery = true", &pins), || {
+        for service in [DELIVERY_SERVICE, free_service] {
+            assert_refused(&run_wrap_stdin(&host.key("all.key"), service, &DELIVERY_DEK, &[]), "SIGNED_DELIVERY_REQUIRED");
+        }
+        assert!(!host.key("all.key").exists());
+    });
+    // Requiring it for a service with no pinned signer is an invalid policy: every call fails.
+    with_policy(&host.policy(&format!("require_signed_delivery = [\"{free_service}\"]"), &pins), || {
+        let refused = run_wrap_stdin(&host.key("invalid.key"), DELIVERY_SERVICE, &DELIVERY_DEK, &[]);
+        assert_eq!(refused.status.code(), Some(1));
+        assert!(stderr_of(&refused).contains(free_service) && stderr_of(&refused).contains("pinned_signers"), "{}", stderr_of(&refused));
+    });
+}
+
+#[test]
+#[serial]
+#[cfg(feature = "delivery")]
+#[cfg_attr(not(hkdfguard_test_paths), ignore = "needs a library that reads its own policy: RUSTFLAGS=\"--cfg hkdfguard_test_paths\" (the test scripts set it)")]
+fn cli_rotates_and_retires_a_delivery_key() {
+    let pipeline = Pipeline::new();
+    let host = DeliveryHost::new(&[DELIVERY_SERVICE]);
+    with_policy(&host.policy("", &[(DELIVERY_SERVICE, &pipeline.fingerprint)]), || {
+        // No KEK, no delivery key.
+        let no_kek = run(&["delivery-key", "create", "-sn", "com.example.delivery.nokek", "--public-key-out", path_str(&host.key("nokek.ek"))]);
+        assert_refused(&no_kek, "KEK_NOT_FOUND");
+        assert!(!host.key("nokek.ek").exists());
+
+        let (old_ek, old) = host.create_delivery_key(DELIVERY_SERVICE, "old.ek");
+        let new_ek = host.key("new.ek");
+        let rotated = run(&["delivery-key", "rotate", "-sn", DELIVERY_SERVICE, "--public-key-out", path_str(&new_ek)]);
+        assert_ok(&rotated, "delivery-key rotate");
+        let new = stdout_of(&rotated).trim_end().to_string();
+        assert!(is_fingerprint(&new) && new != old, "stdout is the new fingerprint: {:?}", stdout_of(&rotated));
+        assert!(stderr_of(&rotated).contains(&old), "the previous key's fingerprint: {}", stderr_of(&rotated));
+        assert!(stderr_of(&rotated).contains(&format!("delivery-key retire --service-name {DELIVERY_SERVICE} --fingerprint {old}")));
+        assert_eq!(fs::read(&new_ek).unwrap().len(), 1568);
+
+        // In-flight deliveries survive the rotation: both keys are accepted.
+        let to_old = pipeline.sealed("to-old", DELIVERY_SERVICE, &old_ek, &old, &DELIVERY_DEK);
+        assert_ok(&wrap_envelope_file(&host.key("old.key"), DELIVERY_SERVICE, &to_old, &[]), "an envelope to the previous key");
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let to_new = pipeline.sealed("to-new", DELIVERY_SERVICE, &new_ek, &new, &DELIVERY_DEK);
+        assert_ok(&wrap_envelope_file(&host.key("new.key"), DELIVERY_SERVICE, &to_new, &[]), "an envelope to the current key");
+
+        // One previous key at most; the current key is never retired.
+        let second = run(&["delivery-key", "rotate", "-sn", DELIVERY_SERVICE, "--public-key-out", path_str(&host.key("third.ek"))]);
+        assert_eq!(second.status.code(), Some(1));
+        assert!(stderr_of(&second).contains("retire") && !host.key("third.ek").exists(), "{}", stderr_of(&second));
+        let current = run(&["delivery-key", "retire", "-sn", DELIVERY_SERVICE, "--fingerprint", &new]);
+        assert!(current.status.code() == Some(1) && stderr_of(&current).contains("current delivery key"), "{}", stderr_of(&current));
+
+        let retired = run(&["delivery-key", "retire", "-sn", DELIVERY_SERVICE, "-fp", &old]);
+        assert_ok(&retired, "delivery-key retire");
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let late = pipeline.sealed("late-to-old", DELIVERY_SERVICE, &old_ek, &old, &DELIVERY_DEK);
+        assert_refused(&wrap_envelope_file(&host.key("late.key"), DELIVERY_SERVICE, &late, &[]), "ENVELOPE_WRONG_DELIVERY_KEY");
+        assert_refused(&run(&["delivery-key", "retire", "-sn", DELIVERY_SERVICE, "-fp", &old]), "DELIVERY_KEY_NOT_FOUND");
+    });
+}
+
+#[test]
+#[serial]
+#[cfg(feature = "delivery")]
+#[cfg_attr(not(hkdfguard_test_paths), ignore = "needs a library that reads its own policy: RUSTFLAGS=\"--cfg hkdfguard_test_paths\" (the test scripts set it)")]
+fn two_processes_delivering_one_envelope_at_once_and_exactly_one_succeeds() {
+    let pipeline = Pipeline::new();
+    let host = DeliveryHost::new(&[DELIVERY_SERVICE]);
+    with_policy(&host.policy("", &[(DELIVERY_SERVICE, &pipeline.fingerprint)]), || {
+        let (ek, ek_fingerprint) = host.create_delivery_key(DELIVERY_SERVICE, "host.ek");
+        let envelope = pipeline.sealed("dek.envelope", DELIVERY_SERVICE, &ek, &ek_fingerprint, &DELIVERY_DEK);
+        let children: Vec<_> = (0..4)
+            .map(|n| {
+                cli()
+                    .args(["wrap", "-kf", path_str(&host.key(&format!("racer-{n}.key"))), "-sn", DELIVERY_SERVICE])
+                    .args(["--dek-envelope-file", path_str(&envelope)])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        let outputs: Vec<Output> = children.into_iter().map(|c| c.wait_with_output().unwrap()).collect();
+        let winners: Vec<usize> = (0..4).filter(|&n| outputs[n].status.success()).collect();
+        assert_eq!(winners.len(), 1, "{:?}", outputs.iter().map(stderr_of).collect::<Vec<_>>());
+        for (n, output) in outputs.iter().enumerate() {
+            let key_file = host.key(&format!("racer-{n}.key"));
+            if n == winners[0] {
+                assert_eq!(unwrap_via_library(DELIVERY_SERVICE, &fs::read(&key_file).unwrap()), (status::OK, DELIVERY_DEK));
+            } else {
+                assert_refused(output, "ENVELOPE_REPLAYED");
+                assert!(!key_file.exists());
+            }
+        }
+    });
+}
+
+// A build without the `delivery` feature still knows every command and
+// flag of envelope delivery, and fails each with DELIVERY_UNSUPPORTED:
+// exit 1, never a usage error.
+#[test]
+#[cfg(not(feature = "delivery"))]
+fn without_the_delivery_feature_every_delivery_command_is_unsupported() {
+    let dir = tempdir().unwrap();
+    let file = |name: &str| dir.path().join(name);
+    fs::write(file("ek"), [0u8; 1568]).unwrap();
+    fs::write(file("pub"), [0u8; 2592]).unwrap();
+    fs::write(file("unsigned"), [0u8; 4300]).unwrap();
+    fs::write(file("sig"), [0u8; 4627]).unwrap();
+    let fingerprint = "00".repeat(32);
+    let (ek, public, unsigned, signature) = (file("ek"), file("pub"), file("unsigned"), file("sig"));
+    let (out_a, out_b) = (file("out-a"), file("out-b"));
+    for args in [
+        &["delivery-key", "create", "-sn", "svc", "--public-key-out", path_str(&out_a)][..],
+        &["delivery-key", "rotate", "-sn", "svc", "--public-key-out", path_str(&out_a)],
+        &["delivery-key", "retire", "-sn", "svc", "-fp", &fingerprint],
+        &["delivery-signer", "fingerprint", "--public-key", path_str(&public)],
+        &["signer-key", "create", "--private-key-out", path_str(&out_a), "--public-key-out", path_str(&out_b)],
+        &["attach-signature", "--envelope", path_str(&unsigned), "--signature", path_str(&signature), "--out", path_str(&out_a)],
+    ] {
+        let o = run(args);
+        assert_refused(&o, "DELIVERY_UNSUPPORTED");
+        assert!(stderr_of(&o).contains("`delivery` feature"), "{args:?}: {}", stderr_of(&o));
+    }
+    assert!(!out_a.exists() && !out_b.exists(), "nothing is written");
+    // The flags are recognized: a second source is still a usage error.
+    assert_eq!(run(&["wrap", "-kf", "k", "-sn", "svc", "--dek-stdin", "--dek-envelope-stdin"]).status.code(), Some(2));
+    let _ = ek;
+}
+
+#[test]
+#[serial]
+#[cfg(not(feature = "delivery"))]
+#[cfg_attr(not(hkdfguard_test_paths), ignore = "needs a library that reads its own policy: RUSTFLAGS=\"--cfg hkdfguard_test_paths\" (the test scripts set it)")]
+fn without_the_delivery_feature_plaintext_wrap_works_and_an_envelope_is_unsupported() {
+    with_provisioned_external_secret("com.example.nodelivery", || {
+        let dir = tempdir().unwrap();
+        let key_path = dir.path().join("wrapped.key");
+        assert!(run_wrap_stdin(&key_path, "com.example.nodelivery", &[1u8; 32], &[]).status.success());
+        let envelope = dir.path().join("envelope");
+        fs::write(&envelope, [0u8; 9000]).unwrap();
+        let o = cli()
+            .args(["wrap", "-kf", dir.path().join("other.key").to_str().unwrap(), "-sn", "com.example.nodelivery"])
+            .args(["--dek-envelope-file", envelope.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert_refused(&o, "DELIVERY_UNSUPPORTED");
+        assert!(!dir.path().join("other.key").exists());
+    });
+    // A policy that requires signed delivery is invalid in this build.
+    let dir = tempdir().unwrap();
+    let policy = format!(
+        "{}[delivery]\nrequire_signed_delivery = true\n[delivery.pinned_signers]\n\"com.example.nodelivery\" = [\"{}\"]\n",
+        external_secret_policy(dir.path()),
+        "ab".repeat(32)
+    );
+    with_policy(&policy, || {
+        let o = run_wrap_stdin(&dir.path().join("k"), "com.example.nodelivery", &[1u8; 32], &[]);
+        assert_eq!(o.status.code(), Some(1));
+        assert!(stderr_of(&o).contains("policy"), "{}", stderr_of(&o));
+    });
+}
