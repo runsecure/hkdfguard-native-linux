@@ -550,6 +550,166 @@ def api_threads():
     }
 
 
+# ---- encrypt and decrypt ----
+
+
+def key_path(kind):
+    return variant(["genuine", "spelled", "missing", "null"].index(kind), 4)
+
+
+def alg(kind, raw=0):
+    kinds = ["aes", "chacha", "raw"]
+    return variant(kinds.index(kind), 3) + (struct.pack("<i", raw) if kind == "raw" else b"")
+
+
+def aad(kind, raw=b"", null_len=0):
+    kinds = ["genuine", "empty", "raw", "null"]
+    body = blob(raw) if kind == "raw" else bytes([null_len]) if kind == "null" else b""
+    return variant(kinds.index(kind), 4) + body
+
+
+# Values that are not a strict, padded, standard base64 encoding of 28 or
+# more bytes, each refused as CIPHERTEXT_MALFORMED before the key file.
+MALFORMED_VALUES = [
+    ("empty", b""),
+    ("one-char", b"A"),
+    ("unpadded", b"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+    ("url-safe", b"-_-_" * 10),
+    ("whitespace", b"AAAA AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+    ("crlf", b"A" * 40 + b"\r\n"),
+    ("non-canonical-bits", b"A" * 38 + b"B="),
+    ("padding-in-middle", b"AA==" + b"A" * 36),
+    ("27-bytes", b"A" * 36),
+    ("nul-inside", b"A" * 20 + b"\x00" + b"A" * 19),
+    ("high-bytes", b"\xff" * 40),
+]
+
+
+def decrypt():
+    def value(kind, *body):
+        kinds = ["genuine", "raw", "patched", "text-patched", "prefixed", "trailing-lf", "null"]
+        return variant(kinds.index(kind), 7) + b"".join(body)
+
+    def seed(v, *, svc=None, path="genuine", a=None, chacha=False, ad=None, c=None):
+        return (svc or service("fuzz")) + key_path(path) + (a or alg("chacha" if chacha else "aes")) + boolean(chacha) + v + (ad or aad("genuine")) + (c or call(1024))
+
+    genuine = value("genuine")
+    seeds = {}
+    # The plaintext is 47 bytes: these capacities straddle it.
+    for name, cap, out_null, out_len_null in calls(47):
+        seeds[f"buffer-{name}"] = seed(genuine, c=call(cap, out_null, out_len_null))
+    for chacha in (False, True):
+        tag = "chacha" if chacha else "aes"
+        seeds[f"genuine-{tag}"] = seed(genuine, chacha=chacha)
+        seeds[f"wrong-algorithm-{tag}"] = seed(genuine, chacha=chacha, a=alg("aes" if chacha else "chacha"))
+        seeds[f"prefixed-{tag}"] = seed(value("prefixed"), chacha=chacha)
+        seeds[f"trailing-lf-{tag}"] = seed(value("trailing-lf"), chacha=chacha)
+        for name, ops, truncate, extend in [
+            ("nonce-bit", [(0, 1)], None, b""),
+            ("tag-bit", [(74, 0x80)], None, b""),
+            ("cut-to-27", [], 27, b""),
+            ("cut-to-28", [], 28, b""),
+            ("one-more-byte", [], None, b"\x00"),
+        ]:
+            seeds[f"decoded-{name}-{tag}"] = seed(value("patched", patches(ops), option(None if truncate is None else u16(truncate)), blob(extend)), chacha=chacha)
+        seeds[f"text-last-char-{tag}"] = seed(value("text-patched", patches([(99, 1)]), option(None)), chacha=chacha)
+        seeds[f"text-cut-one-{tag}"] = seed(value("text-patched", patches([]), option(u16(99))), chacha=chacha)
+    for n in (0, 3, 4, 2**31 - 1, -1, -(2**31)):
+        seeds[f"algorithm-{n}"] = seed(genuine, a=alg("raw", n))
+    for name, raw in MALFORMED_VALUES:
+        seeds[f"malformed-{name}"] = seed(value("raw", blob(raw)))
+    seeds["value-null"] = seed(value("null"))
+    seeds["aad-empty"] = seed(genuine, ad=aad("empty"))
+    seeds["aad-null-zero"] = seed(genuine, ad=aad("null", null_len=0))
+    seeds["aad-null-with-length"] = seed(genuine, ad=aad("null", null_len=5))
+    seeds["aad-lowercase-name"] = seed(genuine, ad=aad("raw", b"HkdfGuard.EncryptedConfiguration:fuzz"))
+    for kind in ("spelled", "missing", "null"):
+        seeds[f"path-{kind}"] = seed(genuine, path=kind)
+    for name, s in service_strings():
+        seeds[f"service-{name}"] = seed(genuine, svc=s)
+    seeds["everything-wrong"] = seed(value("null"), svc=service("null"), path="null", a=alg("raw", 9), ad=aad("null", null_len=1), c=call(-1, True, True))
+    return seeds
+
+
+def encrypt_round_trip():
+    def seed(pt, *, null=False, short=None, svc=None, path="genuine", a=None, ad=None, c=None):
+        return (svc or service("fuzz")) + key_path(path) + (a or alg("aes")) + blob(pt) + boolean(null) + option(None if short is None else u16(short)) + (ad or aad("genuine")) + (c or call(4096))
+
+    seeds = {}
+    for n in (0, 1, 2, 3, 15, 16, 17, 47, 100, 1000):
+        for a in ("aes", "chacha"):
+            seeds[f"len-{n:04}-{a}"] = seed(b"\x5a" * n, a=alg(a))
+    # VALUE_LEN(0) + 1 = 41, VALUE_LEN(1..2) + 1 = 41/45, VALUE_LEN(16) + 1 = 61.
+    for n, exact in ((0, 41), (1, 41), (2, 41), (16, 61)):
+        for name, cap, out_null, out_len_null in calls(exact):
+            seeds[f"buffer-len-{n}-{name}"] = seed(b"p" * n, c=call(cap, out_null, out_len_null))
+    seeds["plaintext-null-empty"] = seed(b"", null=True)
+    seeds["plaintext-null-with-length"] = seed(b"abc", null=True)
+    seeds["plaintext-short-len"] = seed(b"abcdef", short=3)
+    seeds["aad-null-with-length"] = seed(b"x", ad=aad("null", null_len=3))
+    seeds["aad-long"] = seed(b"x", ad=aad("raw", b"a" * 1000))
+    for n in (0, 3, -1):
+        seeds[f"algorithm-{n}"] = seed(b"x", a=alg("raw", n))
+    for kind in ("spelled", "missing", "null"):
+        seeds[f"path-{kind}"] = seed(b"x", path=kind)
+    for name, s in service_strings():
+        seeds[f"service-{name}"] = seed(b"x", svc=s)
+    return seeds
+
+
+def aead_threads():
+    def op(index, body=b""):
+        return variant(index, 6) + body
+
+    other = op(5)
+
+    def round_trip(chacha, spelled, pt):
+        return op(0, boolean(chacha) + boolean(spelled) + blob(pt))
+
+    def genuine(chacha, spelled=False):
+        return op(1, boolean(chacha) + boolean(spelled))
+
+    def patched(chacha, offset, xor):
+        return op(2, boolean(chacha) + u16(offset) + bytes([xor]))
+
+    def probe(n):
+        return op(3, u16(n))
+
+    def wrong(chacha):
+        return op(4, boolean(chacha))
+
+    def threads(*lists):
+        return vec(vec(ops) for ops in lists)
+
+    everything = [round_trip(False, False, b"a"), round_trip(True, True, b"b" * 40), genuine(False), genuine(True, True), patched(False, 5, 1), patched(True, 70, 0x80), probe(10), wrong(False), wrong(True), other]
+    return {
+        "every-op-on-four-threads": threads(everything, everything[::-1], everything[3:] + everything[:3], everything[::2]),
+        "first-open-on-four-threads": threads(*[[genuine(c, s)] * 6 for c, s in ((False, False), (True, False), (False, True), (True, True))]),
+        "round-trips-on-four-threads": threads(*[[round_trip(b % 2 == 1, b > 1, bytes([b]) * 33)] * 12 for b in range(4)]),
+        "corrupt-against-genuine": threads([genuine(False)] * 16, [patched(False, o, 0xFF) for o in range(16)], [wrong(True)] * 16, [probe(0), probe(65535)] * 8),
+        "no-kek-against-genuine": threads([other] * 16, [genuine(True)] * 16),
+    }
+
+
+# ---- envelope delivery ----
+
+
+def envelope():
+    """The spec's envelope vectors (docs/specs/dek-delivery-v1-vectors.json),
+    as they are: the target takes raw bytes. Every valid envelope, and
+    every invalid one with the reason it is refused for in its name."""
+    import json
+
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "docs", "specs", "dek-delivery-v1-vectors.json")
+    with open(path) as f:
+        vectors = json.load(f)
+    seeds = {f"valid-{case['name']}": bytes.fromhex(case["envelope"]) for case in vectors["valid"]}
+    for case in vectors["invalid"]:
+        seeds[f"{case['reason'].lower()}-{case['name']}"] = bytes.fromhex(case["envelope"])
+    seeds["unsigned"] = bytes.fromhex(vectors["valid"][0]["unsigned_envelope"])
+    return seeds
+
+
 TARGETS = {
     "unwrap_dek": unwrap_dek,
     "unwrap_secret": unwrap_secret,
@@ -559,10 +719,18 @@ TARGETS = {
     "open_secret_file": open_secret_file,
     "string_bounds": string_bounds,
     "api_threads": api_threads,
+    "decrypt": decrypt,
+    "encrypt_round_trip": encrypt_round_trip,
+    "aead_threads": aead_threads,
+    "envelope": envelope,
 }
 
 # libFuzzer's default: a longer input is never run.
 MAX_SEED_LEN = 4096
+# Targets whose inputs are longer, and are run with this -max_len
+# (fuzz/campaign.sh and fuzz/replay-seeds.sh pass it): an envelope is up
+# to 9047 bytes, and one byte more is the first length that is too long.
+MAX_SEED_LEN_FOR = {"envelope": 9100}
 # Below an `Input`'s smallest encoding the harness skips the input unseen;
 # trailing zeros decode to nothing, so every seed is padded past it.
 MIN_SEED_LEN = 64
@@ -574,7 +742,8 @@ def write(root):
         directory = os.path.join(root, target)
         os.makedirs(directory)
         for name, data in build().items():
-            assert len(data) <= MAX_SEED_LEN, f"{target}/{name}: {len(data)} bytes, over libFuzzer's default -max_len"
+            limit = MAX_SEED_LEN_FOR.get(target, MAX_SEED_LEN)
+            assert len(data) <= limit, f"{target}/{name}: {len(data)} bytes, over the target's -max_len ({limit})"
             with open(os.path.join(directory, name), "wb") as f:
                 f.write(data.ljust(MIN_SEED_LEN, b"\x00"))
             count += 1

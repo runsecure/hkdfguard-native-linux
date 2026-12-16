@@ -1,8 +1,9 @@
 .\" Keep in step with print_usage() and the header comment in
 .\" src/bin/hkdfguard.rs.
-.TH HKDFGUARD 1 2026-11-17 "hkdfguard 0.9.2" "User Commands"
+.TH HKDFGUARD 1 2026-12-15 "hkdfguard 0.9.4" "User Commands"
 .SH NAME
-hkdfguard \- provision a service's HKDFGuard KEK, and wrap DEKs and secrets under it
+hkdfguard \- provision a service's HKDFGuard KEK, wrap DEKs and secrets
+under it, and decrypt values
 .SH SYNOPSIS
 .B hkdfguard provision
 .BR \-\-service\-name | \-sn
@@ -14,6 +15,8 @@ hkdfguard \- provision a service's HKDFGuard KEK, and wrap DEKs and secrets unde
 .BR \-\-service\-name | \-sn
 .I name
 .RB ( \-\-dek\-stdin " | " \-\-dek\-file
+.I path
+.RB "| " \-\-dek\-envelope\-stdin " | " \-\-dek\-envelope\-file
 .IR path )
 .RB [ \-\-group | \-g
 .IR group ]
@@ -42,6 +45,87 @@ hkdfguard \- provision a service's HKDFGuard KEK, and wrap DEKs and secrets unde
 .I name
 .BR \-\-fingerprint | \-fp
 .I hex
+.PP
+.B hkdfguard decrypt
+.BR \-\-key\-file\-path | \-kf
+.I path
+.BR \-\-service\-name | \-sn
+.I name
+.BR \-\-algorithm | \-alg
+.RB ( aesgcm256 " | " chachapoly )
+.RB ( \-\-value | \-v
+.I base64
+.RB "| " \-\-value\-stdin " | " \-\-value\-file
+.IR path )
+.RB ( \-\-secret\-name | \-sid
+.I name
+.RB [ \-\-purpose
+.BR configuration | cache "] | " "\-\-purpose none" " | " \-\-aad\-hex
+.IR hex )
+.RB [ \-\-raw " | " \-\-base64 ]
+.PP
+.B hkdfguard delivery\-key
+.RB ( create " | " rotate )
+.BR \-\-service\-name | \-sn
+.I name
+.B \-\-public\-key\-out
+.I path
+.PP
+.B hkdfguard delivery\-key retire
+.BR \-\-service\-name | \-sn
+.I name
+.BR \-\-fingerprint | \-fp
+.I hex
+.PP
+.B hkdfguard delivery\-key show
+.BR \-\-service\-name | \-sn
+.I name
+.RB ( \-\-public\-key\-out
+.IR path " |"
+.BR \-\-stdout )
+.RB [ \-\-previous ]
+.PP
+.B hkdfguard delivery\-signer fingerprint
+.B \-\-public\-key
+.I path
+.RB [ \-\-service\-name | \-sn
+.IR name ]
+.PP
+.B hkdfguard signer\-key create
+.B \-\-private\-key\-out
+.I path
+.B \-\-public\-key\-out
+.I path
+.PP
+.B hkdfguard seal\-dek
+.BR \-\-service\-name | \-sn
+.I name
+.B \-\-to
+.I file
+.B \-\-to\-fingerprint
+.I hex
+.B \-\-expires\-in
+.I duration
+.RB ( \-\-dek\-stdin " | " \-\-dek\-file
+.IR path )
+.B \-\-out
+.I path
+.RB ( \-\-sign\-key
+.I file
+.RB "| " \-\-unsigned " " \-\-signer\-public\-key
+.I path
+.B \-\-message\-out
+.I path
+.B \-\-mu\-out
+.IR path )
+.PP
+.B hkdfguard attach\-signature
+.B \-\-envelope
+.I file
+.B \-\-signature
+.I path
+.B \-\-out
+.I path
 .SH DESCRIPTION
 .B hkdfguard
 sets up and uses the persistent, per-service Key Encryption Key (KEK) of
@@ -101,6 +185,184 @@ mounts it, and an ephemeral KEK ends with its process. For a TPM KEK it
 deletes the service's key file and authValue file; a backup of both would
 still load on the same TPM. Under the production security model it needs
 root.
+.TP
+.B decrypt
+Decrypts one value, as
+.BR hkdfguard_encrypt ()
+or the .NET, Go, Java, Node and Python ports write it, with the DEK in
+.I \-\-key\-file\-path
+for
+.IR \-\-service\-name ,
+and prints the plaintext followed by a newline. The value is bare base64:
+strip a port's
+.B enc::v\fIn\fB::
+prefix first. It calls the library like any application, so it needs only
+what the application needs: to read the key file and reach the provider.
+Its audit trail is the library's own (event 1008, 2011 on an
+authentication failure).
+.IP
+The associated data is what the ports bind:
+.B HkdfGuard.EncryptedConfiguration:
+.RB ( "\-\-purpose configuration" ,
+the default) or
+.B HkdfGuard.Cache:
+.RB ( "\-\-purpose cache" )
+followed by the secret name with ASCII letters upper-cased;
+.B "\-\-purpose none"
+binds nothing, and
+.B \-\-aad\-hex
+gives it outright.
+.IP
+By default the plaintext must be UTF-8 and, when standard output is a
+terminal, free of control characters other than tab and newline: such
+bytes could rewrite the terminal.
+.B \-\-raw
+writes the exact bytes, with nothing added, and
+.B \-\-base64
+their base64 and a newline. Capturing the plaintext in a shell variable,
+and above all exporting it, hands it to every child process and to
+.IR /proc/<pid>/environ :
+prefer piping
+.B \-\-raw
+straight into the program that needs it.
+.SS Delivering a DEK in an envelope
+.B wrap
+takes a DEK in one of two ways. As plaintext
+.RB ( \-\-dek\-stdin ,
+.BR \-\-dek\-file ),
+or in an
+.IR envelope :
+the DEK encrypted to an ML-KEM-1024
+.I delivery key
+that this host holds for the service, and signed with an ML-DSA-87
+.I signer
+key that the host's policy pins for the service, so that no plaintext DEK
+travels. Both are supported, and plaintext delivery is unchanged. With
+.B \-\-dek\-envelope\-stdin
+or
+.BR \-\-dek\-envelope\-file ,
+.B wrap
+checks, in this order, that the envelope is well formed, was sealed for
+this service and to its current or previous delivery key, was signed by a
+pinned signer, carries a valid signature, is within its lifetime, and has
+not been accepted before or overtaken by a later one. Only then does it
+unwrap the delivery key, decrypt the DEK in locked memory, and wrap it
+exactly as it wraps a plaintext one. The envelope is recorded as accepted
+once the key file is written. A refusal exits 1, names its reason code
+(for example
+.BR ENVELOPE_SIGNER_UNTRUSTED ),
+and writes nothing. Envelope delivery is a feature of this command only:
+the library's C interface has no function for it.
+.PP
+The pipeline commands
+.RB ( "delivery\-signer fingerprint" ,
+.BR "signer\-key create" ,
+.B seal\-dek
+and
+.BR attach\-signature )
+need no policy file, provider, KEK or delivery directory.
+.TP
+.B delivery\-key create
+On the host: makes the service's delivery key, if it has none. Writes the
+public (encapsulation) key, 1568 raw bytes, to
+.I \-\-public\-key\-out
+(mode 0644, never replacing a file) and prints only its fingerprint, 64
+hex characters and a newline, on standard output; explanatory text goes to
+standard error. The pipeline pins the host by that fingerprint, which
+should reach it by another channel than the file. For a service that
+already has a delivery key it generates nothing and returns the existing
+one. To read the public key again without root, use
+.BR "delivery\-key show" .
+.TP
+.B delivery\-key rotate
+Makes a new current delivery key and keeps the old one as the previous
+key, still accepted. Writes and prints the new key as
+.B create
+does, and prints on standard error the previous key's fingerprint and the
+.B retire
+command that removes it. Refused while a previous key exists: a service
+keeps at most two.
+.TP
+.B delivery\-key retire
+Removes the previous delivery key, if its fingerprint is the one given.
+Refuses anything else, the current key's fingerprint included.
+.TP
+.B delivery\-key show
+Reveals the public key the service already has, and changes nothing: the
+current key, or with
+.B \-\-previous
+the one a rotation kept. With
+.B \-\-public\-key\-out
+it writes the key as
+.B create
+does and prints its fingerprint on standard output; with
+.B \-\-stdout
+it prints the key as one line of base64 on standard output and the
+fingerprint on standard error. It reaches no provider, needs no KEK and
+writes no audit record, and needs only read access to the delivery
+directory: root, or a member of its group.
+.IP
+.BR "delivery\-key create" ,
+.B rotate
+and
+.B retire
+are setup calls like
+.BR provision :
+deliberately slow, root only under the production security model, and the
+service's KEK must already exist, since the delivery key's private half is
+sealed under it.
+.TP
+.B delivery\-signer fingerprint
+Prints the fingerprint (SHA-256, 64 hex characters) of the signer public
+key in
+.IR \-\-public\-key .
+With
+.IR \-\-service\-name ,
+prints instead the complete line to add to the policy's
+.B [delivery.pinned_signers]
+table. The library never writes the policy.
+.TP
+.B signer\-key create
+In the pipeline: makes an ML-DSA-87 key pair. The signing key (the 32-byte
+FIPS 204 seed, raw) is written to
+.I \-\-private\-key\-out
+with mode 0600, and the public key (2592 raw bytes) to
+.I \-\-public\-key\-out
+with mode 0644; neither replaces a file. Use the key for delivery
+envelopes and nothing else, and never pin a key that has any other use.
+.TP
+.B seal\-dek
+In the pipeline: seals one DEK into an envelope for one service on one
+host, and writes it to
+.IR \-\-out .
+With
+.B \-\-sign\-key
+it signs the envelope. With
+.B \-\-unsigned
+it writes the envelope unsigned, together with the message to be signed
+and the message's 64-byte representative
+.IR mu ,
+for a KMS or HSM to sign with ML-DSA-87, pure, and an empty context
+string. A signer given only
+.I mu
+cannot see what it is signing: access to it is as sensitive as the key.
+.TP
+.B attach\-signature
+In the pipeline: completes an unsigned envelope with a signature made
+elsewhere. The signature is verified against the signer public key in the
+envelope before anything is written.
+.PP
+An envelope is 8920 to 9047 raw bytes: binary, never base64. Envelopes
+for a service must be delivered in the order they were sealed; those
+sealed in the same second may arrive in any order. Whoever runs
+.B wrap
+writes the record of accepted envelopes, so a deployer can reset it, and
+what then limits a replay is the envelope's own expiry. The policy's
+.B require_signed_delivery
+makes
+.B wrap
+refuse a plaintext DEK for the services it covers; it does not bind
+applications calling the library.
 .SH SECURITY MODEL
 The policy's top-level
 .B security_model
@@ -127,6 +389,13 @@ group; any other is refused with
 Under developer, anyone who can reach the provider may do all of these, and
 key files owned by the reading account are trusted. Wrapping and
 unwrapping themselves are the same under both.
+.PP
+For envelope delivery, production gives
+.B delivery\-key
+to root, and
+.B wrap
+with an envelope to root or a deployer who is also in the delivery
+directory's group.
 .SH OPTIONS
 .TP
 .BR \-\-service\-name ", " \-sn " \fIname\fR"
@@ -171,6 +440,28 @@ by group or others \(em sticky folders such as
 included, unless sticky and on a read-only mount. No POSIX ACL entry
 may give anyone else access to the file, or write access to a folder.
 .TP
+.B \-\-dek\-envelope\-stdin
+For
+.BR wrap :
+read a delivery envelope from standard input, which may be a pipe or a
+file, never a terminal. The envelope is raw bytes: it is not base64, and
+no trailing newline is stripped.
+.TP
+.BI \-\-dek\-envelope\-file " path"
+For
+.BR wrap :
+read a delivery envelope from a file. It must be a regular file and is not
+opened through a symbolic link. Its owner and mode are not checked: it
+holds ciphertext, and the signature is what authenticates it.
+.IP
+.B wrap
+takes exactly one of
+.BR \-\-dek\-stdin ,
+.BR \-\-dek\-file ,
+.B \-\-dek\-envelope\-stdin
+and
+.BR \-\-dek\-envelope\-file .
+.TP
 .BR \-\-secret\-name ", " \-sid " \fIname\fR"
 For
 .BR protect :
@@ -212,6 +503,17 @@ key file. Give exactly one of
 .B \-\-stdout
 and
 .BR \-\-key\-file\-path .
+For
+.BR "delivery\-key show" :
+print the delivery public key as base64 on standard output instead of
+writing it to
+.BR \-\-public\-key\-out ;
+give exactly one of the two.
+.TP
+.B \-\-previous
+For
+.BR "delivery\-key show" :
+the previous delivery key, kept by a rotation, instead of the current one.
 .TP
 .BR \-\-group ", " \-g " \fIgroup\fR"
 Give the key file to
@@ -258,7 +560,141 @@ KEK, and with
 .B \-\-force
 the existing file is left as it was. For
 .BR retire ,
-required: nothing is deleted unless it matches.
+required: nothing is deleted unless it matches. For
+.BR "delivery\-key retire" ,
+required, and a different fingerprint: that of the previous delivery key,
+as
+.B "delivery\-key rotate"
+printed it.
+.TP
+.BR \-\-algorithm ", " \-alg " \fIname\fR"
+.BR decrypt :
+.B aesgcm256
+(the ports' format) or
+.BR chachapoly .
+Nothing in a value records which; the wrong one fails authentication.
+.TP
+.BR \-\-value ", " \-v " \fIbase64\fR, " \-\-value\-stdin ", " \-\-value\-file " \fIpath\fR"
+.BR decrypt :
+where the value comes from; exactly one. It is ciphertext, so an argument
+is acceptable. From stdin or a file, one trailing newline is ignored;
+input is at most 1 MiB. A
+.B \-\-value\-file
+must be a regular file, and is not opened through a symbolic link.
+.TP
+.BR \-\-purpose " configuration|cache|none, " \-\-aad\-hex " \fIhex\fR"
+.BR decrypt :
+the associated data (see
+.BR decrypt );
+.B \-\-aad\-hex
+takes an even number of hex digits, or
+.B \(dq\(dq
+for none, and excludes
+.B \-\-secret\-name
+and
+.BR \-\-purpose .
+.TP
+.BR \-\-raw ", " \-\-base64
+.BR decrypt :
+the output mode, instead of text.
+.TP
+.BI \-\-public\-key\-out " path"
+.BR "delivery\-key create" ,
+.B "delivery\-key rotate"
+and
+.BR "signer\-key create" :
+where the public key is written, mode 0644. An existing file is never
+replaced.
+.TP
+.BI \-\-private\-key\-out " path"
+.BR "signer\-key create" :
+where the signing key is written, mode 0600. An existing file is never
+replaced.
+.TP
+.BI \-\-public\-key " path"
+.BR "delivery\-signer fingerprint" :
+a signer's public key. Wherever a signer's public key is read, two forms
+are accepted, told apart by length: 2592 raw bytes, or the 2614-byte DER
+SubjectPublicKeyInfo, which is what a KMS returns and what
+.B "openssl pkey \-pubout \-outform DER"
+writes.
+.TP
+.BI \-\-to " file"
+.BR seal\-dek :
+the host's encapsulation key, as
+.B "delivery\-key create"
+wrote it.
+.TP
+.BI \-\-to\-fingerprint " hex"
+.BR seal\-dek :
+the fingerprint
+.B "delivery\-key create"
+printed, 64 hex characters. Nothing is sealed unless
+.B \-\-to
+is a valid key with exactly this fingerprint.
+.TP
+.BI \-\-expires\-in " duration"
+.BR seal\-dek :
+how long the envelope is valid: digits, then an optional
+.BR s ,
+.B m
+or
+.B h
+(seconds when absent), from 60 seconds to 24 hours. The host has its own
+limit, the policy's
+.B delivery.max_envelope_lifetime_seconds
+(3600 by default), which the sender cannot see: an envelope that lives
+longer is refused there.
+.TP
+.BI \-\-out " path"
+.B seal\-dek
+and
+.BR attach\-signature :
+where the envelope is written, mode 0600. An existing file is never
+replaced.
+.TP
+.BI \-\-sign\-key " file"
+.BR seal\-dek :
+sign with this signing key, as
+.B "signer\-key create"
+wrote it. The file is held to the same rules as
+.BR \-\-dek\-file .
+Give exactly one of
+.B \-\-sign\-key
+and
+.BR \-\-unsigned .
+.TP
+.B \-\-unsigned
+.BR seal\-dek :
+write the envelope unsigned, for a signer outside this tool. Requires
+.BR \-\-signer\-public\-key ,
+.B \-\-message\-out
+and
+.BR \-\-mu\-out .
+.TP
+.BI \-\-signer\-public\-key " path"
+.BR "seal\-dek \-\-unsigned" :
+the public key of the signer that will sign, in either form.
+.TP
+.BI \-\-message\-out " path"
+.BR "seal\-dek \-\-unsigned" :
+where the message to be signed is written, mode 0600.
+.TP
+.BI \-\-mu\-out " path"
+.BR "seal\-dek \-\-unsigned" :
+where the message's 64-byte representative
+.I mu
+is written, mode 0600, for a signer that cannot take the message.
+.TP
+.BI \-\-envelope " file"
+.BR attach\-signature :
+the unsigned envelope
+.B "seal\-dek \-\-unsigned"
+wrote.
+.TP
+.BI \-\-signature " path"
+.BR attach\-signature :
+the signature, 4627 raw bytes.
 .TP
 .BR \-\-help ", " \-h
 Print usage and exit.
@@ -285,11 +721,22 @@ as
 Success.
 .TP
 .B 1
-The operation failed, or the process could not be hardened (core dumps,
-ptrace, memory locking) and refused to handle key material.
+The operation failed (for
+.BR decrypt :
+the key file, provider, policy, value or authentication, or the
+plaintext could not be written, or was not text in text mode), or the
+process could not be hardened (core dumps, ptrace, memory locking) and refused
+to handle key material.
 .TP
 .B 2
 Invalid command line.
+.PP
+An envelope that is refused, and a plaintext DEK refused because the
+policy's
+.B require_signed_delivery
+covers the service, exit 1. Every failure other than an invalid command
+line prints a message starting
+.BR "error: " .
 .SH FILES
 .TP
 .I /etc/hkdfguard/policy.toml
@@ -331,6 +778,40 @@ or root alone. Back up both together.
 .I /etc/hkdfguard/pkcs11.pin
 Default PKCS#11 user PIN file.
 .TP
+.I /var/lib/hkdfguard/delivery/
+Default delivery directory (the policy's
+.BR delivery.key_dir ),
+root:hkdfguard\-deployers, mode 0750. The packages create it and its
+.I state/
+directory; the library never does. Whoever delivers an envelope must be
+in its group. It must be on persistent storage: a host that loses it loses
+its delivery keys and replay state, and the pipeline must then pin a new
+key.
+.TP
+.IB service .dk \fR,\fP " " service .dk\-prev
+In the delivery directory: the service's current delivery key and, after a
+rotation, its previous one. Each holds the public key and the private half
+sealed under the service's KEK. Owned by root with the directory's group,
+mode 0440.
+.TP
+.I .lock
+In the delivery directory: held while a delivery key is created, rotated
+or retired. Owned by root, mode 0600: only root can take it.
+.TP
+.BI state/ service .lock
+In the delivery directory: held while an envelope is delivered to the
+service. Created by the service's first delivery, mode 0640.
+.TP
+.BI state/ service .state
+In the delivery directory: the service's replay state, written by whoever
+ran
+.BR wrap ,
+mode 0640. The
+.I state/
+directory is root:hkdfguard\-deployers, mode 2770.
+.B retire
+removes a service's delivery keys and replay state with its KEK.
+.TP
 .I /usr/lib/sysusers.d/hkdfguard.conf
 Creates the groups
 .B hkdfguard
@@ -349,6 +830,51 @@ printf '%s' "$PASS" | sudo hkdfguard protect \-sn com.company.orders \e
 hkdfguard protect \-sn com.company.orders \-sid vault.password \e
     \-\-secret\-file /run/secrets/vault \-\-stdout
 hkdfguard retire \-sn com.company.orders \-fp <fingerprint from provision>
+hkdfguard decrypt \-kf /var/lib/app/key.bin \-sn com.company.orders \e
+    \-alg aesgcm256 \-sid ConnectionStrings:Db \-v "${VALUE#enc::v*::}"
+printf '%s' "$VALUE" | hkdfguard decrypt \-kf /var/lib/app/key.bin \e
+    \-sn com.company.orders \-alg chachapoly \-\-purpose none \-\-value\-stdin \-\-raw | consumer
+.fi
+.PP
+Envelope delivery. On the host, once:
+.PP
+.nf
+sudo hkdfguard delivery\-key create \-sn com.company.orders \e
+    \-\-public\-key\-out orders.ek
+hkdfguard delivery\-signer fingerprint \-\-public\-key signer.pub \e
+    \-sn com.company.orders
+.fi
+.PP
+In the pipeline, once and then for each DEK:
+.PP
+.nf
+hkdfguard signer\-key create \-\-private\-key\-out signer.key \e
+    \-\-public\-key\-out signer.pub
+printf '%s' "$DEK_B64" | hkdfguard seal\-dek \-sn com.company.orders \e
+    \-\-to orders.ek \-\-to\-fingerprint <fingerprint from delivery\-key create> \e
+    \-\-expires\-in 15m \-\-dek\-stdin \-\-sign\-key signer.key \-\-out dek.envelope
+.fi
+.PP
+With a signer outside this tool, such as a KMS:
+.PP
+.nf
+printf '%s' "$DEK_B64" | hkdfguard seal\-dek \-sn com.company.orders \e
+    \-\-to orders.ek \-\-to\-fingerprint <fingerprint> \-\-expires\-in 15m \e
+    \-\-dek\-stdin \-\-unsigned \-\-signer\-public\-key signer.pub.der \e
+    \-\-message\-out dek.message \-\-mu\-out dek.mu \-\-out dek.unsigned
+hkdfguard attach\-signature \-\-envelope dek.unsigned \e
+    \-\-signature dek.sig \-\-out dek.envelope
+.fi
+.PP
+On the host, for each DEK, and to rotate the delivery key:
+.PP
+.nf
+sudo hkdfguard wrap \-kf /var/lib/app/key.bin \-sn com.company.orders \e
+    \-\-dek\-envelope\-file dek.envelope \-g app
+sudo hkdfguard delivery\-key rotate \-sn com.company.orders \e
+    \-\-public\-key\-out orders\-2.ek
+sudo hkdfguard delivery\-key retire \-sn com.company.orders \e
+    \-fp <previous key's fingerprint>
 .fi
 .PP
 .B printf

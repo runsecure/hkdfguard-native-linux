@@ -160,7 +160,7 @@
 //! last session on the token closes.
 
 use crate::error::{Error, Result}; // this crate's error type + `Result` alias
-use crate::provider::{Backend, KekHandle, KekProvider, PrfOutput, ProviderType, KEK_LEN}; // traits/types this module implements
+use crate::provider::{Backend, KekHandle, KekProvider, ProviderType, KEK_LEN}; // traits/types this module implements
 use sha2::{Digest as ShaDigest, Sha256}; // used for the CKA_ID tag (aliased to avoid clashing with cryptoki's own naming)
 use std::path::{Path, PathBuf}; // module-path validation and PIN-file location
 use std::sync::{Arc, Mutex, PoisonError}; // shared, lock-protected PKCS#11 session, and the process-wide module registry
@@ -293,7 +293,21 @@ fn initialize_module(pkcs11: &Pkcs11, checked: &Path) -> std::result::Result<(),
     match pkcs11.initialize(CInitializeArgs::new(CInitializeFlags::OS_LOCKING_OK)) {
         Ok(()) => Ok(()),
         Err(CryptokiError::Pkcs11(RvError::CryptokiAlreadyInitialized, _)) => {
-            log::debug!("hkdfguard: PKCS#11 module {} was already initialized in this process", checked.display());
+            // Usable, but on whatever terms its initializer chose, which
+            // nothing here can read back: a module initialized without
+            // CKF_OS_LOCKING_OK (C_Initialize(NULL)) takes itself to be
+            // used from one thread, and this library calls it from every
+            // thread its caller uses. Said once, at a level a host sees.
+            crate::provider::log_once(
+                log::Level::Warn,
+                format!(
+                    "hkdfguard: PKCS#11 module {} was already initialized in this process, by the host application or \
+                     another library, so it runs under the locking that initializer asked for. Unless that included \
+                     CKF_OS_LOCKING_OK, do not call hkdfguard from more than one thread at a time (logged once per \
+                     process)",
+                    checked.display()
+                ),
+            );
             Ok(())
         }
         Err(e) => Err(format!("C_Initialize failed: {e}")),
@@ -598,6 +612,29 @@ fn check_pin_state_dir(dir: &Path) -> std::result::Result<(), String> {
             meta.mode() & 0o7777
         )));
     }
+    // The mode's "other" bits say nothing of a POSIX ACL's named entries,
+    // which reach just as far: any of them, but root's or this account's
+    // own, is an account outside the owner and group.
+    let grants = crate::secure_file::acl_grants_of_path(dir).map_err(|e| fail(e.to_string()))?;
+    if let Some(grant) = grants.iter().find(|g| {
+        g.perm != 0 && !matches!(g.who, crate::secure_file::AclWho::User(uid) if uid == 0 || uid == euid)
+    }) {
+        let (kind, id) = match grant.who {
+            crate::secure_file::AclWho::User(uid) => ("user", uid),
+            crate::secure_file::AclWho::Group(gid) => ("group", gid),
+        };
+        return Err(fail(format!(
+            "has a POSIX ACL entry giving {kind} {id} access, so that account could stop PKCS#11 logins or forge a \
+             PIN rejection. Remove the ACL (setfacl -b): its owner and one group, mode 2770, are all it should name"
+        )));
+    }
+    // And whoever can rename or replace the directory itself, from one
+    // above it, can do the same: every directory above must be root's (or
+    // this account's) alone to write, as for everything else policy names.
+    let above = std::fs::canonicalize(dir).ok().and_then(|real| real.parent().map(Path::to_path_buf));
+    if let Some(above) = above {
+        crate::secure_file::check_dir_chain(&above, crate::secure_file::Owner::RootOrCurrentUser).map_err(|e| fail(e.to_string()))?;
+    }
     Ok(())
 }
 
@@ -770,6 +807,10 @@ fn read_pin_file(path: &Path) -> std::result::Result<(AuthPin, Option<FileIdenti
     };
     check_location(path, config_owner())?;
     let mut file = open_checked(path, &requirements)?;
+    // Group read is allowed, for `root:<service-group> 0440` -- not for a
+    // group every account is in: the PIN opens every service's key on the
+    // token. Before anything is read.
+    crate::security_model::check_reader_group(&file.metadata()?)?;
     let mut raw = SecretBuffer::read_from(&mut file, MAX_PIN_FILE_LEN)?;
     let identity = FileIdentity::of_file(&file);
 
@@ -1048,7 +1089,8 @@ impl KekHandle for Pkcs11Handle {
         &self.key_id
     }
 
-    fn prf(&self, inputs: &[&[u8]]) -> Result<Vec<PrfOutput>> {
+    fn prf_into(&self, inputs: &[&[u8]], outputs: &mut [[u8; 32]]) -> Result<()> {
+        crate::provider::check_output_count(inputs, outputs)?;
         let mut guard = self
             .state
             .lock() // only one caller may drive the session at a time
@@ -1056,14 +1098,23 @@ impl KekHandle for Pkcs11Handle {
         let open = guard
             .as_mut()
             .ok_or(Error::Provider("PKCS#11 session not available".into()))?; // session setup failed at construction time
-        crate::provider::collect_outputs(inputs, |input| token_hmac(&open.session, self.key, input))
+        token_prf_into(&open.session, self.key, inputs, outputs)
     }
 }
 
+/// One `C_Sign` with `CKM_SHA256_HMAC` per input, each into `outputs`.
+fn token_prf_into(session: &Session, key: ObjectHandle, inputs: &[&[u8]], outputs: &mut [[u8; 32]]) -> Result<()> {
+    crate::provider::check_output_count(inputs, outputs)?;
+    inputs.iter().zip(outputs.iter_mut()).try_for_each(|(input, out)| token_hmac_into(session, key, input, out))
+}
+
 /// One `C_Sign` with `CKM_SHA256_HMAC`: a single-part HMAC on the token,
-/// the key never leaving it. The output is wrapped in a zeroizing buffer
-/// straight away: `sign` returns it in a heap `Vec`.
-fn token_hmac(session: &Session, key: ObjectHandle, input: &[u8]) -> Result<PrfOutput> {
+/// the key never leaving it. cryptoki returns the output in a heap `Vec`,
+/// which is wrapped in a zeroizing buffer straight away, copied into
+/// `out`, the caller's buffer, and wiped as it drops here. The PKCS#11
+/// module's own buffers are the module's to wipe (the README's "Encrypt
+/// and decrypt: reveal path").
+fn token_hmac_into(session: &Session, key: ObjectHandle, input: &[u8], out: &mut [u8; 32]) -> Result<()> {
     let mac = Zeroizing::new(
         session
             .sign(&Mechanism::Sha256Hmac, key, input)
@@ -1072,11 +1123,18 @@ fn token_hmac(session: &Session, key: ObjectHandle, input: &[u8]) -> Result<PrfO
     if mac.len() != 32 {
         return Err(Error::Provider(format!("PKCS#11 token returned a {}-byte HMAC-SHA-256", mac.len())));
     }
-    // Self-wiping from here on. Returning it moves it, though, and a move
-    // may leave a copy in the stack frame it came from; and the PKCS#11
-    // module's own buffers are the module's to wipe.
-    let mut out = PrfOutput::new([0u8; 32]);
     out.copy_from_slice(&mac);
+    crate::reveal_probe::record(out.as_ptr(), out.len(), "K_wrap (PKCS#11 C_Sign output)");
+    Ok(())
+}
+
+/// [`token_hmac_into`], into a self-wiping buffer of its own. Returning
+/// it moves it, though, and a move may leave a copy in the stack frame it
+/// came from.
+#[cfg(test)]
+fn token_hmac(session: &Session, key: ObjectHandle, input: &[u8]) -> Result<crate::provider::PrfOutput> {
+    let mut out = crate::provider::PrfOutput::new([0u8; 32]);
+    token_hmac_into(session, key, input, &mut out)?;
     Ok(out)
 }
 
@@ -1092,8 +1150,8 @@ impl KekHandle for SessionKey<'_> {
         &[]
     }
 
-    fn prf(&self, inputs: &[&[u8]]) -> Result<Vec<PrfOutput>> {
-        crate::provider::collect_outputs(inputs, |input| token_hmac(self.session, self.key, input))
+    fn prf_into(&self, inputs: &[&[u8]], outputs: &mut [[u8; 32]]) -> Result<()> {
+        token_prf_into(self.session, self.key, inputs, outputs)
     }
 }
 
@@ -1820,6 +1878,37 @@ mod tests {
         std::fs::remove_file(&record).unwrap();
         std::fs::create_dir(&record).unwrap();
         assert!(read_shared_latch(dir.path(), Some(id)).is_none());
+    }
+
+    // The mode check alone passed a directory whose POSIX ACL names another
+    // account: that account could hold the login lock or forge a rejection.
+    #[test]
+    #[cfg_attr(miri, ignore = "sets an extended attribute")]
+    fn the_pin_state_dir_is_refused_for_an_acl_entry_naming_another_account() {
+        let base = crate::secure_file::private_tempdir();
+        let dir = base.path().join("state");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o770)).unwrap();
+        check_pin_state_dir(&dir).expect("no ACL: passes");
+
+        // system.posix_acl_access: version 2, then (tag, perm, id) entries:
+        // owner rwx, user 65534 rwx, group rwx, mask rwx, other ---.
+        let mut acl = 2u32.to_le_bytes().to_vec();
+        for (tag, perm, id) in [(0x01u16, 7u16, u32::MAX), (0x02, 7, 65534), (0x04, 7, u32::MAX), (0x10, 7, u32::MAX), (0x20, 0, u32::MAX)] {
+            acl.extend_from_slice(&tag.to_le_bytes());
+            acl.extend_from_slice(&perm.to_le_bytes());
+            acl.extend_from_slice(&id.to_le_bytes());
+        }
+        let c_dir = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(dir.as_os_str())).unwrap();
+        // SAFETY: NUL-terminated path and name; `acl` is readable for its length.
+        let rc = unsafe { libc::setxattr(c_dir.as_ptr(), c"system.posix_acl_access".as_ptr(), acl.as_ptr().cast(), acl.len(), 0) };
+        if rc != 0 {
+            eprintln!("skipping: this filesystem takes no POSIX ACLs ({})", std::io::Error::last_os_error());
+            return;
+        }
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o007, 0, "the mode still shows nothing for others");
+        let err = check_pin_state_dir(&dir).unwrap_err();
+        assert!(err.contains("POSIX ACL entry giving user 65534 access"), "{err}");
     }
 
     #[test]

@@ -202,13 +202,28 @@ impl KeyFileError {
 /// file may have held a plaintext key, and either way the buffer is wiped
 /// when dropped.
 pub fn read(path: &Path, trust: &dyn PrincipalTrust) -> Result<SecretBuffer, KeyFileError> {
+    read_with_proc_root(path, trust, Path::new("/proc"), Kind::Dek).map(|(contents, _)| contents)
+}
+
+/// Which file a key file read was: the opened descriptor's device and
+/// inode. A session compares it at each refresh, so a different file at
+/// the same path -- even a byte-identical copy -- ends the session
+/// (docs/specs/aead-sessions-v1.md §5.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileId {
+    pub dev: u64,
+    pub ino: u64,
+}
+
+/// [`read`], with the identity of the file that was read.
+pub fn read_identified(path: &Path, trust: &dyn PrincipalTrust) -> Result<(SecretBuffer, FileId), KeyFileError> {
     read_with_proc_root(path, trust, Path::new("/proc"), Kind::Dek)
 }
 
 /// [`read`], for a file holding a wrapped secret: the same trust rules,
 /// with the secret payload's sizes, and no plaintext-key detection.
 pub fn read_secret(path: &Path, trust: &dyn PrincipalTrust) -> Result<SecretBuffer, KeyFileError> {
-    read_with_proc_root(path, trust, Path::new("/proc"), Kind::Secret)
+    read_with_proc_root(path, trust, Path::new("/proc"), Kind::Secret).map(|(contents, _)| contents)
 }
 
 // `read`, with where `/proc` is mounted made a parameter so tests can run
@@ -218,7 +233,7 @@ fn read_with_proc_root(
     trust: &dyn PrincipalTrust,
     proc_root: &Path,
     kind: Kind,
-) -> Result<SecretBuffer, KeyFileError> {
+) -> Result<(SecretBuffer, FileId), KeyFileError> {
     // Owner and mode are judged below, against `trust`, on the opened
     // descriptor's metadata; `open_checked` only opens it safely.
     let req = FileRequirements {
@@ -256,6 +271,10 @@ fn read_with_proc_root(
     }
     let mut file = secure_file::open_checked(&target_real, &req).map_err(untrusted)?;
     let meta = file.metadata().map_err(|_| KeyFileError::Io)?;
+    let id = {
+        use std::os::unix::fs::MetadataExt;
+        FileId { dev: meta.dev(), ino: meta.ino() } // the descriptor's own, so the very file read
+    };
     secure_file::check_metadata_trusting(&meta, trust).map_err(untrusted)?;
     secure_file::check_acl_trusting(&file, trust).map_err(untrusted)?;
     secure_file::check_filesystem(&file, trust, proc_root).map_err(untrusted)?;
@@ -292,7 +311,7 @@ fn read_with_proc_root(
         return Err(KeyFileError::Untrusted);
     }
     check_kind(contents.as_slice(), kind)?;
-    Ok(contents)
+    Ok((contents, id))
 }
 
 fn open_error(e: io::Error) -> KeyFileError {
@@ -524,7 +543,7 @@ mod tests {
     }
 
     fn read_with_proc_root(path: &Path, proc_root: &Path) -> Result<SecretBuffer, KeyFileError> {
-        super::read_with_proc_root(path, &Owner::RootOrCurrentUser, proc_root, super::Kind::Dek)
+        super::read_with_proc_root(path, &Owner::RootOrCurrentUser, proc_root, super::Kind::Dek).map(|(contents, _)| contents)
     }
 
     fn payload_with_key_id(key_id_len: usize) -> Vec<u8> {

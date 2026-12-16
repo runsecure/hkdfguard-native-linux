@@ -37,10 +37,13 @@ DEPLOYER=hkgroles-deployer
 APP=hkgroles-app
 SERVICE=com.hkdfguard.roles
 created_groups=()
+created_users=()
 BASE=""
 cleanup() {
     rm -f "$POLICY"
-    for user in "$DEPLOYER" "$APP"; do
+    # Only the accounts this run made: one that was there already (the
+    # run stops when it finds one) is somebody else's.
+    for user in "${created_users[@]}"; do
         if getent passwd "$user" >/dev/null; then userdel "$user" 2>/dev/null || true; fi
         if getent group "$user" >/dev/null; then groupdel "$user" 2>/dev/null || true; fi
     done
@@ -70,7 +73,9 @@ for user in "$DEPLOYER" "$APP"; do
     ! getent passwd "$user" >/dev/null || fail "account $user already exists"
 done
 useradd --system --user-group --no-create-home --shell /usr/sbin/nologin --groups hkdfguard,hkdfguard-deployers "$DEPLOYER"
+created_users+=("$DEPLOYER")
 useradd --system --user-group --no-create-home --shell /usr/sbin/nologin --groups hkdfguard "$APP"
+created_users+=("$APP")
 id "$DEPLOYER"; id "$APP"
 
 # Everything lives under a root-owned 0755 directory both accounts can

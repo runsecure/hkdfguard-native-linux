@@ -90,10 +90,9 @@
 use crate::crypto::software_kek_fingerprint; // the fingerprint every payload carries, and policy pins
 use crate::error::{Error, Result}; // this crate's error type + `Result` alias
 use crate::payload::FINGERPRINT_LEN;
-use crate::provider::{Backend, KekHandle, KekProvider, PrfOutput, ProviderType, KEK_LEN}; // traits/types this module implements
+use crate::provider::{Backend, KekHandle, KekProvider, ProviderType, KEK_LEN}; // traits/types this module implements
 use crate::secure_file::{open_checked, FileRequirements, Owner, SecretBuffer, FORBID_GROUP_OTHER_ACCESS}; // descriptor-based trust checks and a self-wiping read buffer
 use std::fs::File;
-use zeroize::Zeroizing;
 use std::path::{Path, PathBuf}; // filesystem path types
 
 // Conventional mount points used by common secret-injection mechanisms,
@@ -159,7 +158,7 @@ impl Default for ExternalSecretProvider {
 // mounted secret file.
 struct ExternalSecretHandle {
     key_id: Vec<u8>,          // diagnostic-only tag embedded in the wrapped payload
-    key: Zeroizing<[u8; KEK_LEN]>, // the key loaded from the externally provisioned file
+    key: crate::provider::HeldKek, // the key loaded from the externally provisioned file
 }
 
 impl KekHandle for ExternalSecretHandle {
@@ -167,8 +166,8 @@ impl KekHandle for ExternalSecretHandle {
         &self.key_id
     }
 
-    fn prf(&self, inputs: &[&[u8]]) -> Result<Vec<PrfOutput>> {
-        Ok(crate::provider::software_prf(&self.key, inputs))
+    fn prf_into(&self, inputs: &[&[u8]], outputs: &mut [[u8; 32]]) -> Result<()> {
+        crate::provider::software_prf_into(&self.key, inputs, outputs)
     }
 }
 
@@ -269,7 +268,7 @@ impl KekProvider for ExternalSecretProvider {
 /// (escapes the mount, wrong owner, too broad a mode, not a regular file),
 /// unreadable, or not exactly [`KEK_LEN`] bytes is an error, never "not
 /// provisioned".
-fn read_key(mount: &Path, service: &str, pins: &Pins) -> Result<Option<Zeroizing<[u8; KEK_LEN]>>> {
+fn read_key(mount: &Path, service: &str, pins: &Pins) -> Result<Option<crate::provider::HeldKek>> {
     let rejected = |e: std::io::Error| format!("external secret for this service rejected: {e}");
     // First under the rule every mount must meet, whatever the model:
     // nobody but root and this process's user could have written here.
@@ -476,34 +475,14 @@ fn open_secret_within_mount(mount: &Path, service: &str, owner: Owner) -> std::i
 }
 
 /// Refuses a secret its group can read when that group is an over-broad
-/// one. Group read is allowed only on a root-owned file (see
-/// [`secret_file_requirements`]), as `root:<service-group> 0440` -- and a
-/// file that came out `root:users 0440` instead is one every account on
-/// the host can read, which the mode alone doesn't show.
+/// one: see [`crate::security_model::check_reader_group`].
 fn check_reader_group(meta: &std::fs::Metadata) -> std::io::Result<()> {
-    use std::io::{Error as IoError, ErrorKind};
-    use std::os::unix::fs::MetadataExt;
-    if meta.mode() & 0o040 == 0 {
-        return Ok(());
-    }
-    let denied = |what: String| IoError::new(ErrorKind::PermissionDenied, what);
-    match crate::security_model::over_broad_reader_group(meta.gid()) {
-        Ok(None) => Ok(()),
-        Ok(Some(group)) => Err(denied(format!(
-            "readable by group \"{group}\" (gid {}), which covers far more than one service's accounts; give it to \
-             the service's own group, or make it 0400",
-            meta.gid()
-        ))),
-        Err(e) => Err(denied(format!(
-            "readable by its group (gid {}), and whether that is an over-broad group could not be looked up: {e}",
-            meta.gid()
-        ))),
-    }
+    crate::security_model::check_reader_group(meta)
 }
 
 // Accepts exactly KEK_LEN raw bytes. Any other length is refused with a
 // hint at the usual cause, never trimmed or decoded into some other key.
-fn parse_secret_key(bytes: &[u8]) -> Result<Zeroizing<[u8; KEK_LEN]>> {
+fn parse_secret_key(bytes: &[u8]) -> Result<crate::provider::HeldKek> {
     if bytes.len() != KEK_LEN {
         return Err(Error::Provider(format!(
             "external secret is {} bytes; it must be exactly {KEK_LEN} raw random bytes (head -c {KEK_LEN} /dev/urandom), \
@@ -516,17 +495,22 @@ fn parse_secret_key(bytes: &[u8]) -> Result<Zeroizing<[u8; KEK_LEN]>> {
         // a provisioning mistake, never a key anyone meant.
         return Err(Error::Provider("external secret is all zero bytes; provision 32 random bytes".into()));
     }
-    if bytes.iter().all(|b| matches!(b, 0x20..=0x7e)) && !is_known_answer_kek(bytes) {
+    if bytes.iter().all(|b| matches!(b, 0x20..=0x7e | b'\t' | b'\n' | b'\r')) && !is_known_answer_kek(bytes) {
         // Text: a passphrase someone typed, or the hex or base64 of a key
         // half this size or less -- far fewer than 256 bits, whatever its
-        // length. 32 random bytes are all printable about once in 10^14
-        // keys, so nothing genuine is turned away.
+        // length. Line endings and tabs count as text too: `echo` writes
+        // 31 characters and a newline as a 32-byte file. 32 random bytes
+        // are all of these about once in 10^13 keys, so nothing genuine is
+        // turned away.
         return Err(Error::Provider(format!(
             "external secret is {KEK_LEN} characters of text, not {KEK_LEN} random bytes: a passphrase, or the hex or \
              base64 form of a shorter key. Provision raw random bytes (head -c {KEK_LEN} /dev/urandom)"
         )));
     }
-    let mut key = Zeroizing::new([0u8; KEK_LEN]);
+    // Copied once, straight into the allocation the handle will own (see
+    // `HeldKek`): returning the key by value would leave a copy of it on
+    // the stack.
+    let mut key = crate::provider::held_kek();
     key.copy_from_slice(bytes);
     Ok(key)
 }
@@ -966,12 +950,15 @@ mod tests {
         assert!(refused(&[b'A'; KEK_LEN]), "one character, repeated");
         assert!(refused(b"                                "), "spaces");
 
-        // One byte outside printable ASCII is not text: a line ending in a
-        // 32-byte file, or any random key.
-        let mut with_newline = *b"0123456789abcdef0123456789abcde\n";
-        assert!(parse_secret_key(&with_newline).is_ok());
-        with_newline[31] = 0x7f;
-        assert!(parse_secret_key(&with_newline).is_ok());
+        // A line ending or a tab is still text: what `echo` or an editor
+        // leaves in a 32-byte file.
+        assert!(refused(b"0123456789abcdef0123456789abcde\n"), "31 characters and a newline");
+        assert!(refused(b"my-30-character-long-passphras\r\n"), "30 characters and CRLF");
+        assert!(refused(b"a passphrase\twith a tab in it.\n\n"), "tabs and blank lines");
+        // One byte that is neither is not text: any random key.
+        let mut with_del = *b"0123456789abcdef0123456789abcde\n";
+        with_del[31] = 0x7f;
+        assert!(parse_secret_key(&with_del).is_ok());
         for _ in 0..64 {
             assert!(parse_secret_key(&random_key()).is_ok());
         }

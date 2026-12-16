@@ -60,6 +60,21 @@ pub const KEK_LEN: usize = 32;
 /// never returned across the FFI boundary.
 pub type PrfOutput = Zeroizing<[u8; 32]>;
 
+/// A KEK this process holds in software for one call (the external-secret
+/// and ephemeral providers): on the heap, at an address that never
+/// changes, zeroized before it is freed. Filled in place, and handed on by
+/// pointer -- never returned or moved by value, which would copy the key
+/// and leave the bytes it was copied from behind in a dead stack frame,
+/// where nothing wipes them.
+#[cfg(any(feature = "external-secret", feature = "ephemeral"))]
+pub(crate) type HeldKek = Box<Zeroizing<[u8; KEK_LEN]>>;
+
+/// An all-zero [`HeldKek`], for its one owner to fill.
+#[cfg(any(feature = "external-secret", feature = "ephemeral"))]
+pub(crate) fn held_kek() -> HeldKek {
+    Box::new(Zeroizing::new([0u8; KEK_LEN]))
+}
+
 /// A fresh random key of the size providers use, as an operator would
 /// provision an external secret.
 #[cfg(test)]
@@ -77,30 +92,44 @@ pub(crate) fn random_kek_for_tests() -> [u8; KEK_LEN] {
 // Also the TPM provider's: its self-test checks TPM2_HMAC against it.
 #[cfg(any(feature = "external-secret", feature = "ephemeral", feature = "tpm2", test))]
 pub(crate) fn software_prf(key: &[u8; KEK_LEN], inputs: &[&[u8]]) -> Vec<PrfOutput> {
-    use hmac::{Hmac, KeyInit, Mac};
-    collect_outputs(inputs, |input| {
-        let mut mac = <Hmac<sha2::Sha256> as KeyInit>::new_from_slice(key).expect("HMAC accepts any key length");
-        mac.update(input);
-        let mut out = PrfOutput::new([0u8; 32]);
-        out.copy_from_slice(&mac.finalize().into_bytes());
-        Ok(out)
-    })
-    .expect("software HMAC cannot fail")
+    let mut flat = Zeroizing::new(vec![[0u8; 32]; inputs.len()]);
+    software_prf_into(key, inputs, &mut flat).expect("one output buffer per input");
+    to_prf_outputs(&flat)
 }
 
-/// One PRF output per input, from `one`, in a `Vec` allocated once at its
-/// final size -- what [`KekHandle::prf`] promises. Collecting an iterator
-/// of `Result`s gives no such guarantee: it can't know the length up
-/// front, so the `Vec` grows as it goes, and each growth frees a buffer
-/// with outputs still in it. Stops at the first error; the outputs so far
-/// are zeroed as the `Vec` drops.
-#[cfg(any(feature = "external-secret", feature = "ephemeral", feature = "tpm2", feature = "pkcs11", test))]
-pub(crate) fn collect_outputs(inputs: &[&[u8]], mut one: impl FnMut(&[u8]) -> Result<PrfOutput>) -> Result<Vec<PrfOutput>> {
-    let mut outputs = Vec::with_capacity(inputs.len());
-    for input in inputs {
-        outputs.push(one(input)?);
+/// [`software_prf`], each output finalized straight into `outputs[i]`:
+/// no copy of it is made on the way (see [`KekHandle::prf_into`]). Errors
+/// only if `outputs` is not one buffer per input.
+#[cfg(any(feature = "external-secret", feature = "ephemeral", feature = "tpm2", test))]
+pub(crate) fn software_prf_into(key: &[u8; KEK_LEN], inputs: &[&[u8]], outputs: &mut [[u8; 32]]) -> Result<()> {
+    use hmac::digest::FixedOutput;
+    use hmac::{Hmac, KeyInit, Mac};
+    check_output_count(inputs, outputs)?;
+    for (input, out) in inputs.iter().zip(outputs.iter_mut()) {
+        let mut mac = <Hmac<sha2::Sha256> as KeyInit>::new_from_slice(key).expect("HMAC accepts any key length");
+        mac.update(input);
+        mac.finalize_into(out.into());
+        crate::reveal_probe::record(out.as_ptr(), out.len(), "K_wrap (software PRF output)");
     }
-    Ok(outputs)
+    Ok(())
+}
+
+/// `outputs` must hold exactly one buffer per input.
+pub(crate) fn check_output_count(inputs: &[&[u8]], outputs: &[[u8; 32]]) -> Result<()> {
+    if inputs.len() != outputs.len() {
+        return Err(Error::Provider("the KEK was given the wrong number of PRF output buffers".into()));
+    }
+    Ok(())
+}
+
+/// The outputs [`KekHandle::prf`] returns, copied out of the buffers
+/// [`KekHandle::prf_into`] filled: one allocation, at its final size.
+fn to_prf_outputs(flat: &[[u8; 32]]) -> Vec<PrfOutput> {
+    let mut outputs = Vec::with_capacity(flat.len());
+    for out in flat {
+        outputs.push(PrfOutput::new(*out));
+    }
+    outputs
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)] // cheap to copy/compare/hash; needed for logging, matching, and use as a map-ish key
@@ -179,11 +208,26 @@ pub trait KekHandle {
     /// block, at most [`crate::crypto::MAX_PRF_INPUT_LEN`] bytes. Never
     /// exposes the key itself.
     ///
-    /// The `Vec` is allocated once, at its final size, and never grown: a
+    /// Each output is written into the caller's own buffer, `outputs[i]`,
+    /// which must be one per input: an AEAD session passes buffers in its
+    /// protected key slot, so the wrapping key is produced there and
+    /// nowhere else this crate controls (docs/specs/aead-sessions-v1.md
+    /// §7.4). A provider whose library hands back its own buffer copies
+    /// it in and wipes that buffer at once; what the library itself kept
+    /// is listed in the README's "Encrypt and decrypt: reveal path". On an
+    /// error, `outputs` may hold some outputs: the caller wipes it.
+    fn prf_into(&self, inputs: &[&[u8]], outputs: &mut [[u8; 32]]) -> Result<()>;
+
+    /// [`KekHandle::prf_into`], for callers that want owned outputs: the
+    /// `Vec` is allocated once, at its final size, and never grown -- a
     /// reallocation would free the old buffer with outputs still in it.
     /// Callers read the outputs in place and let the `Vec` drop, which
     /// zeroes each one where it sits (see `crypto::derive_keys`).
-    fn prf(&self, inputs: &[&[u8]]) -> Result<Vec<PrfOutput>>;
+    fn prf(&self, inputs: &[&[u8]]) -> Result<Vec<PrfOutput>> {
+        let mut flat = Zeroizing::new(vec![[0u8; 32]; inputs.len()]); // wiped on every path out
+        self.prf_into(inputs, &mut flat)?;
+        Ok(to_prf_outputs(&flat))
+    }
 }
 
 // `Send + Sync` because providers are shared across calls via `Arc` and
@@ -294,6 +338,8 @@ fn compiled_provider_types() -> Vec<ProviderType> {
 /// `pkcs11::MODULES`). That is a library handle, not authority -- every
 /// session and login is still per call.
 fn construct_provider(provider_type: ProviderType) -> Option<Arc<dyn KekProvider>> {
+    #[cfg(test)]
+    PROVIDERS_CONSTRUCTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     match provider_type {
         #[cfg(feature = "tpm2")]
         ProviderType::Tpm2 => Some(Arc::new(tpm2::Tpm2Provider::new())),
@@ -307,6 +353,12 @@ fn construct_provider(provider_type: ProviderType) -> Option<Arc<dyn KekProvider
         _ => None,
     }
 }
+
+/// Test-only: how many times a provider has been constructed, which every
+/// call that reaches a KEK does first. A test that must show a refusal
+/// reached no provider reads it before and after.
+#[cfg(test)]
+pub(crate) static PROVIDERS_CONSTRUCTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The provider types this process is currently allowed to use, in
 /// try-order: the compiled-in list ([`compiled_provider_types`]), filtered
@@ -455,6 +507,7 @@ fn walk_chain(
     service: &str,
     create_if_missing: fn(ProviderType) -> bool,
     not_found_err: Error,
+    holds_no_key: Option<ProviderType>,
 ) -> Result<(Arc<dyn KekProvider>, Box<dyn KekHandle>)> {
     // Every provider this call passed over, and why: if a later one serves
     // the call, an operator should know a preferred one didn't.
@@ -469,6 +522,12 @@ fn walk_chain(
                 home.as_str(),
                 provider_type.as_str()
             );
+            continue;
+        }
+        if holds_no_key == Some(provider_type) {
+            // Known to hold no key for the service: present, and declining,
+            // without being asked (see `find_before_create`).
+            any_present = true;
             continue;
         }
         let Some(provider) = construct_provider(provider_type) else {
@@ -542,32 +601,73 @@ fn attribute(provider_type: ProviderType, e: Error) -> Error {
     }
 }
 
-/// Walks the policy-allowed priority chain (TPM2 -> PKCS#11 -> External
-/// Secret -> Ephemeral, or whatever subset/order the policy configures)
-/// and creates (or reuses, if one already exists) a persistent
-/// KEK for `service` on the first reachable, allowed provider. This is
-/// the *only* path that ever creates a KEK -- `wrap`/`unwrap` (via
-/// [`select_existing`]) only ever load one. Backs `hkdfguard_create_kek`.
+/// Ensures `service` has a persistent KEK, and returns it. Backs
+/// `hkdfguard_create_kek`, and is the *only* path that ever creates a KEK:
+/// `wrap`/`unwrap` (via [`select_existing`]) only ever load one.
+///
+/// A service that already has a KEK on any policy-allowed provider keeps
+/// it: the key [`select_existing`] finds -- the one `wrap` uses and
+/// [`kek_exists`] reports -- is returned, and nothing is created, even
+/// when a provider earlier in the order is present and holds no key for
+/// the service. Creating one there would move the service to it, and
+/// everything wrapped under the key it has would stop unwrapping
+/// ([`for_unwrap`]). Only when no allowed provider holds a key does this
+/// walk the chain (TPM2 -> PKCS#11 -> External Secret -> Ephemeral, or
+/// whatever subset/order the policy configures) and create one on the
+/// first present provider that can.
 ///
 /// Fails with the error of the first provider that is present but failing
 /// (see [`walk_chain`]), or [`Error::NoProviderAvailable`] if every allowed
 /// provider is absent or declined.
 pub fn create_kek(service: &str) -> Result<(Arc<dyn KekProvider>, Box<dyn KekHandle>)> {
-    walk_chain(service, |_| true, Error::NoProviderAvailable)
+    match find_before_create(service, ephemeral_refused()) {
+        Err(Error::KekNotFound) => walk_chain(service, |_| true, Error::NoProviderAvailable, None),
+        found_or_failed => found_or_failed,
+    }
+}
+
+/// [`select_existing`], as [`create_kek`] asks it before creating anything.
+///
+/// In a process that refuses ephemeral keys (the CLI), the Ephemeral
+/// provider answers every `load_kek` with that refusal, so that `wrap`
+/// says why it can't be used. Asked here, the refusal would end the walk,
+/// and a provider ahead of it in the policy order -- PKCS#11, TPM2, able
+/// to create the key -- would never get [`create_kek`]'s second pass. Such
+/// a process has never created an ephemeral key, so it holds none: the
+/// provider is passed over as present and holding no key for `service`.
+/// Asked to create one, in the second pass, it still refuses and says why.
+fn find_before_create(service: &str, ephemeral_refused: bool) -> Result<(Arc<dyn KekProvider>, Box<dyn KekHandle>)> {
+    let holds_no_key = ephemeral_refused.then_some(ProviderType::Ephemeral);
+    walk_chain(service, |_| false, Error::KekNotFound, holds_no_key)
+}
+
+fn ephemeral_refused() -> bool {
+    #[cfg(feature = "ephemeral")]
+    {
+        ephemeral::refused_in_this_process()
+    }
+    #[cfg(not(feature = "ephemeral"))]
+    {
+        false
+    }
 }
 
 /// [`create_kek`] for a process the security model doesn't let create
-/// persistent KEKs (production, not root): the same walk, but only the
-/// Ephemeral provider -- whose KEK lives and dies in this process, so only
-/// this process can make it -- may create one; every other provider only
-/// loads an existing KEK. An application calling `hkdfguard_create_kek` at
-/// startup for a KEK an administrator provisioned therefore still
-/// succeeds. Fails with [`Error::AccessDenied`] if the walk finds none --
-/// or, when no allowed provider is present at all, with
-/// [`Error::NoProviderAvailable`], as [`create_kek`] would: root couldn't
-/// create one either.
+/// persistent KEKs (production, not root): an existing KEK is returned as
+/// [`create_kek`] returns it, and when there is none only the Ephemeral
+/// provider -- whose KEK lives and dies in this process, so only this
+/// process can make it -- may create one. An application calling
+/// `hkdfguard_create_kek` at startup for a KEK an administrator
+/// provisioned therefore still succeeds. Fails with
+/// [`Error::AccessDenied`] if the walk finds none -- or, when no allowed
+/// provider is present at all, with [`Error::NoProviderAvailable`], as
+/// [`create_kek`] would: root couldn't create one either.
 pub fn create_kek_unprivileged(service: &str) -> Result<(Arc<dyn KekProvider>, Box<dyn KekHandle>)> {
-    match walk_chain(service, |provider_type| provider_type == ProviderType::Ephemeral, Error::KekNotFound) {
+    let created = match select_existing(service) {
+        Err(Error::KekNotFound) => walk_chain(service, |provider_type| provider_type == ProviderType::Ephemeral, Error::KekNotFound, None),
+        found_or_failed => found_or_failed,
+    };
+    match created {
         Err(Error::KekNotFound) => Err(Error::AccessDenied(
             "no KEK exists for this service, and under the production security model only root creates one \
              (run `hkdfguard provision` as root)",
@@ -583,7 +683,7 @@ pub fn create_kek_unprivileged(service: &str) -> Result<(Arc<dyn KekProvider>, B
 /// first -- or [`Error::NoProviderAvailable`] if no allowed provider is
 /// present to walk.
 pub fn select_existing(service: &str) -> Result<(Arc<dyn KekProvider>, Box<dyn KekHandle>)> {
-    walk_chain(service, |_| false, Error::KekNotFound)
+    walk_chain(service, |_| false, Error::KekNotFound, None)
 }
 
 /// Walks the policy-allowed chain checking whether a persistent KEK already
@@ -873,6 +973,68 @@ mod tests {
         assert!(matches!(crate::crypto::unwrap("com.company.orders", &below), Err(Error::Provider(_))));
     }
 
+    // A service keeps the KEK it has: `create_kek` agrees with `kek_exists`
+    // and `wrap` about where that is, and makes no second key on an earlier
+    // provider that is present and holds none for the service. (It used
+    // to, moving the service there: everything already wrapped was then
+    // refused, and nothing recorded a creation.)
+    #[test]
+    #[serial]
+    #[cfg(all(feature = "external-secret", feature = "ephemeral"))]
+    fn create_kek_leaves_a_service_on_the_later_provider_that_holds_its_kek() {
+        let _order = write_policy("preferred_order = [\"ephemeral\", \"external-secret\"]\n[selection]\nmode = \"prefer\"\n");
+        let service = "com.company.stayshome";
+        let mount = crate::secure_file::private_tempdir();
+        let _secret_mount = crate::policy::test_support::secret_mount(mount.path());
+        let secret = mount.path().join(service);
+        std::fs::write(&secret, random_kek_for_tests()).unwrap();
+        std::fs::set_permissions(&secret, <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o600)).unwrap();
+        let dek = [7u8; crate::crypto::DEK_LEN];
+        let before = crate::crypto::wrap(service, &dek).unwrap();
+
+        assert!(kek_exists(service).unwrap());
+        for created in [create_kek(service), create_kek_unprivileged(service)] {
+            let (provider, handle) = created.unwrap();
+            assert_eq!(provider.provider_type(), ProviderType::ExternalSecret);
+            assert_eq!(handle.key_id(), format!("external:{service}").as_bytes());
+        }
+        let ephemeral = construct_provider(ProviderType::Ephemeral).unwrap();
+        assert!(!ephemeral.kek_exists(service).unwrap(), "no key was made on the earlier provider");
+        assert_eq!(*crate::crypto::unwrap(service, &before).unwrap(), dek);
+        let after = crate::crypto::wrap(service, &dek).unwrap();
+        assert_eq!(crate::payload::Payload::from_bytes(&after).unwrap().provider_type, ProviderType::ExternalSecret);
+
+        // A service with no KEK anywhere is still created on the first
+        // provider that can.
+        let (provider, _) = create_kek("com.company.stayshome.new").unwrap();
+        assert_eq!(provider.provider_type(), ProviderType::Ephemeral);
+    }
+
+    // The CLI refuses ephemeral keys, and the Ephemeral provider answers
+    // its every `load_kek` with that refusal. `create_kek`'s look for an
+    // existing key must pass it over, not stop there: under the -dev
+    // overlay's ["pkcs11", "ephemeral"], provisioning stopped at the
+    // refusal, and PKCS#11 never got the pass in which it creates the key.
+    // (Refusing is process-wide, so the test passes the flag in, and shows
+    // the provider is not asked by planting a key it would have found.)
+    #[test]
+    #[serial]
+    #[cfg(feature = "ephemeral")]
+    fn create_kek_looks_past_an_ephemeral_provider_this_process_refuses() {
+        let _order = write_policy("[selection]\nmode = \"require\"\nprovider = \"ephemeral\"\n");
+        let planted = "com.company.refusedlookup.planted";
+        create_kek(planted).unwrap();
+
+        // Not refused: the key is found, as ever.
+        let (provider, _) = find_before_create(planted, false).unwrap();
+        assert_eq!(provider.provider_type(), ProviderType::Ephemeral);
+        // Refused: passed over without being asked -- the walk reports no
+        // key (so create_kek goes on to its creating pass), not the
+        // refusal, and not "no provider present".
+        assert!(matches!(find_before_create(planted, true), Err(Error::KekNotFound)));
+        assert!(matches!(find_before_create("com.company.refusedlookup.none", true), Err(Error::KekNotFound)));
+    }
+
     #[test]
     #[serial]
     #[cfg(all(feature = "external-secret", feature = "ephemeral"))]
@@ -894,7 +1056,10 @@ mod tests {
         // planted on Ephemeral takes the service's wraps.
         let planted = {
             let _unpinned = write_policy(ORDER);
-            let (provider, _) = create_kek(service).unwrap();
+            // Placed there directly, as its maker would: `create_kek` itself
+            // leaves a service that has a KEK where it is.
+            construct_provider(ProviderType::Ephemeral).unwrap().load_kek(service, true).unwrap();
+            let (provider, _) = select_existing(service).unwrap();
             assert_eq!(provider.provider_type(), ProviderType::Ephemeral);
             crate::crypto::wrap(service, &dek).unwrap()
         };
@@ -1229,6 +1394,11 @@ mod tests {
     #[test]
     #[serial]
     fn a_provider_failure_that_fails_the_call_is_logged_once() {
+        // Root's own group-readable secret is allowed (root:<group> 0440 is
+        // how a service that isn't root is given one): nothing fails.
+        if crate::secure_file::skip_as_root() {
+            return;
+        }
         #[cfg(feature = "external-secret")]
         {
             let service = "com.company.logonce";
@@ -1287,6 +1457,10 @@ mod tests {
     #[test]
     #[serial]
     fn a_failing_provider_stops_the_chain_instead_of_falling_back_to_a_weaker_one() {
+        // As above: root's group-readable secret is not an untrusted one.
+        if crate::secure_file::skip_as_root() {
+            return;
+        }
         #[cfg(all(feature = "external-secret", feature = "ephemeral"))]
         {
             // The platform's secret drifted to a group-readable mode. Policy

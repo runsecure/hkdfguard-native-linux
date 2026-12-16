@@ -8,6 +8,7 @@ and the host is configured ([configuration.md](configuration.md)).
 - [Concepts](#concepts)
 - [The deployment workflow](#the-deployment-workflow)
 - [The CLI: `hkdfguard`](#the-cli-hkdfguard)
+- [Delivering a DEK in an envelope](#delivering-a-dek-in-an-envelope)
 - [The C API](#the-c-api)
 - [Building and linking](#building-and-linking)
 - [The application's account](#the-applications-account)
@@ -29,6 +30,11 @@ as public identifiers, not secrets.
 **A DEK can only be wrapped on the host that holds the KEK.** You can't
 pre-wrap a DEK on a build server for a target host. The plaintext DEK is
 delivered to the host, and wrapped there.
+
+There are two ways to deliver it, both supported: as plaintext, on
+`wrap`'s standard input or in a file, or sealed in an *envelope* that only
+the host can open and that a signer the host's policy pins has signed. See
+[Delivering a DEK in an envelope](#delivering-a-dek-in-an-envelope).
 
 ## The deployment workflow
 
@@ -81,9 +87,14 @@ service still has the same KEK.
 ```
 hkdfguard provision --service-name|-sn <name>
 hkdfguard wrap --key-file-path|-kf <path> --service-name|-sn <name> \
-               (--dek-stdin | --dek-file <path>) [--group|-g <name>]
-               [--fingerprint|-fp <64 hex chars>] [--force|-f]
+               (--dek-stdin | --dek-file <path> | --dek-envelope-stdin | --dek-envelope-file <path>) \
+               [--group|-g <name>] [--fingerprint|-fp <64 hex chars>] [--force|-f]
 hkdfguard retire --service-name|-sn <name> --fingerprint|-fp <64 hex chars>
+hkdfguard decrypt --key-file-path|-kf <path> --service-name|-sn <name> \
+                  --algorithm|-alg <aesgcm256|chachapoly> \
+                  (--value|-v <base64> | --value-stdin | --value-file <path>) \
+                  (--secret-name|-sid <name> [--purpose configuration|cache] | --purpose none | --aad-hex <hex>) \
+                  [--raw | --base64]
 ```
 
 | Option | Meaning |
@@ -92,11 +103,23 @@ hkdfguard retire --service-name|-sn <name> --fingerprint|-fp <64 hex chars>
 | `--key-file-path`, `-kf` | Where `wrap` writes the wrapped DEK (mode `0600`, owned by whoever runs the command). No symbolic link may be in the path above the file, and no folder above it, up to `/`, may be writable by group or others -- sticky folders such as `/tmp` included, since `hkdfguard_open_file` refuses a key file there (`-39`). Checked before the DEK is read. Under the developer model only the folders' modes are checked, not who owns them; under production each folder must be owned by root or a deployer, and may be group-writable only through a deployer group (a `root:hkdfguard-deployers 2775` folder), exactly as the library will check it. |
 | `--dek-stdin` | Read the DEK, base64 of exactly 32 bytes, from standard input |
 | `--dek-file <path>` | Read the DEK from a file: a regular file, not a symlink and not reached through one, owned by root or you, mode `0400` or `0600`, in a folder that -- with every folder above it, up to `/` -- is owned by root or you and not writable by group or others, sticky folders such as `/tmp` included (a sticky folder on a read-only mount is exempt), and no POSIX ACL entry giving anyone else access |
+| `--dek-envelope-stdin`, `--dek-envelope-file <path>` | Read the DEK from a signed envelope instead: see [Delivering a DEK in an envelope](#delivering-a-dek-in-an-envelope). `wrap` takes exactly one of the four DEK sources; two, or none, is an invalid command line |
 | `--group`, `-g` | Also let this group read the key file (mode `0640`). For a service running as another user. Over-broad groups (`root`, `users`, `nogroup`, `nobody`, `wheel`, `sudo`, `adm`, `staff`) are refused. |
 | `--fingerprint`, `-fp` | The KEK's fingerprint, as `provision` printed it (64 hex characters). For `wrap`: nothing is written unless the DEK was wrapped under that KEK. For `retire`: required; nothing is deleted unless it matches. |
 | `--force`, `-f` | Replace an existing key file. The new payload is written to a temporary file in the same folder first and renamed over the old one, so a failed wrap or write never touches the old file; the replaced file is then overwritten. Refused for a symlink, a non-regular file, or a file with more than one hard link. |
 
+| `--algorithm`, `-alg` | `decrypt`: `aesgcm256` (the .NET, Go, Java, Node and Python ports' format) or `chachapoly`. Nothing in a value says which; the wrong one fails authentication |
+| `--value`, `-v`; `--value-stdin`; `--value-file <path>` | `decrypt`: the encrypted value, exactly one source. Bare base64: strip a port's `enc::v<n>::` prefix first (`"${VALUE#enc::v*::}"`). One trailing newline on stdin or in the file is ignored; at most 1 MiB. A `--value-file` must be a regular file and is not opened through a symlink; its owner and mode don't matter (it is ciphertext) |
+| `--secret-name`, `-sid` | `decrypt`: the name the value was encrypted under, bound as AAD |
+| `--purpose` | `decrypt`: `configuration` (default): AAD `"HkdfGuard.EncryptedConfiguration:" + NAME`; `cache`: `"HkdfGuard.Cache:" + NAME`; `none`: no AAD, and no `--secret-name`. NAME is the secret name with ASCII letters upper-cased, as the ports do |
+| `--aad-hex` | `decrypt`: the AAD outright, as hex (`""` for none); excludes `--secret-name` and `--purpose` |
+| `--raw`, `--base64` | `decrypt`: print the exact plaintext bytes, or their base64 and a newline, instead of the text and a newline |
+
 Exit status: `0` success, `1` the operation failed, `2` invalid command line.
+
+The commands for envelope delivery (`delivery-key`, `delivery-signer`,
+`signer-key`, `seal-dek`, `attach-signature`) are listed under
+[Delivering a DEK in an envelope](#delivering-a-dek-in-an-envelope).
 
 Each flag may be given once, and a flag's value may not start with `-`:
 `wrap -kf --force ...` is an invalid command line, not a key file named
@@ -132,6 +155,22 @@ that one (replaced, re-provisioned, or on a different provider than you
 expected), nothing is written and the DEK is not committed to that key.
 With `--force`, the existing key file is left as it was.
 
+`decrypt` decrypts one value and prints the plaintext. It calls
+`hkdfguard_decrypt` like the application would, so it needs exactly what
+the application needs (read the key file, reach the provider; no deployer
+role), and the library audits it the same way. Text output must be UTF-8
+and, when stdout is a terminal, free of control characters other than tab
+and newline (`plaintext is not printable text; use --raw or --base64`).
+A failure writes nothing to stdout. Don't keep the result in a shell
+variable, and never export it: every child process, and
+`/proc/<pid>/environ`, would have it. Pipe `--raw` into the consumer
+instead:
+
+```sh
+printf '%s' "${VALUE#enc::v*::}" | hkdfguard decrypt -kf /var/lib/orders/key.bin \
+    -sn com.company.orders -alg aesgcm256 -sid ConnectionStrings:Db --value-stdin --raw | consumer
+```
+
 `retire` permanently deletes the service's KEK, and with it every DEK
 wrapped under it. It deletes nothing unless the KEK's fingerprint is the
 one given. TPM and PKCS#11 keys can be retired. For a TPM key, `retire`
@@ -143,8 +182,369 @@ removed there. See "Retiring a KEK" in the README.
 The CLI hardens itself before touching key material (no core dumps, no
 debugger attachment) and refuses to run if it can't. It also tries to lock
 its memory out of swap: as root, or with an unlimited memory-lock limit
-(`ulimit -l unlimited`), everything is locked. Otherwise it locks only its own copy of the DEK and prints a
-warning (`memory not locked as a whole`).
+(`ulimit -l unlimited`), everything is locked. Otherwise it locks only the
+buffers it keeps key material or plaintext in -- its copy of the DEK or
+secret, and for `decrypt` the plaintext -- and prints a warning (`memory not
+locked as a whole`). `decrypt` refuses to run if its plaintext buffers can't
+be locked (a value larger than the memory-lock limit allows, for instance):
+raise the limit.
+
+## Delivering a DEK in an envelope
+
+With `--dek-stdin` or `--dek-file`, the plaintext DEK travels from wherever
+it is generated to the host, and anyone who can read the channel, or the
+store or mount that carries it, can read the DEK. An **envelope** closes
+that gap. The pipeline encrypts the DEK to an ML-KEM-1024 *delivery key*
+the host holds for the service, and signs the result with an ML-DSA-87
+*signer* key. The host accepts the envelope only if the policy pins that
+signer for the service, verifies the signature before it touches any
+private key, decrypts in locked memory, and wraps the DEK exactly as it
+wraps a plaintext one. The key file is the same either way, and the
+application never knows the difference.
+
+Both ways are supported. Plaintext delivery works as before; a service
+accepts envelopes once a signer is pinned for it; and a policy can require
+envelopes for a service (`require_signed_delivery`,
+[configuration.md](configuration.md#envelope-delivery)). Envelope delivery
+is a feature of the `hkdfguard` command only: the C API has no function for
+it.
+
+| Term | Meaning |
+|---|---|
+| **Envelope** | One DEK, encrypted and signed for one service on one host: 8920 to 9047 raw bytes. Binary, never base64 |
+| **Delivery key** | The service's ML-KEM-1024 key pair on the host. The public half (the *encapsulation key*, 1568 raw bytes) goes to the pipeline; the private half stays on the host, wrapped under the service's KEK |
+| **Delivery key fingerprint** | SHA-256 of the encapsulation key, as 64 hex characters. The pipeline pins the host by it |
+| **Signer** | An ML-DSA-87 key pair whose private half signs envelopes: a file made by `signer-key create`, or a key in a KMS or HSM |
+| **Signer fingerprint** | SHA-256 of the signer's public key, as 64 hex characters. The host's policy pins signers by it, per service |
+
+### The commands
+
+```
+hkdfguard wrap --key-file-path|-kf <path> --service-name|-sn <name> \
+               (--dek-envelope-stdin | --dek-envelope-file <path>) \
+               [--group|-g <name>] [--fingerprint|-fp <64 hex chars>] [--force|-f]
+hkdfguard delivery-key create|rotate --service-name|-sn <name> --public-key-out <path>
+hkdfguard delivery-key retire --service-name|-sn <name> --fingerprint|-fp <64 hex chars>
+hkdfguard delivery-key show --service-name|-sn <name> (--public-key-out <path> | --stdout) [--previous]
+hkdfguard delivery-signer fingerprint --public-key <path> [--service-name|-sn <name>]
+hkdfguard signer-key create --private-key-out <path> --public-key-out <path>
+hkdfguard seal-dek --service-name|-sn <name> --to <encapsulation-key-file> \
+                   --to-fingerprint <64 hex chars> --expires-in <seconds | Ns | Nm | Nh> \
+                   (--dek-stdin | --dek-file <path>) --out <path> \
+                   (--sign-key <signing-key-file> \
+                    | --unsigned --signer-public-key <path> --message-out <path> --mu-out <path>)
+hkdfguard attach-signature --envelope <unsigned-envelope-file> --signature <path> --out <path>
+```
+
+| Command | Runs on | Needs a policy and a provider | Who may run it |
+|---|---|---|---|
+| `wrap --dek-envelope-*` | the host | yes | root or a deployer, as for any `wrap`; a deployer must be in the delivery directory's group |
+| `delivery-key create`, `rotate`, `retire` | the host | yes | root, under the production security model |
+| `delivery-key show` | the host | the policy only | root, or a member of the delivery directory's group |
+| `delivery-signer fingerprint` | anywhere | no | anyone |
+| `signer-key create` | the pipeline | no | anyone |
+| `seal-dek` | the pipeline | no | anyone |
+| `attach-signature` | the pipeline | no | anyone |
+
+The last four work on a machine with no `/etc/hkdfguard/policy.toml`, no
+provider, no KEK and no delivery directory, and read none of them.
+
+The usual rules apply to every command: each flag at most once, a value
+may not start with `-`, and another command's flag is refused. An invalid
+command line exits `2`. Every other failure exits `1` with a message
+starting `error: `. Nothing but a command's stated result goes to standard
+output.
+
+**`wrap --dek-envelope-stdin | --dek-envelope-file <path>`** reads an
+envelope in place of a plaintext DEK. `wrap` takes exactly one of
+`--dek-stdin`, `--dek-file`, `--dek-envelope-stdin` and
+`--dek-envelope-file`.
+
+- The envelope is raw bytes. It is not base64, and no trailing newline is
+  stripped, so don't add one.
+- Standard input may be a pipe or a file, never a terminal.
+- `--dek-envelope-file` must be a regular file and not a symlink. Its owner
+  and mode are not checked: it holds ciphertext, and the signature is what
+  authenticates it.
+- `--key-file-path`, `--group`, `--fingerprint` and `--force` mean exactly
+  what they mean for a plaintext DEK, and on success the output is the
+  same.
+- A refusal says so, names the reason code in parentheses, and says that
+  nothing was written:
+
+  ```
+  error: the envelope was not accepted: the envelope's signer, 5c0e...91ab, is not pinned for this service in [delivery.pinned_signers] (ENVELOPE_SIGNER_UNTRUSTED: the envelope's signer is not pinned for this service in the policy); nothing was written
+  ```
+
+  [troubleshooting.md](troubleshooting.md#envelope-delivery--128-to--138)
+  has every reason code.
+
+The host checks an envelope in a fixed order: its structure, the service,
+the delivery key it was sealed to, the signer's pin, the signature, its
+times, and whether it was delivered before. Only then does it unwrap the
+delivery key and decrypt. None of the earlier checks uses a secret or
+reaches the provider. The envelope is recorded as accepted only after the
+key file is written, so a delivery that fails before that can be run again
+with the same envelope. The README's "Delivering a DEK in an envelope" has
+the table.
+
+**`delivery-key create`** makes the service's delivery key, if it has none.
+It writes the encapsulation key to `--public-key-out` (mode `0644`; an
+existing file is never replaced) and prints its fingerprint, and nothing
+else, on standard output: 64 hex characters and a newline. Explanatory text
+goes to standard error. For a service that already has a delivery key it
+generates nothing and returns the existing key. To read the public key
+again without root, use `delivery-key show`.
+
+**`delivery-key rotate`** makes a new current key and keeps the old one as
+the *previous* key, still accepted, so that envelopes already sealed to it
+survive the rotation. It writes and prints the new key as `create` does,
+and prints on standard error the previous key's fingerprint and the
+`retire` command that removes it. A service keeps at most two delivery
+keys: `rotate` is refused while a previous key exists.
+
+**`delivery-key retire --fingerprint <64 hex>`** removes the previous key,
+if that is its fingerprint. It refuses anything else, the current key's
+fingerprint included: rotate first, then retire the key that became the
+previous one.
+
+**`delivery-key show`** reveals the public key the service already has,
+and changes nothing: the current key, or with `--previous` the one a
+rotation kept. With `--public-key-out <path>` it writes the key as `create`
+does (1568 raw bytes, mode `0644`, never replacing a file) and prints the
+fingerprint on standard output. With `--stdout` it prints the key as one
+line of base64 on standard output and the fingerprint on standard error,
+which suits fetching it over a remote shell:
+
+```sh
+ssh host hkdfguard delivery-key show -sn com.company.orders --stdout | base64 -d > orders.ek
+```
+
+It is not a setup call: it reaches no provider, needs no KEK, generates
+nothing and writes no audit record, and it needs only read access to the
+delivery directory, so root or a member of its group may run it. A service
+with no such key is `DELIVERY_KEY_NOT_FOUND`. The key is public; what lets
+a pipeline trust the copy it receives is the fingerprint, compared with one
+that arrived by another channel.
+
+`create`, `rotate` and `retire` are setup calls, like `provision`: under the production security
+model only root may run them (`KEK_ACCESS_DENIED` otherwise), each is
+deliberately slow, and the service's KEK must already exist
+(`KEK_NOT_FOUND`), because the delivery key's private half is sealed under
+it.
+
+**`delivery-signer fingerprint --public-key <path>`** prints the
+fingerprint of a signer's public key. With `--service-name` it prints the
+complete line for the policy's `[delivery.pinned_signers]` table instead:
+
+```
+"com.company.orders" = ["<64 hex>"]
+```
+
+The library never writes the policy; your configuration management puts
+the line there. A signer's public key is accepted in two forms, told apart
+by length: 2592 raw bytes, as `signer-key create` writes it, or the
+2614-byte DER `SubjectPublicKeyInfo`, which is what a KMS returns and what
+`openssl pkey -pubout -outform DER` writes. Both give the same
+fingerprint.
+
+**`signer-key create`** makes an ML-DSA-87 key pair, for development and
+for pipelines without a KMS or HSM. The signing key (the 32-byte FIPS 204
+seed, raw) is written to `--private-key-out` with mode `0600`, and the
+public key (2592 raw bytes) to `--public-key-out` with mode `0644`. Neither
+replaces an existing file. It prints the signer's fingerprint.
+
+**`seal-dek`** seals one DEK into an envelope for one service on one host.
+
+| Option | Meaning |
+|---|---|
+| `--service-name`, `-sn` | The service the DEK is for. The host refuses the envelope for any other |
+| `--to <file>` | The host's encapsulation key, as `delivery-key create` wrote it (1568 bytes) |
+| `--to-fingerprint <64 hex>` | The fingerprint `delivery-key create` printed. Nothing is sealed unless `--to` is a valid key with exactly this fingerprint: this is how the pipeline pins the host |
+| `--expires-in <duration>` | How long the envelope is valid: digits, then an optional `s`, `m` or `h` (seconds when absent), e.g. `900`, `15m`, `1h`. From 60 seconds to 24 hours |
+| `--dek-stdin`, `--dek-file <path>` | The DEK, exactly one source, under the same rules as for `wrap`: base64 of exactly 32 bytes |
+| `--out <path>` | Where the envelope is written |
+| `--sign-key <file>` | Sign with this signing key file, as `signer-key create` wrote it. It is read under `--dek-file`'s rules (owner, mode, folder, no symlink) |
+| `--unsigned` | Don't sign: write the unsigned envelope to `--out`, for a signer outside this tool. Requires the three options below |
+| `--signer-public-key <path>` | With `--unsigned`: the public key of the signer that will sign (either form) |
+| `--message-out <path>` | With `--unsigned`: where to write the message to sign |
+| `--mu-out <path>` | With `--unsigned`: where to write `mu`, the message's 64-byte representative, for a signer that cannot take the message |
+
+Give exactly one of `--sign-key` and `--unsigned`. Every output file is
+created with mode `0600` and never replaces an existing file.
+
+The host has its own limit on an envelope's lifetime
+(`max_envelope_lifetime_seconds`, one hour by default), which may be lower
+than what `seal-dek` accepts and which the sender cannot see. An envelope
+sealed with a longer `--expires-in` is refused on the host
+(`ENVELOPE_EXPIRED`), so keep the pipeline's value at or below the host's.
+
+**`attach-signature`** completes an unsigned envelope with a signature made
+elsewhere. `--signature` is the 4627 raw bytes of an ML-DSA-87 signature.
+The command verifies it against the signer's public key in the envelope
+before it writes anything, so a signature made over the wrong input is
+caught in the pipeline and not on the host. `--out` is created with mode
+`0600` and never replaces a file.
+
+### On the host
+
+Once per service:
+
+```sh
+# 1. As root. The service must already have a KEK (hkdfguard provision).
+#    The delivery directory exists if the packages are installed.
+sudo hkdfguard delivery-key create -sn com.company.orders --public-key-out orders.ek
+# stdout: the delivery key's fingerprint, 64 hex characters
+
+# 2. Print the policy line that pins the pipeline's signer for the service.
+hkdfguard delivery-signer fingerprint --public-key signer.pub -sn com.company.orders
+# "com.company.orders" = ["5c0e...91ab"]
+```
+
+Add that line to `/etc/hkdfguard/policy.toml`, as root:
+
+```toml
+[delivery.pinned_signers]
+"com.company.orders" = ["5c0e...91ab"]
+```
+
+Give `orders.ek` to the pipeline, and send the fingerprint by a channel
+other than the one that carries the file: the fingerprint is what the
+pipeline pins, and someone who could replace both would have the DEK sealed
+to a key of their own.
+
+Then, for each DEK, as root or a deployer:
+
+```sh
+sudo hkdfguard wrap -kf /var/lib/orders/dek.wrapped -sn com.company.orders \
+    --dek-envelope-file /run/deploy/dek.envelope -g orders
+```
+
+To rotate the delivery key without losing envelopes already sealed:
+
+```sh
+sudo hkdfguard delivery-key rotate -sn com.company.orders --public-key-out orders-2.ek
+# stdout: the new fingerprint. stderr: the previous key's fingerprint, and
+# the retire command below. Give the pipeline the new key and fingerprint.
+
+# Once the pipeline seals to the new key:
+sudo hkdfguard delivery-key retire -sn com.company.orders -fp <previous key's fingerprint>
+```
+
+To rotate a signer, pin the new one beside the old (the pin is a list of up
+to 16), move the pipeline over, and remove the old fingerprint. To revoke a
+signer, remove its fingerprint: the policy is read on every call, so the
+next `wrap` refuses its envelopes. No host key changes.
+
+`hkdfguard retire`, which deletes the service's KEK, also removes its
+delivery keys and replay state.
+
+### In the pipeline
+
+With a signing key in a file:
+
+```sh
+# Once. Keep signer.key as you would any signing key; give signer.pub to
+# whoever administers the host's policy.
+hkdfguard signer-key create --private-key-out signer.key --public-key-out signer.pub
+
+# For each DEK. orders.ek and its fingerprint came from the host.
+printf '%s' "$DEK_B64" | hkdfguard seal-dek -sn com.company.orders \
+    --to orders.ek --to-fingerprint <fingerprint from delivery-key create> \
+    --expires-in 15m --dek-stdin --sign-key signer.key --out dek.envelope
+```
+
+Deliver `dek.envelope` to the host by whatever carries files there. It is
+ciphertext, and signed: nobody on the way can read the DEK or change it.
+Deliver it as it is, byte for byte.
+
+### Signing with a KMS or HSM
+
+A pipeline's signing key need not exist as a file. `seal-dek --unsigned`
+writes the envelope without its signature, together with both forms of what
+is to be signed:
+
+- the **message** (`--message-out`), about 4.3 KB: a label and the whole
+  unsigned envelope;
+- **`mu`** (`--mu-out`), 64 bytes: the representative FIPS 204 itself
+  derives from the message and the signer's public key before signing.
+
+An external signer signs whichever it accepts, with ML-DSA-87, *pure* (not
+HashML-DSA, the pre-hash variant), and an **empty context string**. A
+signature over the message and a signature made from `mu` are the same kind
+of signature, and the host verifies both the same way. `attach-signature`
+then completes the envelope.
+
+**A signer given `mu` signs blind.** Sixty-four bytes tell it nothing about
+the service, the delivery key or the DEK inside. What gets signed is then
+decided only by who may call the signer, so treat access to that signer as
+you would the signing key itself.
+
+AWS KMS is the worked example. Its raw message mode stops at 4096 bytes,
+which the message exceeds, so it signs `mu` through its `EXTERNAL_MU`
+message type. The key spec is `ML_DSA_87` and the signing algorithm
+`ML_DSA_SHAKE_256`. Check the exact AWS CLI flags against the AWS
+documentation for your CLI version.
+
+```sh
+# Once: the signer's public key. get-public-key returns the DER
+# SubjectPublicKeyInfo, which hkdfguard accepts as it is.
+aws kms get-public-key --key-id "$KMS_KEY_ID" \
+    --query PublicKey --output text | base64 -d > signer.pub.der
+
+# The line for the host's policy:
+hkdfguard delivery-signer fingerprint --public-key signer.pub.der -sn com.company.orders
+
+# For each DEK: seal it unsigned...
+printf '%s' "$DEK_B64" | hkdfguard seal-dek -sn com.company.orders \
+    --to orders.ek --to-fingerprint <fingerprint from delivery-key create> \
+    --expires-in 15m --dek-stdin \
+    --unsigned --signer-public-key signer.pub.der \
+    --message-out dek.message --mu-out dek.mu --out dek.unsigned
+
+# ...have KMS sign mu...
+aws kms sign --key-id "$KMS_KEY_ID" \
+    --message fileb://dek.mu --message-type EXTERNAL_MU \
+    --signing-algorithm ML_DSA_SHAKE_256 \
+    --query Signature --output text | base64 -d > dek.sig
+
+# ...and complete the envelope. The signature is verified first.
+hkdfguard attach-signature --envelope dek.unsigned --signature dek.sig --out dek.envelope
+```
+
+If the signature does not verify, `attach-signature` exits `1`, writes
+nothing, and names the usual causes: the signer used a non-empty context
+string, signed something other than the message or `mu` that `seal-dek`
+wrote, or is not the key given to `seal-dek` as `--signer-public-key`.
+
+### Limits
+
+- **`require_signed_delivery` does not bind applications calling the C
+  API.** It makes the CLI's `wrap` refuse a plaintext DEK, and nothing
+  else consults it: `hkdfguard_wrap_dek` called by an application keeps
+  working for every service. It governs the deployment workflow. It is not
+  a security boundary against a local process allowed to call the library.
+- **A deployer can reset the replay state.** The host remembers, per
+  service, the last envelope it accepted, in a file that whoever runs
+  `wrap` writes. A deployer can therefore delete or rewrite it, and
+  restoring it from a backup has the same effect. What bounds the damage is
+  the envelope's own expiry: only an envelope that has not yet expired can
+  then be delivered again, one hour at most by default. Someone who is
+  neither root nor a deployer cannot change the file.
+- **Deliver a service's envelopes in the order they were sealed.** An
+  envelope older than the last one accepted is refused
+  (`ENVELOPE_REPLAYED`). Those sealed in the same second may arrive in any
+  order. The state is per service, not per key file: a service with several
+  key files shares one sequence.
+- **Use a signer key for delivery envelopes and nothing else**, and never
+  pin a key that has any other use. An envelope's signature is told apart
+  from any other by a label at the front of the signed bytes, which protects
+  only a key that signs no other kind of message.
+- **A signer given `mu` signs blind** (above): access to it is as sensitive
+  as the key.
+- **Keep the delivery directory on persistent storage.** A container
+  without a volume for it loses its delivery keys and replay state on
+  restart, and the pipeline must then pin a new key.
 
 ## The C API
 
@@ -160,6 +560,8 @@ warning (`memory not locked as a whole`).
 | `int hkdfguard_unwrap_dek(const char* service, const uint8_t* wrapped, int wrapped_len, uint8_t* out, int* out_len)` | Recover the DEK from a wrapped payload |
 | `int hkdfguard_generate_and_wrap_dek(const char* service, uint8_t* out, int* out_len)` | Generate a random DEK and return only its wrapped form |
 | `int hkdfguard_open_file(const char* path, uint8_t* out, int* out_len)` | Read a wrapped-key file, checking its length and form; `*out_len` is the number of bytes read. Doesn't unwrap |
+| `int hkdfguard_encrypt(const char* service, const char* key_file_path, int algorithm, const uint8_t* aad, int aad_len, const uint8_t* plaintext, int plaintext_len, char* out, int* out_len)` | Encrypt with the key file's DEK, which never leaves the library; writes NUL-terminated base64 (`HKDFGUARD_AEAD_VALUE_LEN(n)` characters). See "Encrypt and decrypt" below |
+| `int hkdfguard_decrypt(const char* service, const char* key_file_path, int algorithm, const uint8_t* aad, int aad_len, const char* value, int value_len, uint8_t* out, int* out_len)` | Decrypt a value `hkdfguard_encrypt` or a port wrote (without its `enc::v<n>::` prefix) |
 | `int hkdfguard_security_model(int* out_model, int* out_may_write_key_files)` | The security model in force (`HKDFGUARD_SECURITY_MODEL_PRODUCTION` 0, `HKDFGUARD_SECURITY_MODEL_DEVELOPER` 1), and whether a key file this process writes would be trusted |
 | `int hkdfguard_key_file_principal_trusted(const char* principal, int* out_trusted)` | Whether `"uid:<n>"` may own, or `"gid:<n>"` write through its group, a key file or a folder above one, under the model in force: for tools that prepare key folders |
 | `int hkdfguard_harden_process(void)` | Opt in to process hardening: no core dumps, no same-user debugging |
@@ -181,6 +583,8 @@ warning (`memory not locked as a whole`).
   leaves partial key material behind.
 - **Cache the unwrapped DEK** for as long as you need it, rather than
   unwrapping per request. Every call opens a fresh TPM or HSM session.
+  Better still, let the library hold it: `hkdfguard_encrypt` and
+  `hkdfguard_decrypt` keep it in locked memory and refresh it for you.
 
 **Status codes.** Every function returns `HKDFGUARD_OK` (0) or one of these:
 
@@ -209,6 +613,41 @@ warning (`memory not locked as a whole`).
 | -37 | `HKDFGUARD_ERR_FILE_PLAINTEXT_KEY` | `hkdfguard_open_file`: the file looks like an **unwrapped** DEK (32 raw bytes, optionally followed by one line ending (LF or CRLF), or its base64 or hex). Treat it as a key exposure: delete the file and rotate the DEK |
 | -38 | `HKDFGUARD_ERR_FILE_MALFORMED` | `hkdfguard_open_file`: the length is right but the contents aren't a wrapped DEK |
 | -39 | `HKDFGUARD_ERR_FILE_UNTRUSTED` | `hkdfguard_open_file`: the file, or a directory above it (or above a symlink to it), is owned by someone the security model doesn't trust, or writable by someone else, so someone else could have replaced it. Under production (the default) key files and their directories must be owned by root or a deployer, and group-writable only through a deployer group: a key file the service's own account owns is refused. Under developer, owned by the service or by root, with no group write. Either way, all the way up to `/`. Sticky directories are **not** trusted -- for key files or anything else the library reads: a key file anywhere under `/tmp`, `/var/tmp`, `/dev/shm` or another sticky, world-writable directory is refused, however private the directories beneath it (a read-only mount, such as a Kubernetes Secret volume, is fine) |
+
+Encrypt and decrypt add a band shared by every platform:
+
+| Code | Name | Meaning |
+|---|---|---|
+| -112 | `HKDFGUARD_ERR_SESSION_SUSPENDED` | The key file's cached keys were wiped because refreshing them failed `max_refresh_failures` times, or they went unrefreshed too long. Returned until a refresh succeeds: retry later, and see the audit log (event 2009) |
+| -113 | `HKDFGUARD_ERR_SESSION_LIMIT_REACHED` | The process already holds `max_sessions` key files' sessions |
+| -114 | `HKDFGUARD_ERR_ENCRYPTION_LIMIT_REACHED` | This key has made 2^31 encryptions in this process: rotate the DEK. Decryption still works |
+| -115 | `HKDFGUARD_ERR_ALGORITHM_UNSUPPORTED` | `algorithm` is not `HKDFGUARD_AEAD_AES_256_GCM` (1) or `HKDFGUARD_AEAD_CHACHA20_POLY1305` (2) |
+| -116 | `HKDFGUARD_ERR_CIPHERTEXT_MALFORMED` | The value is not strict, padded, standard base64 (no whitespace, no prefix), or decodes to fewer than 28 bytes. Reported before the key file is read |
+| -117 | `HKDFGUARD_ERR_CIPHERTEXT_AUTH_FAILED` | The value failed authentication: altered, or encrypted under another DEK, AAD or algorithm. `out` is zeroed |
+| -118 | `HKDFGUARD_ERR_MEMORY_PROTECTION_FAILED` | The session's keys couldn't be locked in RAM (`RLIMIT_MEMLOCK`) while `require_locked_memory` is on, or `use_secretmem` is on and `memfd_secret` isn't available |
+
+The first call for a key file can also return anything
+`hkdfguard_open_file` and `hkdfguard_unwrap_dek` return, with the same
+meaning.
+
+Envelope delivery adds a band of reason codes, also shared by every
+platform. **No C function returns any of them**: they are what the CLI's
+messages and the audit records (the `reason` of event 2012) name, and the
+header defines them so that the names and numbers are the same everywhere.
+
+| Code | Name | Meaning |
+|---|---|---|
+| -128 | `HKDFGUARD_ERR_DELIVERY_UNSUPPORTED` | This build cannot do envelope delivery (it was built without the `delivery` feature) |
+| -129 | `HKDFGUARD_ERR_DELIVERY_KEY_NOT_FOUND` | The service has no delivery key on this host |
+| -130 | `HKDFGUARD_ERR_ENVELOPE_MALFORMED` | Not an envelope this version understands |
+| -131 | `HKDFGUARD_ERR_ENVELOPE_WRONG_SERVICE` | The envelope was sealed for another service |
+| -132 | `HKDFGUARD_ERR_ENVELOPE_WRONG_DELIVERY_KEY` | The envelope was sealed to a key that is not this service's current or previous delivery key |
+| -133 | `HKDFGUARD_ERR_ENVELOPE_SIGNER_UNTRUSTED` | The envelope's signer is not pinned for this service in the policy |
+| -134 | `HKDFGUARD_ERR_ENVELOPE_SIGNATURE_INVALID` | The envelope's signature does not verify |
+| -135 | `HKDFGUARD_ERR_ENVELOPE_EXPIRED` | The envelope has expired, is not yet valid, or lives longer than the policy allows |
+| -136 | `HKDFGUARD_ERR_ENVELOPE_REPLAYED` | The envelope was accepted before, or is older than one that was |
+| -137 | `HKDFGUARD_ERR_ENVELOPE_AUTH_FAILED` | The envelope's DEK failed AES-GCM authentication after decapsulation |
+| -138 | `HKDFGUARD_ERR_SIGNED_DELIVERY_REQUIRED` | The CLI's `wrap` refused a plaintext DEK because the policy's `require_signed_delivery` covers the service. `hkdfguard_wrap_dek` never returns this: the setting does not bind the C API |
 
 The numbers are the same in the Windows and macOS builds of this library,
 which share one status table. `hkdfguard.h` also defines the codes only
@@ -281,6 +720,45 @@ To create and wrap a new DEK entirely in your application, call
 generated) and store the result. [`examples/wrap_unwrap.c`](../examples/wrap_unwrap.c)
 shows every call; [`include/hkdfguard.h`](../include/hkdfguard.h) documents
 each one in full.
+
+### Encrypt and decrypt
+
+`hkdfguard_encrypt` and `hkdfguard_decrypt` take the key file's path
+rather than a DEK. The first call for a (service, path) pair, from a given
+caller identity (effective uid, gid and groups), reads and unwraps the file and keeps the DEK in locked, dump-excluded memory; later
+calls reuse it, refreshed in the background (the README's "Encrypt and
+decrypt" section has the full lifecycle, and
+[configuration.md](configuration.md#encrypt-and-decrypt-sessions) its
+settings). Rules:
+
+- **Name the algorithm on both calls.** `HKDFGUARD_AEAD_AES_256_GCM` is
+  the ports' format; `HKDFGUARD_AEAD_CHACHA20_POLY1305` is for values only
+  native callers read.
+- **Bind the AAD the ports bind** when sharing values with them:
+  `"HkdfGuard.EncryptedConfiguration:" + NAME` (NAME upper-cased in ASCII).
+- **Buffers:** encrypt needs `HKDFGUARD_AEAD_VALUE_LEN(n) + 1` bytes;
+  decrypt needs the decoded length less 28. A size probe (`out` NULL,
+  capacity 0) answers without reading the key file. `out` must not overlap
+  an input.
+- **On any failure but `BUFFER_TOO_SMALL`, `out` is zeroed** over its
+  declared capacity, so a failed decrypt never leaves plaintext.
+- **Use one spelling of each path**: two spellings are two sessions.
+- **Sessions belong to the credentials that opened them.** After a
+  process changes its effective uid, gid or groups, its calls open new
+  sessions, and the old ones stop refreshing and are suspended. Don't
+  change credentials per thread with raw system calls while using these
+  calls.
+- **The library stays loaded** once a process encrypts or decrypts: it is
+  linked with `-z nodelete`, so `dlclose` doesn't unmap it. If you link the
+  static library into a shared object of your own (a plugin) that can be
+  unloaded, link that object with `-Wl,-z,nodelete` too: the library's
+  refresher threads would otherwise be left running unmapped code.
+- **Run with enough `RLIMIT_MEMLOCK`** (24 KiB plus two pages for the
+  library's keys, on top of anything else the process locks), or the first
+  call fails with `HKDFGUARD_ERR_MEMORY_PROTECTION_FAILED`.
+
+[`examples/encrypt_decrypt.c`](../examples/encrypt_decrypt.c) is a
+complete program.
 
 ## Building and linking
 

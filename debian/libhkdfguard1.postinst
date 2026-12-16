@@ -20,4 +20,23 @@ if [ "$1" = configure ] && ! dpkg-statoverride --list "$dir" >/dev/null \
     chmod 0750 "$dir"
 fi
 
+# The delivery directory, for envelope delivery (`hkdfguard delivery-key`,
+# `hkdfguard wrap --dek-envelope-*`), and its replay state directory. Root
+# writes the delivery keys; deployers, who run `wrap`, read them and write
+# the replay state, so both belong to hkdfguard-deployers (created by the
+# sysusers snippet above): root:hkdfguard-deployers 0750, and 2770 (setgid,
+# so a state file keeps the group) for state/.
+#
+# As for the TPM key directory: only while each is still the root:root 0755
+# directory dpkg itself makes. An existing one is left exactly as it is.
+for entry in /var/lib/hkdfguard/delivery:0750 /var/lib/hkdfguard/delivery/state:2770; do
+    dir=${entry%:*}
+    mode=${entry#*:}
+    if [ "$1" = configure ] && ! dpkg-statoverride --list "$dir" >/dev/null \
+        && [ "$(stat -c '%U:%G %a' "$dir")" = "root:root 755" ]; then
+        chown root:hkdfguard-deployers "$dir"
+        chmod "$mode" "$dir"
+    fi
+done
+
 exit 0

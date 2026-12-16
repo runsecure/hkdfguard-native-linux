@@ -162,7 +162,7 @@ use zeroize::Zeroize;
 use hkdfguard::admin::{DEPLOYERS_GROUP, OVER_BROAD_GROUPS};
 use hkdfguard::{
     admin, harden_flags, hkdfguard_create_kek, hkdfguard_harden_process_with_flags, hkdfguard_kek_exists,
-    hkdfguard_kek_fingerprint, hkdfguard_security_model, hkdfguard_wrap_dek, hkdfguard_wrap_secret,
+    hkdfguard_decrypt, hkdfguard_kek_fingerprint, hkdfguard_security_model, hkdfguard_wrap_dek, hkdfguard_wrap_secret,
     status,
 };
 
@@ -246,6 +246,11 @@ const UTF16_DEK_MESSAGE: &str = "the DEK input is UTF-16 encoded; send it as ASC
 enum DekSource {
     Stdin,
     File(String),
+    // `wrap` only: the DEK arrives in a signed, ML-KEM-encrypted envelope
+    // (docs/specs/dek-delivery-v1.md), read as raw bytes. The library
+    // opens it; this program never sees the DEK.
+    EnvelopeStdin,
+    EnvelopeFile(String),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -270,6 +275,44 @@ enum Command {
         // by `provision`. Nothing is deleted unless the KEK matches it.
         fingerprint: [u8; FINGERPRINT_LEN],
     },
+    Decrypt(DecryptArgs),
+    // Envelope delivery (docs/specs/dek-delivery-v1.md §8).
+    DeliveryKeyCreate {
+        service_name: String,
+        public_key_out: String,
+    },
+    DeliveryKeyRotate {
+        service_name: String,
+        public_key_out: String,
+    },
+    DeliveryKeyRetire {
+        service_name: String,
+        fingerprint: [u8; FINGERPRINT_LEN],
+    },
+    // Read-only: the public key the service already has.
+    DeliveryKeyShow {
+        service_name: String,
+        // --previous: the key a rotation kept, not the current one.
+        previous: bool,
+        // --public-key-out <path>, or None for --stdout (base64).
+        public_key_out: Option<String>,
+    },
+    DeliverySignerFingerprint {
+        public_key: String,
+        service_name: Option<String>,
+    },
+    SignerKeyCreate {
+        private_key_out: String,
+        public_key_out: String,
+    },
+    // Boxed: with its three paths, a duration and a fingerprint it is far
+    // larger than any other command.
+    SealDek(Box<SealDekArgs>),
+    AttachSignature {
+        envelope: String,
+        signature: String,
+        out: String,
+    },
     Protect {
         service_name: String,
         // --secret-name: bound into the wrapping key's label; needed again
@@ -282,6 +325,75 @@ enum Command {
         expected_fingerprint: Option<[u8; FINGERPRINT_LEN]>,
     },
 }
+
+// `seal-dek` (docs/specs/dek-delivery-v1.md §8.6): one DEK, sealed into an
+// envelope for one service on one host.
+#[derive(Debug, PartialEq, Eq)]
+struct SealDekArgs {
+    service_name: String,
+    // --to: the host's encapsulation key file.
+    to: String,
+    // --to-fingerprint: what the pipeline pinned for that key.
+    to_fingerprint: [u8; FINGERPRINT_LEN],
+    // --expires-in, in seconds.
+    lifetime_seconds: u64,
+    dek_source: DekSource,
+    out: String,
+    signing: SealSigning,
+}
+
+// Who signs the envelope `seal-dek` writes.
+#[derive(Debug, PartialEq, Eq)]
+enum SealSigning {
+    // --sign-key: this signing key file.
+    Key(String),
+    // --unsigned: a signer outside the tool. The envelope is written
+    // unsigned, with both forms of what that signer signs.
+    External { signer_public_key: String, message_out: String, mu_out: String },
+}
+
+// `decrypt` (docs/specs/aead-sessions-v1.md §15): one value, decrypted
+// through hkdfguard_decrypt with a key file's DEK.
+#[derive(Debug, PartialEq, Eq)]
+struct DecryptArgs {
+    key_file_path: String,
+    service_name: String,
+    algorithm: c_int,
+    value: ValueSource,
+    aad: DecryptAad,
+    output: OutputMode,
+}
+
+// Where the encrypted value comes from. Unlike a DEK, it may be an
+// argument: it is ciphertext.
+#[derive(Debug, PartialEq, Eq)]
+enum ValueSource {
+    Arg(String),
+    Stdin,
+    File(String),
+}
+
+// The AAD, as the ports bind it (§15.3), or given outright.
+#[derive(Debug, PartialEq, Eq)]
+enum DecryptAad {
+    Purpose { prefix: &'static str, secret_name: String },
+    Empty,
+    Hex(Vec<u8>),
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum OutputMode {
+    Text,
+    Raw,
+    Base64,
+}
+
+// The CLI's own failure categories (§15.6): stable stems tests match on
+// every platform.
+const VALUE_MALFORMED: &str = "value is not a valid encrypted value";
+const PLAINTEXT_NOT_TEXT: &str = "plaintext is not printable text; use --raw or --base64";
+// Most text a value may be, from stdin or a file.
+const MAX_VALUE_INPUT_LEN: usize = 1 << 20;
 
 // Where `protect` puts the wrapped secret: exactly one, always explicit.
 #[derive(Debug, PartialEq, Eq)]
@@ -309,12 +421,27 @@ fn print_usage() {
     eprintln!(
         "Usage:\n\
          \x20 {PROGRAM_NAME} provision --service-name|-sn <name>\n\
-         \x20 {PROGRAM_NAME} wrap --key-file-path|-kf <path> --service-name|-sn <name> (--dek-stdin | --dek-file <path>)\n\
+         \x20 {PROGRAM_NAME} wrap --key-file-path|-kf <path> --service-name|-sn <name>\n\
+         \x20      (--dek-stdin | --dek-file <path> | --dek-envelope-stdin | --dek-envelope-file <path>)\n\
          \x20      [--group|-g <name>] [--fingerprint|-fp <64 hex chars>] [--force|-f]\n\
          \x20 {PROGRAM_NAME} protect --service-name|-sn <name> --secret-name|-sid <name>\n\
          \x20      (--secret-stdin | --secret-file <path>) [--base64] [--fingerprint|-fp <64 hex chars>]\n\
          \x20      (--key-file-path|-kf <path> [--group|-g <name>] [--force|-f] | --stdout)\n\
          \x20 {PROGRAM_NAME} retire --service-name|-sn <name> --fingerprint|-fp <64 hex chars>\n\
+         \x20 {PROGRAM_NAME} decrypt --key-file-path|-kf <path> --service-name|-sn <name> --algorithm|-alg <aesgcm256|chachapoly>\n\
+         \x20      (--value|-v <base64> | --value-stdin | --value-file <path>)\n\
+         \x20      (--secret-name|-sid <name> [--purpose configuration|cache] | --purpose none | --aad-hex <hex>)\n\
+         \x20      [--raw | --base64]\n\
+         \x20 {PROGRAM_NAME} delivery-key create|rotate --service-name|-sn <name> --public-key-out <path>\n\
+         \x20 {PROGRAM_NAME} delivery-key retire --service-name|-sn <name> --fingerprint|-fp <64 hex chars>\n\
+         \x20 {PROGRAM_NAME} delivery-key show --service-name|-sn <name> (--public-key-out <path> | --stdout) [--previous]\n\
+         \x20 {PROGRAM_NAME} delivery-signer fingerprint --public-key <path> [--service-name|-sn <name>]\n\
+         \x20 {PROGRAM_NAME} signer-key create --private-key-out <path> --public-key-out <path>\n\
+         \x20 {PROGRAM_NAME} seal-dek --service-name|-sn <name> --to <encapsulation-key-file> --to-fingerprint <64 hex chars>\n\
+         \x20      --expires-in <seconds | Ns | Nm | Nh> (--dek-stdin | --dek-file <path>) --out <path>\n\
+         \x20      (--sign-key <signing-key-file>\n\
+         \x20       | --unsigned --signer-public-key <path> --message-out <path> --mu-out <path>)\n\
+         \x20 {PROGRAM_NAME} attach-signature --envelope <unsigned-envelope-file> --signature <path> --out <path>\n\
          \n\
          provision  ensures a KEK exists for the service, and prints its fingerprint: record\n\
          \x20          it. Run once, at deployment time; with retire, the only commands that\n\
@@ -334,6 +461,38 @@ fn print_usage() {
          retire     permanently deletes the service's KEK, only if its fingerprint is the\n\
          \x20          one given; every DEK wrapped under it becomes unrecoverable. TPM2 and\n\
          \x20          PKCS#11 only.\n\
+         decrypt    decrypts one value written by hkdfguard_encrypt or by a .NET, Go, Java,\n\
+         \x20          Node or Python port, and prints the plaintext (then a newline; --raw:\n\
+         \x20          the exact bytes; --base64: base64 of them). The value is bare base64:\n\
+         \x20          strip an enc::v<n>:: prefix first. The AAD is the ports' own:\n\
+         \x20          \"HkdfGuard.EncryptedConfiguration:\" (--purpose configuration, the\n\
+         \x20          default) or \"HkdfGuard.Cache:\" (--purpose cache) plus the secret name,\n\
+         \x20          ASCII letters upper-cased. Needs only what the application needs: to\n\
+         \x20          read the key file and reach the provider.\n\
+         \n\
+         Delivering a DEK in an envelope: the DEK is encrypted to an ML-KEM-1024 key\n\
+         this host holds for the service and signed with an ML-DSA-87 key the policy\n\
+         pins, so no plaintext DEK travels. wrap --dek-envelope-* verifies the signature\n\
+         before any key is touched, and wraps the DEK as it wraps a plaintext one.\n\
+         delivery-key     (host, root) create makes the service's delivery key, or returns\n\
+         \x20                the one it has: it writes the public key to --public-key-out and\n\
+         \x20                prints its fingerprint, which the pipeline pins. rotate makes a new\n\
+         \x20                current key and keeps the old one accepted until retire removes it.\n\
+         \x20                show reveals the public key the service already has, changing\n\
+         \x20                nothing: to --public-key-out (the fingerprint on stdout), or with\n\
+         \x20                --stdout as base64. It needs only read access to the delivery\n\
+         \x20                directory (root, or its group), no KEK and no provider.\n\
+         delivery-signer  fingerprint prints a signer public key's fingerprint; with\n\
+         \x20                --service-name, the line to add to the policy's\n\
+         \x20                [delivery.pinned_signers].\n\
+         signer-key       (pipeline) create makes an ML-DSA-87 key pair. Use it for delivery\n\
+         \x20                envelopes and nothing else.\n\
+         seal-dek         (pipeline) seals a DEK into an envelope for one service on one host.\n\
+         \x20                With --unsigned it writes the envelope unsigned, and the message\n\
+         \x20                and its 64-byte mu for a KMS or HSM to sign (ML-DSA-87, pure, empty\n\
+         \x20                context).\n\
+         attach-signature (pipeline) checks such a signature and completes the envelope.\n\
+         The pipeline commands need no policy, provider or KEK.\n\
          \n\
          Under the production security model (the default), provision and retire need\n\
          root, and wrap and protect --key-file-path need root or a member of\n\
@@ -348,8 +507,11 @@ fn print_usage() {
          \x20 {PROGRAM_NAME} provision -sn svc\n\
          \x20 printf '%s' \"$DEK_B64\" | {PROGRAM_NAME} wrap -kf key.bin -sn svc --dek-stdin\n\
          \x20 {PROGRAM_NAME} wrap -kf key.bin -sn svc --dek-file \"$CREDENTIALS_DIRECTORY/dek\"\n\
+         \x20 {PROGRAM_NAME} wrap -kf key.bin -sn svc --dek-envelope-file dek.envelope\n\
          \x20 printf '%s' \"$PASS\" | {PROGRAM_NAME} protect -sn svc -sid ssl.certificate --secret-stdin -kf cert.pass\n\
-         \x20 {PROGRAM_NAME} protect -sn svc -sid vault.password --secret-file /run/secrets/vault --stdout"
+         \x20 {PROGRAM_NAME} protect -sn svc -sid vault.password --secret-file /run/secrets/vault --stdout\n\
+         \x20 {PROGRAM_NAME} decrypt -kf key.bin -sn svc -alg aesgcm256 -sid ConnectionStrings:Db -v \"${{VALUE#enc::v*::}}\"\n\
+         \x20 printf '%s' \"$VALUE\" | {PROGRAM_NAME} decrypt -kf key.bin -sn svc -alg chachapoly --purpose none --value-stdin --raw"
     );
 }
 
@@ -366,6 +528,14 @@ fn take_value(arg: &str, long_name: &str, args: &mut impl Iterator<Item = String
         return Err(format!("{long_name} must not be empty"));
     }
     if value.starts_with('-') {
+        if long_name == "--value" {
+            // An encrypted value is never echoed, even one that can't be
+            // one (spec 15.2): no valid value starts with "-".
+            return Err(format!(
+                "{arg} requires a value, but the next argument starts with \"-\", which no encrypted value does \
+                 (the standard base64 alphabet has no \"-\")"
+            ));
+        }
         return Err(format!(
             "{arg} requires a value, but the next argument is {value:?}; a value can't start with \"-\" (write a path like that as ./{value})"
         ));
@@ -404,7 +574,11 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<ParseOutcome, String
     let mut args = args.skip(1); // skip argv[0]
 
     let subcommand = match args.next() {
-        None => return Err("missing subcommand: expected `provision`, `wrap`, `protect` or `retire`".to_string()),
+        None => {
+            return Err(format!(
+                "missing subcommand: expected `provision`, `wrap`, `protect`, `retire` or `decrypt`, or {DELIVERY_COMMANDS}"
+            ))
+        }
         Some(s) if s == "--help" || s == "-h" || s == "help" => return Ok(ParseOutcome::Help),
         Some(s) => s,
     };
@@ -414,9 +588,21 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<ParseOutcome, String
         "wrap" => parse_wrap(&mut args),
         "retire" => parse_retire(&mut args),
         "protect" => parse_protect(&mut args),
-        other => Err(format!("unknown subcommand {other:?}: expected `provision`, `wrap`, `protect` or `retire`")),
+        "decrypt" => parse_decrypt(&mut args),
+        "delivery-key" => parse_delivery_key(&mut args),
+        "delivery-signer" => parse_delivery_signer(&mut args),
+        "signer-key" => parse_signer_key(&mut args),
+        "seal-dek" => parse_seal_dek(&mut args),
+        "attach-signature" => parse_attach_signature(&mut args),
+        other => Err(format!(
+            "unknown subcommand {other:?}: expected `provision`, `wrap`, `protect`, `retire` or `decrypt`, or {DELIVERY_COMMANDS}"
+        )),
     }
 }
+
+// The envelope-delivery subcommands, for the two messages above.
+const DELIVERY_COMMANDS: &str =
+    "a delivery command (`delivery-key`, `delivery-signer`, `signer-key`, `seal-dek`, `attach-signature`)";
 
 fn parse_provision(args: &mut impl Iterator<Item = String>) -> Result<ParseOutcome, String> {
     let mut service_name: Option<String> = None;
@@ -425,7 +611,8 @@ fn parse_provision(args: &mut impl Iterator<Item = String>) -> Result<ParseOutco
         match arg.as_str() {
             "--help" | "-h" => return Ok(ParseOutcome::Help),
             "--service-name" | "-sn" => set_once(&mut service_name, "--service-name", take_service_name(&arg, args)?)?,
-            "--key-file-path" | "-kf" | "--dek-stdin" | "--dek-file" | "--force" | "-f" | "--group" | "-g" => {
+            "--key-file-path" | "-kf" | "--dek-stdin" | "--dek-file" | "--dek-envelope-stdin" | "--dek-envelope-file" | "--force"
+            | "-f" | "--group" | "-g" => {
                 return Err(format!("{arg} is not valid for `provision`; it belongs to `wrap`"))
             }
             other => return Err(format!("unrecognized argument for `provision`: {other}")),
@@ -448,7 +635,8 @@ fn parse_retire(args: &mut impl Iterator<Item = String>) -> Result<ParseOutcome,
                 let value = take_value(&arg, "--fingerprint", args)?;
                 set_once(&mut fingerprint, "--fingerprint", parse_fingerprint_hex(&value)?)?;
             }
-            "--key-file-path" | "-kf" | "--dek-stdin" | "--dek-file" | "--force" | "-f" | "--group" | "-g" => {
+            "--key-file-path" | "-kf" | "--dek-stdin" | "--dek-file" | "--dek-envelope-stdin" | "--dek-envelope-file" | "--force"
+            | "-f" | "--group" | "-g" => {
                 return Err(format!("{arg} is not valid for `retire`; it belongs to `wrap`"))
             }
             other => return Err(format!("unrecognized argument for `retire`: {other}")),
@@ -506,9 +694,16 @@ fn parse_wrap(args: &mut impl Iterator<Item = String>) -> Result<ParseOutcome, S
     // Rejects a second DEK source rather than letting the last one win:
     // silently ignoring one of two explicitly-requested inputs is exactly
     // the kind of ambiguity that leads to wrapping the wrong key.
+    // Exactly one of the four, the two envelope sources included: with two
+    // plaintext flags the message is the one it has always been.
     fn set_source(slot: &mut Option<DekSource>, source: DekSource) -> Result<(), String> {
-        if slot.is_some() {
-            return Err("give exactly one of --dek-stdin or --dek-file".to_string());
+        let is_envelope = |s: &DekSource| matches!(s, DekSource::EnvelopeStdin | DekSource::EnvelopeFile(_));
+        match slot {
+            Some(first) if is_envelope(first) || is_envelope(&source) => {
+                return Err("give exactly one of --dek-stdin, --dek-file, --dek-envelope-stdin or --dek-envelope-file".to_string())
+            }
+            Some(_) => return Err("give exactly one of --dek-stdin or --dek-file".to_string()),
+            None => {}
         }
         *slot = Some(source);
         Ok(())
@@ -522,6 +717,11 @@ fn parse_wrap(args: &mut impl Iterator<Item = String>) -> Result<ParseOutcome, S
                     return Err("give --force at most once".to_string());
                 }
                 force = true;
+            }
+            "--dek-envelope-stdin" => set_source(&mut dek_source, DekSource::EnvelopeStdin)?,
+            "--dek-envelope-file" => {
+                let value = take_value(&arg, "--dek-envelope-file", args)?;
+                set_source(&mut dek_source, DekSource::EnvelopeFile(value))?;
             }
             "--service-name" | "-sn" => set_once(&mut service_name, "--service-name", take_service_name(&arg, args)?)?,
             "--key-file-path" | "-kf" => {
@@ -547,7 +747,10 @@ fn parse_wrap(args: &mut impl Iterator<Item = String>) -> Result<ParseOutcome, S
 
     let key_file_path = key_file_path.ok_or("wrap: missing required --key-file-path|-kf")?;
     let service_name = service_name.ok_or("wrap: missing required --service-name|-sn")?;
-    let dek_source = dek_source.ok_or("wrap: missing required --dek-stdin or --dek-file <path>")?;
+    let dek_source = dek_source.ok_or(
+        "wrap: missing required --dek-stdin or --dek-file <path> (or, for a DEK delivered in an envelope, \
+         --dek-envelope-stdin or --dek-envelope-file <path>)",
+    )?;
 
     Ok(ParseOutcome::Run(Command::Wrap {
         key_file_path,
@@ -635,6 +838,122 @@ fn parse_protect(args: &mut impl Iterator<Item = String>) -> Result<ParseOutcome
         }
     };
     Ok(ParseOutcome::Run(Command::Protect { service_name, secret_name, source, base64, output, expected_fingerprint }))
+}
+
+fn parse_decrypt(args: &mut impl Iterator<Item = String>) -> Result<ParseOutcome, String> {
+    let mut key_file_path: Option<String> = None;
+    let mut service_name: Option<String> = None;
+    let mut secret_name: Option<String> = None;
+    let mut algorithm: Option<c_int> = None;
+    let mut value: Option<ValueSource> = None;
+    let mut purpose: Option<String> = None;
+    let mut aad_hex: Option<Vec<u8>> = None;
+    let mut output: Option<OutputMode> = None;
+
+    fn set_value(slot: &mut Option<ValueSource>, source: ValueSource) -> Result<(), String> {
+        if slot.is_some() {
+            return Err("give exactly one of --value, --value-stdin or --value-file".to_string());
+        }
+        *slot = Some(source);
+        Ok(())
+    }
+    fn set_output(slot: &mut Option<OutputMode>, mode: OutputMode) -> Result<(), String> {
+        if slot.is_some() {
+            return Err("give at most one of --raw or --base64".to_string());
+        }
+        *slot = Some(mode);
+        Ok(())
+    }
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--help" | "-h" => return Ok(ParseOutcome::Help),
+            "--service-name" | "-sn" => set_once(&mut service_name, "--service-name", take_service_name(&arg, args)?)?,
+            "--key-file-path" | "-kf" => {
+                let v = take_value(&arg, "--key-file-path", args)?;
+                set_once(&mut key_file_path, "--key-file-path", v)?;
+            }
+            "--secret-name" | "-sid" => {
+                let v = take_value(&arg, "--secret-name", args)?;
+                set_once(&mut secret_name, "--secret-name", v)?;
+            }
+            "--algorithm" | "-alg" => {
+                let v = take_value(&arg, "--algorithm", args)?;
+                let alg = match v.as_str() {
+                    "aesgcm256" => 1,
+                    "chachapoly" => 2,
+                    other => return Err(format!("--algorithm must be aesgcm256 or chachapoly, not {other:?}")),
+                };
+                set_once(&mut algorithm, "--algorithm", alg)?;
+            }
+            "--value" | "-v" => {
+                let v = take_value(&arg, "--value", args)?;
+                set_value(&mut value, ValueSource::Arg(v))?;
+            }
+            "--value-stdin" => set_value(&mut value, ValueSource::Stdin)?,
+            "--value-file" => {
+                let v = take_value(&arg, "--value-file", args)?;
+                set_value(&mut value, ValueSource::File(v))?;
+            }
+            "--purpose" => {
+                let v = take_value(&arg, "--purpose", args)?;
+                if !matches!(v.as_str(), "configuration" | "cache" | "none") {
+                    return Err(format!("--purpose must be configuration, cache or none, not {v:?}"));
+                }
+                set_once(&mut purpose, "--purpose", v)?;
+            }
+            "--aad-hex" => {
+                // May be empty (--aad-hex ""), unlike other values.
+                let v = args.next().ok_or("--aad-hex requires a value (\"\" for none)")?;
+                if v.starts_with('-') {
+                    return Err(format!("--aad-hex requires a value, but the next argument is {v:?}"));
+                }
+                set_once(&mut aad_hex, "--aad-hex", parse_hex(&v).ok_or("--aad-hex must be an even number of hex digits")?)?;
+            }
+            "--raw" => set_output(&mut output, OutputMode::Raw)?,
+            "--base64" => set_output(&mut output, OutputMode::Base64)?,
+            "--dek-stdin" | "--dek-file" | "--secret-stdin" | "--secret-file" | "--stdout" | "--force" | "-f" | "--group" | "-g"
+            | "--fingerprint" | "-fp" => return Err(format!("{arg} is not valid for `decrypt`")),
+            other => return Err(format!("unrecognized argument for `decrypt`: {other}")),
+        }
+    }
+
+    let key_file_path = key_file_path.ok_or("decrypt: missing required --key-file-path|-kf")?;
+    let service_name = service_name.ok_or("decrypt: missing required --service-name|-sn")?;
+    let algorithm = algorithm.ok_or("decrypt: missing required --algorithm|-alg <aesgcm256|chachapoly>")?;
+    let value = value.ok_or("decrypt: missing required --value, --value-stdin or --value-file <path>")?;
+    let aad = match (aad_hex, purpose.as_deref(), secret_name) {
+        (Some(_), Some(_), _) | (Some(_), _, Some(_)) => {
+            return Err("decrypt: --aad-hex can't be combined with --secret-name or --purpose".to_string())
+        }
+        (Some(hex), None, None) => DecryptAad::Hex(hex),
+        (None, Some("none"), Some(_)) => return Err("decrypt: --purpose none takes no --secret-name".to_string()),
+        (None, Some("none"), None) => DecryptAad::Empty,
+        (None, _, None) => {
+            return Err("decrypt: missing required --secret-name|-sid (or --purpose none, or --aad-hex)".to_string())
+        }
+        (None, p, Some(secret_name)) => DecryptAad::Purpose {
+            prefix: if p == Some("cache") { "HkdfGuard.Cache:" } else { "HkdfGuard.EncryptedConfiguration:" },
+            secret_name,
+        },
+    };
+    Ok(ParseOutcome::Run(Command::Decrypt(DecryptArgs {
+        key_file_path,
+        service_name,
+        algorithm,
+        value,
+        aad,
+        output: output.unwrap_or(OutputMode::Text),
+    })))
+}
+
+// Even-length hex, either case, or None.
+fn parse_hex(text: &str) -> Option<Vec<u8>> {
+    // Digits only: from_str_radix would also take a sign ("+1").
+    if !text.len().is_multiple_of(2) || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    (0..text.len()).step_by(2).map(|i| text.get(i..i + 2).and_then(|b| u8::from_str_radix(b, 16).ok())).collect()
 }
 
 // Reads at most `MAX_DEK_INPUT_LEN` bytes from `src` into a single
@@ -862,6 +1181,9 @@ fn load_dek<'a>(source: &DekSource, scratch: &'a mut DekScratch) -> Result<&'a [
             read_bounded(&mut *fd0, "the DEK on stdin", &mut scratch.text)?
         }
         DekSource::File(path) => read_dek_file(path, &mut scratch.text)?,
+        DekSource::EnvelopeStdin | DekSource::EnvelopeFile(_) => {
+            return Err("an envelope is opened by the library, never decoded as a DEK".to_string())
+        }
     };
     let dek = decode_dek(&scratch.text[..len], &mut scratch.decoded);
     scratch.text.zeroize(); // the base64 text has served its only purpose; don't wait for scope exit
@@ -931,6 +1253,7 @@ fn load_secret<'a>(source: &DekSource, base64: bool, scratch: &'a mut SecretScra
             read_bounded_into(&mut *fd0, "the secret on stdin", &mut scratch.text, &expected)?
         }
         DekSource::File(path) => read_private_input_file("--secret-file", "the secret", path, &mut scratch.text, &expected)?,
+        DekSource::EnvelopeStdin | DekSource::EnvelopeFile(_) => return Err("a secret is never read from an envelope".to_string()),
     };
     let secret = decode_secret(&scratch.text[..len], base64, &mut scratch.decoded);
     scratch.text.zeroize();
@@ -1025,6 +1348,42 @@ fn describe_status(code: c_int) -> String {
             "the key file, or a directory in its path, is owned by someone the security model doesn't trust, or \
              writable by someone else (sticky /tmp-style directories included)"
                 .to_string()
+        }
+        status::SESSION_SUSPENDED => {
+            "the key file's session is suspended: its DEK could not be revealed again from the key file and KEK \
+             (see the audit log); retry later"
+                .to_string()
+        }
+        status::SESSION_LIMIT_REACHED => "this process already holds the policy's maximum number of key files".to_string(),
+        status::ENCRYPTION_LIMIT_REACHED => "this key has reached its encryption limit in this process; rotate the DEK".to_string(),
+        status::ALGORITHM_UNSUPPORTED => "the algorithm is not one this library supports".to_string(),
+        status::CIPHERTEXT_MALFORMED => VALUE_MALFORMED.to_string(),
+        status::CIPHERTEXT_AUTH_FAILED => {
+            "the value failed authentication: wrong key file, service, secret name, purpose or algorithm, or the value \
+             was altered"
+                .to_string()
+        }
+        status::MEMORY_PROTECTION_FAILED => {
+            "the session's key memory could not be locked or isolated as the policy requires (raise RLIMIT_MEMLOCK, \
+             or see session.require_locked_memory)"
+                .to_string()
+        }
+        status::DELIVERY_UNSUPPORTED => "this build of hkdfguard has no envelope delivery".to_string(),
+        status::DELIVERY_KEY_NOT_FOUND => "the service has no such delivery key on this host".to_string(),
+        status::ENVELOPE_MALFORMED => "not a delivery envelope this version understands".to_string(),
+        status::ENVELOPE_WRONG_SERVICE => "the envelope was sealed for another service".to_string(),
+        status::ENVELOPE_WRONG_DELIVERY_KEY => {
+            "the envelope was sealed to a key that is not this service's current or previous delivery key".to_string()
+        }
+        status::ENVELOPE_SIGNER_UNTRUSTED => "the envelope's signer is not pinned for this service in the policy".to_string(),
+        status::ENVELOPE_SIGNATURE_INVALID => "the envelope's signature does not verify".to_string(),
+        status::ENVELOPE_EXPIRED => {
+            "the envelope has expired, is not yet valid, or lives longer than the policy allows".to_string()
+        }
+        status::ENVELOPE_REPLAYED => "the envelope was accepted before, or is older than one that was".to_string(),
+        status::ENVELOPE_AUTH_FAILED => "the envelope's DEK failed authentication after decapsulation".to_string(),
+        status::SIGNED_DELIVERY_REQUIRED => {
+            "the policy requires this service's DEK to be delivered in a signed envelope".to_string()
         }
         status::LINUX_GROUP_INVALID => format!(
             "a deployer group can't be used: one listed in the policy's deployer_groups (or {DEPLOYERS_GROUP}) \
@@ -1567,12 +1926,42 @@ fn run_provision(mut service_name: String) -> Result<(), String> {
 // place of `println!`, which panics -- exit status 101 and a Rust panic
 // message -- when the write fails: a reader that closed its end of the
 // pipe, a full disk behind a redirect.
+//
+// Through `write_fd1`, not `std::io::stdout()`: std reports a write to a
+// descriptor that isn't open for writing (EBADF) as a success, and the
+// command would then say it had printed what went nowhere.
 fn write_stdout(text: &str) -> std::io::Result<()> {
-    use std::io::Write;
-    let mut out = std::io::stdout().lock();
-    out.write_all(text.as_bytes())?;
-    out.write_all(b"\n")?;
-    out.flush()
+    let mut line = Vec::with_capacity(text.len() + 1);
+    line.extend_from_slice(text.as_bytes());
+    line.push(b'\n');
+    write_fd1(&line)
+}
+
+// Writes all of `bytes` to file descriptor 1 with write(2) itself. Two
+// things `std::io::stdout()` does are unwanted here: it turns EBADF -- a
+// standard output that is closed, or open only for reading -- into
+// success, so a command would exit 0 having delivered nothing; and it
+// copies what it is given into a buffer of its own that is never wiped,
+// which for `decrypt` is the plaintext.
+fn write_fd1(bytes: &[u8]) -> std::io::Result<()> {
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        // SAFETY: `rest` is readable for `rest.len()` bytes; write(2) reads
+        // at most that many and keeps nothing.
+        let n = unsafe { libc::write(libc::STDOUT_FILENO, rest.as_ptr().cast(), rest.len()) };
+        if n < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e);
+        }
+        if n == 0 {
+            return Err(std::io::ErrorKind::WriteZero.into());
+        }
+        rest = &rest[n as usize..];
+    }
+    Ok(())
 }
 
 // Prints what a command did, once it has done it. If standard output
@@ -1751,6 +2140,18 @@ fn run_wrap(
     group: Option<String>,
     expected_fingerprint: Option<[u8; FINGERPRINT_LEN]>,
 ) -> Result<(), String> {
+    if matches!(dek_source, DekSource::EnvelopeStdin | DekSource::EnvelopeFile(_)) {
+        return run_wrap_envelope(key_file_path, service_name, dek_source, force, group, expected_fingerprint);
+    }
+    // A plaintext DEK, for a service the policy opted into envelopes only
+    // (delivery.require_signed_delivery): refused from the flags and the
+    // policy alone, before the DEK is read, any provider reached, or the
+    // key file or its folder looked at. For every other service -- and for
+    // a service name or policy the checks below will refuse anyway -- this
+    // decides nothing, and wrap goes on exactly as it always has.
+    if let Some(refusal) = admin::refuse_plaintext_delivery(&service_name) {
+        return Err(format!("{} ({})", refusal.message, status_name(refusal.status)));
+    }
     let target = prepare_key_file_target(key_file_path, force, group)?;
     let service_c = prepare_service(&mut service_name)?;
 
@@ -2160,7 +2561,877 @@ fn run(command: Command) -> Result<(), String> {
             output,
             expected_fingerprint,
         } => run_protect(service_name, secret_name, source, base64, output, expected_fingerprint),
+        Command::Decrypt(args) => run_decrypt(args),
+        Command::DeliveryKeyCreate { service_name, public_key_out } => run_delivery_key_create(service_name, public_key_out),
+        Command::DeliveryKeyRotate { service_name, public_key_out } => run_delivery_key_rotate(service_name, public_key_out),
+        Command::DeliveryKeyRetire { service_name, fingerprint } => run_delivery_key_retire(service_name, fingerprint),
+        Command::DeliveryKeyShow { service_name, previous, public_key_out } => run_delivery_key_show(service_name, previous, public_key_out),
+        Command::DeliverySignerFingerprint { public_key, service_name } => run_delivery_signer_fingerprint(public_key, service_name),
+        Command::SignerKeyCreate { private_key_out, public_key_out } => run_signer_key_create(private_key_out, public_key_out),
+        Command::SealDek(args) => run_seal_dek(*args),
+        Command::AttachSignature { envelope, signature, out } => run_attach_signature(envelope, signature, out),
     }
+}
+
+// ---------------------------------------------------------------------
+// Envelope delivery (docs/specs/dek-delivery-v1.md §8).
+// ---------------------------------------------------------------------
+
+// Every flag some command of this tool takes, for the "not valid for
+// this command" message a parser gives another command's flag.
+const KNOWN_FLAGS: &[&str] = &[
+    "--service-name", "-sn", "--key-file-path", "-kf", "--dek-stdin", "--dek-file", "--dek-envelope-stdin",
+    "--dek-envelope-file", "--force", "-f", "--group", "-g", "--fingerprint", "-fp", "--secret-name", "-sid",
+    "--secret-stdin", "--secret-file", "--base64", "--stdout", "--algorithm", "-alg", "--value", "-v", "--value-stdin",
+    "--value-file", "--purpose", "--aad-hex", "--raw", "--public-key-out", "--private-key-out", "--public-key", "--to",
+    "--to-fingerprint", "--expires-in", "--out", "--sign-key", "--unsigned", "--signer-public-key", "--message-out",
+    "--mu-out", "--envelope", "--signature", "--previous",
+];
+
+// The error for an argument `command` doesn't take: another command's flag
+// is named as such, anything else is unrecognized.
+fn foreign_argument(command: &str, arg: &str) -> String {
+    if KNOWN_FLAGS.contains(&arg) {
+        format!("{arg} is not valid for `{command}`")
+    } else {
+        format!("unrecognized argument for `{command}`: {arg}")
+    }
+}
+
+// A flag that takes no value, given at most once.
+fn set_switch(flag: &mut bool, name: &str) -> Result<(), String> {
+    if *flag {
+        return Err(format!("give {name} at most once"));
+    }
+    *flag = true;
+    Ok(())
+}
+
+// A flag's path value, stored at most once.
+fn take_path(slot: &mut Option<String>, arg: &str, long_name: &str, args: &mut impl Iterator<Item = String>) -> Result<(), String> {
+    let value = take_value(arg, long_name, args)?;
+    set_once(slot, long_name, value)
+}
+
+// The action word after a two-word command (`delivery-key create`).
+fn take_action(command: &str, actions: &str, args: &mut impl Iterator<Item = String>) -> Result<Option<String>, String> {
+    match args.next() {
+        None => Err(format!("{command}: missing action: expected {actions}")),
+        Some(a) if a == "--help" || a == "-h" => Ok(None),
+        Some(a) => Ok(Some(a)),
+    }
+}
+
+fn parse_delivery_key(args: &mut impl Iterator<Item = String>) -> Result<ParseOutcome, String> {
+    const ACTIONS: &str = "`create`, `rotate`, `retire` or `show`";
+    let Some(action) = take_action("delivery-key", ACTIONS, args)? else {
+        return Ok(ParseOutcome::Help);
+    };
+    if !matches!(action.as_str(), "create" | "rotate" | "retire" | "show") {
+        return Err(format!("unknown action {action:?} for `delivery-key`: expected {ACTIONS}"));
+    }
+    let command = format!("delivery-key {action}");
+    let retire = action == "retire";
+    let show = action == "show";
+    let mut service_name: Option<String> = None;
+    let mut public_key_out: Option<String> = None;
+    let mut fingerprint: Option<[u8; FINGERPRINT_LEN]> = None;
+    let (mut to_stdout, mut previous) = (false, false);
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--help" | "-h" => return Ok(ParseOutcome::Help),
+            "--service-name" | "-sn" => set_once(&mut service_name, "--service-name", take_service_name(&arg, args)?)?,
+            "--public-key-out" if !retire => take_path(&mut public_key_out, &arg, "--public-key-out", args)?,
+            "--stdout" if show => set_switch(&mut to_stdout, "--stdout")?,
+            "--previous" if show => set_switch(&mut previous, "--previous")?,
+            "--fingerprint" | "-fp" if retire => {
+                let value = take_value(&arg, "--fingerprint", args)?;
+                set_once(&mut fingerprint, "--fingerprint", parse_fingerprint_hex(&value)?)?;
+            }
+            other => return Err(foreign_argument(&command, other)),
+        }
+    }
+
+    let service_name = service_name.ok_or_else(|| format!("{command}: missing required --service-name|-sn"))?;
+    Ok(ParseOutcome::Run(match action.as_str() {
+        "retire" => Command::DeliveryKeyRetire {
+            service_name,
+            fingerprint: fingerprint.ok_or(
+                "delivery-key retire: missing required --fingerprint|-fp (the previous delivery key's fingerprint, as \
+                 rotate printed it)",
+            )?,
+        },
+        // Exactly one place for the key to go, always explicit.
+        "show" => match (public_key_out, to_stdout) {
+            (Some(_), true) => return Err("delivery-key show: give exactly one of --public-key-out or --stdout".to_string()),
+            (None, false) => return Err("delivery-key show: missing required --public-key-out <path> or --stdout".to_string()),
+            (public_key_out, _) => Command::DeliveryKeyShow { service_name, previous, public_key_out },
+        },
+        action => {
+            let public_key_out = public_key_out.ok_or_else(|| format!("{command}: missing required --public-key-out <path>"))?;
+            if action == "create" {
+                Command::DeliveryKeyCreate { service_name, public_key_out }
+            } else {
+                Command::DeliveryKeyRotate { service_name, public_key_out }
+            }
+        }
+    }))
+}
+
+fn parse_delivery_signer(args: &mut impl Iterator<Item = String>) -> Result<ParseOutcome, String> {
+    let Some(action) = take_action("delivery-signer", "`fingerprint`", args)? else {
+        return Ok(ParseOutcome::Help);
+    };
+    if action != "fingerprint" {
+        return Err(format!("unknown action {action:?} for `delivery-signer`: expected `fingerprint`"));
+    }
+    let mut public_key: Option<String> = None;
+    let mut service_name: Option<String> = None;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--help" | "-h" => return Ok(ParseOutcome::Help),
+            "--public-key" => take_path(&mut public_key, &arg, "--public-key", args)?,
+            "--service-name" | "-sn" => set_once(&mut service_name, "--service-name", take_service_name(&arg, args)?)?,
+            other => return Err(foreign_argument("delivery-signer fingerprint", other)),
+        }
+    }
+    let public_key = public_key.ok_or("delivery-signer fingerprint: missing required --public-key <path>")?;
+    Ok(ParseOutcome::Run(Command::DeliverySignerFingerprint { public_key, service_name }))
+}
+
+fn parse_signer_key(args: &mut impl Iterator<Item = String>) -> Result<ParseOutcome, String> {
+    let Some(action) = take_action("signer-key", "`create`", args)? else {
+        return Ok(ParseOutcome::Help);
+    };
+    if action != "create" {
+        return Err(format!("unknown action {action:?} for `signer-key`: expected `create`"));
+    }
+    let mut private_key_out: Option<String> = None;
+    let mut public_key_out: Option<String> = None;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--help" | "-h" => return Ok(ParseOutcome::Help),
+            "--private-key-out" => take_path(&mut private_key_out, &arg, "--private-key-out", args)?,
+            "--public-key-out" => take_path(&mut public_key_out, &arg, "--public-key-out", args)?,
+            other => return Err(foreign_argument("signer-key create", other)),
+        }
+    }
+    let private_key_out = private_key_out.ok_or("signer-key create: missing required --private-key-out <path>")?;
+    let public_key_out = public_key_out.ok_or("signer-key create: missing required --public-key-out <path>")?;
+    Ok(ParseOutcome::Run(Command::SignerKeyCreate { private_key_out, public_key_out }))
+}
+
+// `--expires-in`: digits, then an optional `s`, `m` or `h` (seconds when
+// absent), from 60 seconds to 24 hours.
+fn parse_lifetime(text: &str) -> Result<u64, String> {
+    let malformed =
+        || format!("--expires-in {text:?} is not a duration: digits, then an optional s, m or h (seconds when absent), e.g. 900, 15m, 1h");
+    let (digits, unit) = match text.as_bytes().last() {
+        Some(b's') => (&text[..text.len() - 1], 1),
+        Some(b'm') => (&text[..text.len() - 1], 60),
+        Some(b'h') => (&text[..text.len() - 1], 3600),
+        _ => (text, 1),
+    };
+    if digits.is_empty() || digits.len() > 9 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(malformed());
+    }
+    let seconds = digits.parse::<u64>().map_err(|_| malformed())? * unit;
+    if !(admin::MIN_LIFETIME_SECONDS..=admin::MAX_LIFETIME_SECONDS).contains(&seconds) {
+        return Err(format!(
+            "--expires-in {text} is {seconds} seconds; an envelope's lifetime is from {} seconds to 24 hours",
+            admin::MIN_LIFETIME_SECONDS
+        ));
+    }
+    Ok(seconds)
+}
+
+fn parse_seal_dek(args: &mut impl Iterator<Item = String>) -> Result<ParseOutcome, String> {
+    let mut service_name: Option<String> = None;
+    let mut to: Option<String> = None;
+    let mut to_fingerprint: Option<[u8; FINGERPRINT_LEN]> = None;
+    let mut lifetime_seconds: Option<u64> = None;
+    let mut dek_source: Option<DekSource> = None;
+    let mut out: Option<String> = None;
+    let mut sign_key: Option<String> = None;
+    let mut unsigned = false;
+    let mut signer_public_key: Option<String> = None;
+    let mut message_out: Option<String> = None;
+    let mut mu_out: Option<String> = None;
+
+    fn set_source(slot: &mut Option<DekSource>, source: DekSource) -> Result<(), String> {
+        if slot.is_some() {
+            return Err("give exactly one of --dek-stdin or --dek-file".to_string());
+        }
+        *slot = Some(source);
+        Ok(())
+    }
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--help" | "-h" => return Ok(ParseOutcome::Help),
+            "--service-name" | "-sn" => set_once(&mut service_name, "--service-name", take_service_name(&arg, args)?)?,
+            "--to" => take_path(&mut to, &arg, "--to", args)?,
+            "--to-fingerprint" => {
+                let value = take_value(&arg, "--to-fingerprint", args)?;
+                let fingerprint = parse_fingerprint_hex(&value).map_err(|e| e.replace("--fingerprint", "--to-fingerprint"))?;
+                set_once(&mut to_fingerprint, "--to-fingerprint", fingerprint)?;
+            }
+            "--expires-in" => {
+                let value = take_value(&arg, "--expires-in", args)?;
+                set_once(&mut lifetime_seconds, "--expires-in", parse_lifetime(&value)?)?;
+            }
+            "--dek-stdin" => set_source(&mut dek_source, DekSource::Stdin)?,
+            "--dek-file" => {
+                let value = take_value(&arg, "--dek-file", args)?;
+                set_source(&mut dek_source, DekSource::File(value))?;
+            }
+            "--out" => take_path(&mut out, &arg, "--out", args)?,
+            "--sign-key" => take_path(&mut sign_key, &arg, "--sign-key", args)?,
+            "--unsigned" => set_switch(&mut unsigned, "--unsigned")?,
+            "--signer-public-key" => take_path(&mut signer_public_key, &arg, "--signer-public-key", args)?,
+            "--message-out" => take_path(&mut message_out, &arg, "--message-out", args)?,
+            "--mu-out" => take_path(&mut mu_out, &arg, "--mu-out", args)?,
+            other => return Err(foreign_argument("seal-dek", other)),
+        }
+    }
+
+    let service_name = service_name.ok_or("seal-dek: missing required --service-name|-sn")?;
+    let to = to.ok_or("seal-dek: missing required --to <encapsulation-key-file>")?;
+    let to_fingerprint = to_fingerprint.ok_or(
+        "seal-dek: missing required --to-fingerprint (the 64-hex-character fingerprint delivery-key create printed for \
+         the host's key)",
+    )?;
+    let lifetime_seconds = lifetime_seconds.ok_or("seal-dek: missing required --expires-in <duration>")?;
+    let dek_source = dek_source.ok_or("seal-dek: missing required --dek-stdin or --dek-file <path>")?;
+    let out = out.ok_or("seal-dek: missing required --out <path>")?;
+    let signing = match (sign_key, unsigned) {
+        (Some(_), true) => return Err("seal-dek: give exactly one of --sign-key or --unsigned".to_string()),
+        (None, false) => {
+            return Err("seal-dek: missing required --sign-key <signing-key-file>, or --unsigned for a signer outside this \
+                        tool"
+                .to_string())
+        }
+        (Some(key), false) => {
+            for (given, flag) in [(&signer_public_key, "--signer-public-key"), (&message_out, "--message-out"), (&mu_out, "--mu-out")] {
+                if given.is_some() {
+                    return Err(format!("seal-dek: {flag} goes with --unsigned, not with --sign-key"));
+                }
+            }
+            SealSigning::Key(key)
+        }
+        (None, true) => SealSigning::External {
+            signer_public_key: signer_public_key.ok_or("seal-dek: --unsigned requires --signer-public-key <path>")?,
+            message_out: message_out.ok_or("seal-dek: --unsigned requires --message-out <path>")?,
+            mu_out: mu_out.ok_or("seal-dek: --unsigned requires --mu-out <path>")?,
+        },
+    };
+    Ok(ParseOutcome::Run(Command::SealDek(Box::new(SealDekArgs {
+        service_name,
+        to,
+        to_fingerprint,
+        lifetime_seconds,
+        dek_source,
+        out,
+        signing,
+    }))))
+}
+
+fn parse_attach_signature(args: &mut impl Iterator<Item = String>) -> Result<ParseOutcome, String> {
+    let mut envelope: Option<String> = None;
+    let mut signature: Option<String> = None;
+    let mut out: Option<String> = None;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--help" | "-h" => return Ok(ParseOutcome::Help),
+            "--envelope" => take_path(&mut envelope, &arg, "--envelope", args)?,
+            "--signature" => take_path(&mut signature, &arg, "--signature", args)?,
+            "--out" => take_path(&mut out, &arg, "--out", args)?,
+            other => return Err(foreign_argument("attach-signature", other)),
+        }
+    }
+    let envelope = envelope.ok_or("attach-signature: missing required --envelope <unsigned-envelope-file>")?;
+    let signature = signature.ok_or("attach-signature: missing required --signature <path>")?;
+    let out = out.ok_or("attach-signature: missing required --out <path>")?;
+    Ok(ParseOutcome::Run(Command::AttachSignature { envelope, signature, out }))
+}
+
+// A library refusal, for the operator: its own sentence, then the reason
+// code by name and what that code means.
+fn describe_admin_error(e: &admin::AdminError) -> String {
+    format!("{} ({}: {})", e.message, status_name(e.status), describe_status(e.status))
+}
+
+// Reads a file that holds nothing secret -- an envelope, a public key, a
+// signature -- of at most `max_len` bytes. Opened without following a
+// symlink at the final component, and it must be a regular file. Its
+// owner and mode are not checked: what it holds is public or ciphertext,
+// and a signature or a pinned fingerprint is what authenticates it.
+fn read_public_file(flag: &str, path: &str, max_len: usize) -> Result<Vec<u8>, String> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY) // a FIFO must fail the regular-file check below, not block the open
+        .open(path)
+        .map_err(|e| {
+            if e.raw_os_error() == Some(libc::ELOOP) {
+                format!("{flag} {path} is a symlink; refusing to follow it")
+            } else {
+                format!("failed to open {flag} {path}: {e}")
+            }
+        })?;
+    let meta = file.metadata().map_err(|e| format!("failed to stat {flag} {path}: {e}"))?;
+    if !meta.file_type().is_file() {
+        return Err(format!("{flag} {path} is not a regular file"));
+    }
+    let mut bytes = Vec::with_capacity(max_len + 1);
+    file.take(max_len as u64 + 1).read_to_end(&mut bytes).map_err(|e| format!("failed to read {flag} {path}: {e}"))?;
+    if bytes.len() > max_len {
+        return Err(format!("{flag} {path} is longer than {max_len} bytes"));
+    }
+    Ok(bytes)
+}
+
+// The envelope `wrap` was pointed at: raw bytes, at most one more than the
+// largest envelope (so one that is too long is seen to be), never base64,
+// and no trailing newline stripped. Standard input may be a pipe or a
+// file, never a terminal.
+fn read_envelope(source: &DekSource) -> Result<Vec<u8>, String> {
+    match source {
+        DekSource::EnvelopeFile(path) => read_public_file("--dek-envelope-file", path, admin::MAX_ENVELOPE_LEN + 1),
+        _ => {
+            // SAFETY: isatty takes a descriptor number and only inspects it.
+            if unsafe { libc::isatty(libc::STDIN_FILENO) } == 1 {
+                return Err("refusing to read the envelope from an interactive terminal: it is binary; pipe it in, or use \
+                            --dek-envelope-file <path>"
+                    .to_string());
+            }
+            // SAFETY: as in `load_dek`: descriptor 0 is open for the
+            // process's lifetime, and ManuallyDrop never closes it.
+            let fd0 = std::mem::ManuallyDrop::new(unsafe { File::from_raw_fd(libc::STDIN_FILENO) });
+            let mut bytes = Vec::with_capacity(admin::MAX_ENVELOPE_LEN + 2);
+            (&*fd0)
+                .take(admin::MAX_ENVELOPE_LEN as u64 + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|e| format!("failed to read the envelope on stdin: {e}"))?;
+            Ok(bytes)
+        }
+    }
+}
+
+// Whether `path` could be created now: nothing has the name. For failing
+// before any work is done; the `create_new` open is the guarantee.
+fn require_free_output(flag: &str, path: &str) -> Result<(), String> {
+    if path_is_taken(Path::new(path)) {
+        return Err(format!("{flag} {path} already exists; this command never replaces a file"));
+    }
+    Ok(())
+}
+
+// Creates `path` with exactly `mode` and writes `bytes` to it. Never
+// replaces a file, and never writes through a symlink. A file that could
+// not be written in full is removed.
+fn write_new_file(flag: &str, path: &str, bytes: &[u8], mode: u32) -> Result<(), String> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true) // O_EXCL: never through an existing file or symlink
+        .mode(mode)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                format!("{flag} {path} already exists; this command never replaces a file")
+            } else {
+                format!("failed to create {flag} {path}: {e}")
+            }
+        })?;
+    // Exactly `mode`, whatever the umask or a default ACL on the folder gave it.
+    let written = file
+        .set_permissions(fs::Permissions::from_mode(mode))
+        .and_then(|()| file.write_all(bytes))
+        .and_then(|()| file.sync_all());
+    if let Err(e) = written {
+        remove_created_file(Path::new(path), &file);
+        return Err(format!("failed to write {flag} {path}: {e}"));
+    }
+    Ok(())
+}
+
+// What `delivery-key create` and `rotate` print and write: the public key
+// to --public-key-out, its fingerprint on standard output.
+fn publish_delivery_key(key: &admin::DeliveryKey, public_key_out: &str, done: &str) -> Result<(), String> {
+    write_new_file("--public-key-out", public_key_out, &key.encapsulation_key[..], 0o644).map_err(|e| {
+        format!(
+            "{done}, but its public key was not written: {e}. Read it again with `{PROGRAM_NAME} delivery-key create \
+             --public-key-out <path>`. Its fingerprint is {}",
+            hex(&key.id)
+        )
+    })?;
+    report(done, &hex(&key.id))
+}
+
+fn run_delivery_key_create(mut service_name: String, public_key_out: String) -> Result<(), String> {
+    prepare_service(&mut service_name)?;
+    require_free_output("--public-key-out", &public_key_out)?;
+    let key = admin::create_delivery_key(&service_name).map_err(|e| {
+        if e.status == status::KEK_NOT_FOUND {
+            format!(
+                "no KEK is provisioned for service \"{service_name}\", and a delivery key is sealed under it; run \
+                 `{PROGRAM_NAME} provision --service-name {service_name}` first (KEK_NOT_FOUND)"
+            )
+        } else {
+            format!("could not create a delivery key for service \"{service_name}\": {}", describe_admin_error(&e))
+        }
+    })?;
+    eprintln!(
+        "{} for service \"{service_name}\"; its public key is in {public_key_out}. Pin the fingerprint printed below in \
+         the pipeline, sent by another channel than the file",
+        if key.created { "delivery key created" } else { "delivery key already exists" }
+    );
+    publish_delivery_key(&key, &public_key_out, "the delivery key exists")
+}
+
+fn run_delivery_key_rotate(mut service_name: String, public_key_out: String) -> Result<(), String> {
+    prepare_service(&mut service_name)?;
+    require_free_output("--public-key-out", &public_key_out)?;
+    let (key, previous) = admin::rotate_delivery_key(&service_name)
+        .map_err(|e| format!("could not rotate the delivery key for service \"{service_name}\": {}", describe_admin_error(&e)))?;
+    eprintln!(
+        "delivery key rotated for service \"{service_name}\"; the new public key is in {public_key_out}.\n\
+         previous key: {} -- envelopes sealed to it are still accepted. Once the pipeline seals to the new key, remove \
+         it with:\n  {PROGRAM_NAME} delivery-key retire --service-name {service_name} --fingerprint {}",
+        hex(&previous),
+        hex(&previous)
+    );
+    publish_delivery_key(&key, &public_key_out, "the delivery key was rotated")
+}
+
+fn run_delivery_key_retire(mut service_name: String, fingerprint: [u8; FINGERPRINT_LEN]) -> Result<(), String> {
+    prepare_service(&mut service_name)?;
+    admin::retire_delivery_key(&service_name, &fingerprint).map_err(|e| {
+        format!("could not retire a delivery key for service \"{service_name}\": {}", describe_admin_error(&e))
+    })?;
+    report(
+        "the previous delivery key was retired",
+        &format!(
+            "retired previous delivery key {} for service \"{service_name}\"; envelopes sealed to it are no longer accepted",
+            hex(&fingerprint)
+        ),
+    )
+}
+
+// `delivery-key show`: reveals the delivery public key the service already
+// has -- the current one, or with --previous the one a rotation kept --
+// and changes nothing. To a file (raw, as `create` writes it, with the
+// fingerprint on standard output), or with --stdout as one line of base64
+// (the fingerprint then goes to standard error, so that standard output is
+// the key and nothing else). The key is public; what makes it trustworthy
+// to a pipeline is the fingerprint, sent by another channel.
+fn run_delivery_key_show(mut service_name: String, previous: bool, public_key_out: Option<String>) -> Result<(), String> {
+    prepare_service(&mut service_name)?;
+    if let Some(path) = &public_key_out {
+        require_free_output("--public-key-out", path)?;
+    }
+    let key = admin::show_delivery_key(&service_name, previous).map_err(|e| {
+        format!("could not read the delivery key for service \"{service_name}\": {}", describe_admin_error(&e))
+    })?;
+    let which = if previous { "previous" } else { "current" };
+    match public_key_out {
+        Some(path) => {
+            write_new_file("--public-key-out", &path, &key.encapsulation_key[..], 0o644)?;
+            eprintln!("{which} delivery key for service \"{service_name}\" written to {path}; its fingerprint is printed below");
+            report("the public key was written", &hex(&key.id))
+        }
+        None => {
+            eprintln!("{which} delivery key for service \"{service_name}\", fingerprint {}", hex(&key.id));
+            write_stdout(&Base64::encode_string(&key.encapsulation_key[..]))
+                .map_err(|e| format!("could not write the public key to standard output: {e}"))
+        }
+    }
+}
+
+fn run_delivery_signer_fingerprint(public_key: String, service_name: Option<String>) -> Result<(), String> {
+    let service_name = match service_name {
+        Some(mut name) => {
+            prepare_service(&mut name)?;
+            Some(name)
+        }
+        None => None,
+    };
+    let key = read_public_file("--public-key", &public_key, admin::SIGNER_PUBLIC_KEY_DER_LEN)?;
+    let fingerprint = admin::signer_fingerprint(&key).map_err(|e| format!("--public-key {public_key}: {}", describe_admin_error(&e)))?;
+    let text = match service_name {
+        // The line to add to the policy's [delivery.pinned_signers] table.
+        Some(service) => format!("\"{service}\" = [\"{}\"]", hex(&fingerprint)),
+        None => hex(&fingerprint),
+    };
+    write_stdout(&text).map_err(|e| format!("could not write the fingerprint to standard output: {e}"))
+}
+
+// A signing key: the 32-byte FIPS 204 seed, in one locked allocation that
+// is wiped when dropped (`Scratch`: `text` receives what is read from the
+// file, `decoded` holds the seed).
+type SignerScratch = Scratch<{ admin::SIGNER_SEED_LEN + 1 }, { admin::SIGNER_SEED_LEN }>;
+
+fn run_signer_key_create(private_key_out: String, public_key_out: String) -> Result<(), String> {
+    require_free_output("--private-key-out", &private_key_out)?;
+    require_free_output("--public-key-out", &public_key_out)?;
+    let mut scratch = SignerScratch::new();
+    let public = admin::generate_signer_key(&mut scratch.decoded)
+        .map_err(|e| format!("could not make a signer key: {}", describe_admin_error(&e)))?;
+    write_new_file("--private-key-out", &private_key_out, &scratch.decoded, 0o600)?;
+    drop(scratch); // wiped
+    if let Err(e) = write_new_file("--public-key-out", &public_key_out, &public[..], 0o644) {
+        // A signing key with no public key beside it would be pinned by nobody.
+        let _ = fs::remove_file(&private_key_out);
+        return Err(format!("{e}; the signing key was removed again"));
+    }
+    let fingerprint = admin::signer_fingerprint(&public[..]).map_err(|e| describe_admin_error(&e))?;
+    report(
+        "the signer key was created",
+        &format!(
+            "signer key created: signing key in {private_key_out} (mode 0600), public key in {public_key_out}\n\
+             fingerprint: {} -- pin it for each service it may sign for, in the host policy's [delivery.pinned_signers]\n\
+             use this key for delivery envelopes and nothing else",
+            hex(&fingerprint)
+        ),
+    )
+}
+
+fn run_seal_dek(args: SealDekArgs) -> Result<(), String> {
+    let SealDekArgs { mut service_name, to, to_fingerprint, lifetime_seconds, dek_source, out, signing } = args;
+    prepare_service(&mut service_name)?;
+    require_free_output("--out", &out)?;
+    if let SealSigning::External { message_out, mu_out, .. } = &signing {
+        require_free_output("--message-out", message_out)?;
+        require_free_output("--mu-out", mu_out)?;
+    }
+    let encapsulation_key = read_public_file("--to", &to, admin::ENCAPSULATION_KEY_LEN)?;
+
+    // The signer: a signing key read under --dek-file's rules into a locked,
+    // self-wiping buffer, or an external signer's public key.
+    let mut signer_scratch = SignerScratch::new();
+    let signer_public_key = match &signing {
+        SealSigning::Key(path) => {
+            let expected = format!("expected the {}-byte signing key that signer-key create wrote", admin::SIGNER_SEED_LEN);
+            let len = read_private_input_file("--sign-key", "the signing key", path, &mut signer_scratch.text, &expected)?;
+            if len != admin::SIGNER_SEED_LEN {
+                return Err(format!("--sign-key {path} is {len} bytes; {expected}"));
+            }
+            let (text, decoded) = (&mut signer_scratch.text, &mut signer_scratch.decoded);
+            decoded.copy_from_slice(&text[..admin::SIGNER_SEED_LEN]);
+            text.zeroize();
+            None
+        }
+        SealSigning::External { signer_public_key, .. } => {
+            Some(read_public_file("--signer-public-key", signer_public_key, admin::SIGNER_PUBLIC_KEY_DER_LEN)?)
+        }
+    };
+
+    let sealed = {
+        // The DEK, read and decoded as `wrap --dek-*` reads it, and wiped
+        // as this block ends.
+        let mut scratch = DekScratch::new();
+        let dek: &[u8; DEK_LEN] = load_dek(&dek_source, &mut scratch)?.try_into().map_err(|_| "the DEK must be 32 bytes".to_string())?;
+        admin::seal_dek(&admin::SealRequest {
+            service: &service_name,
+            encapsulation_key: &encapsulation_key,
+            encapsulation_key_fingerprint: &to_fingerprint,
+            lifetime_seconds,
+            dek,
+            signer: match &signer_public_key {
+                None => admin::SealSigner::Key(&signer_scratch.decoded),
+                Some(public) => admin::SealSigner::External(public),
+            },
+        })
+        .map_err(|e| format!("could not seal the DEK: {}", describe_admin_error(&e)))?
+    };
+    drop(signer_scratch); // wiped
+
+    write_new_file("--out", &out, &sealed.envelope, 0o600)?;
+    let summary = format!(
+        "service \"{service_name}\", envelope {}, sealed to delivery key {}, expires in {lifetime_seconds} seconds",
+        hex(&sealed.envelope_id),
+        hex(&to_fingerprint)
+    );
+    match (&signing, sealed.signing_input) {
+        (SealSigning::External { message_out, mu_out, .. }, Some((message, mu))) => {
+            write_new_file("--message-out", message_out, &message, 0o600)?;
+            write_new_file("--mu-out", mu_out, &mu, 0o600)?;
+            report(
+                "the unsigned envelope was written",
+                &format!(
+                    "unsigned envelope written to {out} ({} bytes; {summary})\n\
+                     sign {message_out} (the message), or {mu_out} (its 64-byte mu, for a signer that cannot take the \
+                     message), with ML-DSA-87, pure, and an empty context; then run {PROGRAM_NAME} attach-signature",
+                    sealed.envelope.len()
+                ),
+            )
+        }
+        _ => report(
+            "the envelope was written",
+            &format!("envelope written to {out} ({} bytes; {summary})", sealed.envelope.len()),
+        ),
+    }
+}
+
+fn run_attach_signature(envelope: String, signature: String, out: String) -> Result<(), String> {
+    require_free_output("--out", &out)?;
+    let unsigned = read_public_file("--envelope", &envelope, admin::MAX_UNSIGNED_ENVELOPE_LEN)?;
+    let signature_bytes = read_public_file("--signature", &signature, admin::SIGNATURE_LEN)?;
+    let signed = admin::attach_signature(&unsigned, &signature_bytes).map_err(|e| describe_admin_error(&e))?;
+    write_new_file("--out", &out, &signed, 0o600)?;
+    report("the envelope was written", &format!("signature verified; envelope written to {out} ({} bytes)", signed.len()))
+}
+
+// `wrap --dek-envelope-*`: the library verifies, decrypts and wraps; only
+// the wrapped payload comes back. The key file is then written exactly as
+// for a plaintext DEK, and once it is, the envelope is recorded as
+// accepted so that it can never be delivered again.
+fn run_wrap_envelope(
+    key_file_path: String,
+    mut service_name: String,
+    source: DekSource,
+    force: bool,
+    group: Option<String>,
+    expected_fingerprint: Option<[u8; FINGERPRINT_LEN]>,
+) -> Result<(), String> {
+    let target = prepare_key_file_target(key_file_path, force, group)?;
+    prepare_service(&mut service_name)?;
+    let envelope = read_envelope(&source)?;
+
+    // Every refusal carries the library's own sentence and its reason
+    // code. (A service whose KEK is gone is refused when the delivery
+    // key's seed is unwrapped, as a provider failure that says so.)
+    let (wrapped, pending) = admin::wrap_from_envelope(&service_name, &envelope)
+        .map_err(|e| format!("the envelope was not accepted: {}; nothing was written", describe_admin_error(&e)))?;
+
+    // Dropping `pending` on either failure below records nothing: the
+    // envelope may be delivered again.
+    let used_fingerprint =
+        confirm_fingerprint(&wrapped, expected_fingerprint, &service_name, "the wrap from the envelope", "the DEK")?;
+    let access = write_key_file(&target, &wrapped)?;
+    pending.commit().map_err(|e| {
+        format!(
+            "the wrapped key was written to {}, but the envelope was not recorded as accepted, so it could be delivered \
+             again until it expires: {}",
+            target.shown,
+            describe_admin_error(&e)
+        )
+    })?;
+    report(
+        "the wrapped key was written",
+        &format!(
+            "wrapped key written to {} ({} bytes, {access}, service \"{service_name}\")\n{}",
+            target.shown,
+            wrapped.len(),
+            fingerprint_line(&used_fingerprint, expected_fingerprint.is_some())
+        ),
+    )
+}
+
+// The name of a status code, as the header spells it after HKDFGUARD_ERR_:
+// every code the Linux library returns (`every_status_has_its_name` holds
+// this list to the library's). "ERROR" only for a code it never does.
+fn status_name(code: c_int) -> &'static str {
+    match code {
+        status::INVALID_ARGUMENT => "INVALID_ARGUMENT",
+        status::BUFFER_TOO_SMALL => "BUFFER_TOO_SMALL",
+        status::PROVIDER_UNAVAILABLE => "PROVIDER_UNAVAILABLE",
+        status::PROVIDER_ERROR => "PROVIDER_ERROR",
+        status::CRYPTO_ERROR => "CRYPTO_ERROR",
+        status::INTERNAL_ERROR => "INTERNAL_ERROR",
+        status::INVALID_SERVICE_NAME => "INVALID_SERVICE_NAME",
+        status::POLICY_INVALID => "POLICY_INVALID",
+        status::PAYLOAD_MALFORMED => "PAYLOAD_MALFORMED",
+        status::PAYLOAD_AUTH_FAILED => "PAYLOAD_AUTH_FAILED",
+        status::PAYLOAD_UNSUPPORTED => "PAYLOAD_UNSUPPORTED",
+        status::KEK_FINGERPRINT_MISMATCH => "KEK_FINGERPRINT_MISMATCH",
+        status::KEK_NOT_FOUND => "KEK_NOT_FOUND",
+        status::KEK_ACCESS_DENIED => "KEK_ACCESS_DENIED",
+        status::KEK_INVALID => "KEK_INVALID",
+        status::PROCESS_HARDENING_FAILED => "PROCESS_HARDENING_FAILED",
+        status::FILE_NOT_FOUND => "FILE_NOT_FOUND",
+        status::FILE_ACCESS_DENIED => "FILE_ACCESS_DENIED",
+        status::FILE_IO => "FILE_IO",
+        status::FILE_TOO_SHORT => "FILE_TOO_SHORT",
+        status::FILE_TOO_LONG => "FILE_TOO_LONG",
+        status::FILE_PLAINTEXT_KEY => "FILE_PLAINTEXT_KEY",
+        status::FILE_MALFORMED => "FILE_MALFORMED",
+        status::FILE_UNTRUSTED => "FILE_UNTRUSTED",
+        status::LINUX_GROUP_INVALID => "LINUX_GROUP_INVALID",
+        status::SESSION_SUSPENDED => "SESSION_SUSPENDED",
+        status::SESSION_LIMIT_REACHED => "SESSION_LIMIT_REACHED",
+        status::ENCRYPTION_LIMIT_REACHED => "ENCRYPTION_LIMIT_REACHED",
+        status::ALGORITHM_UNSUPPORTED => "ALGORITHM_UNSUPPORTED",
+        status::CIPHERTEXT_MALFORMED => "CIPHERTEXT_MALFORMED",
+        status::CIPHERTEXT_AUTH_FAILED => "CIPHERTEXT_AUTH_FAILED",
+        status::MEMORY_PROTECTION_FAILED => "MEMORY_PROTECTION_FAILED",
+        status::DELIVERY_UNSUPPORTED => "DELIVERY_UNSUPPORTED",
+        status::DELIVERY_KEY_NOT_FOUND => "DELIVERY_KEY_NOT_FOUND",
+        status::ENVELOPE_MALFORMED => "ENVELOPE_MALFORMED",
+        status::ENVELOPE_WRONG_SERVICE => "ENVELOPE_WRONG_SERVICE",
+        status::ENVELOPE_WRONG_DELIVERY_KEY => "ENVELOPE_WRONG_DELIVERY_KEY",
+        status::ENVELOPE_SIGNER_UNTRUSTED => "ENVELOPE_SIGNER_UNTRUSTED",
+        status::ENVELOPE_SIGNATURE_INVALID => "ENVELOPE_SIGNATURE_INVALID",
+        status::ENVELOPE_EXPIRED => "ENVELOPE_EXPIRED",
+        status::ENVELOPE_REPLAYED => "ENVELOPE_REPLAYED",
+        status::ENVELOPE_AUTH_FAILED => "ENVELOPE_AUTH_FAILED",
+        status::SIGNED_DELIVERY_REQUIRED => "SIGNED_DELIVERY_REQUIRED",
+        _ => "ERROR",
+    }
+}
+
+// Reads the value from stdin or a file into `buf` (MAX_VALUE_INPUT_LEN + 1
+// bytes, allocated once), stripping one trailing LF or CRLF. Empty or
+// oversized input is VALUE_MALFORMED.
+fn read_value(source: &ValueSource, buf: &mut zeroize::Zeroizing<Vec<u8>>) -> Result<usize, String> {
+    let mut len = match source {
+        ValueSource::Arg(v) => {
+            if v.len() > MAX_VALUE_INPUT_LEN {
+                return Err(VALUE_MALFORMED.to_string());
+            }
+            buf[..v.len()].copy_from_slice(v.as_bytes());
+            return Ok(v.len()); // an argument is taken exactly as given
+        }
+        ValueSource::Stdin => read_bounded_into(&mut std::io::stdin().lock(), "the value", buf, "expected one base64 value")
+            .map_err(|_| VALUE_MALFORMED.to_string())?,
+        ValueSource::File(path) => {
+            // Ciphertext: no owner or mode rule (§15.2), but never through
+            // a final symlink, only a regular file, and a bounded read.
+            let mut file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+                .open(path)
+                .map_err(|e| format!("--value-file {path}: {e}"))?;
+            let meta = file.metadata().map_err(|e| format!("--value-file {path}: {e}"))?;
+            if !meta.file_type().is_file() {
+                return Err(format!("--value-file {path}: not a regular file"));
+            }
+            read_bounded_into(&mut file, "the value", buf, "expected one base64 value").map_err(|_| VALUE_MALFORMED.to_string())?
+        }
+    };
+    if buf[..len].ends_with(b"\r\n") {
+        len -= 2;
+    } else if buf[..len].ends_with(b"\n") {
+        len -= 1;
+    }
+    Ok(len)
+}
+
+// The plaintext capacity a value needs: its decoded length less the
+// nonce and tag, or 0 for text too malformed to size (the library then
+// refuses it as CIPHERTEXT_MALFORMED before anything else).
+fn plaintext_capacity(value: &[u8]) -> usize {
+    if value.is_empty() || !value.len().is_multiple_of(4) {
+        return 0;
+    }
+    let padding = value.iter().rev().take(2).take_while(|&&c| c == b'=').count();
+    (value.len() / 4 * 3 - padding).saturating_sub(28)
+}
+
+// Whether `text` holds a character that could rewrite a terminal: a C0
+// control other than TAB or LF, DEL, or a C1 control.
+fn has_terminal_controls(text: &str) -> bool {
+    text.chars().any(|c| (c < ' ' && c != '\t' && c != '\n') || c == '\u{7f}' || ('\u{80}'..='\u{9f}').contains(&c))
+}
+
+// Locks a buffer `decrypt` is about to put plaintext in into RAM, when the
+// process as a whole isn't locked (`lock_memory`): spec §15.4 has the
+// output in locked memory, so a buffer that can't be locked is a refusal,
+// not a warning -- nothing has been decrypted yet. Never unlocked: locks
+// don't nest, the two buffers may share a page, and the process exits as
+// soon as they are wiped.
+fn lock_plaintext_buffer(ptr: *const u8, len: usize) -> Result<(), String> {
+    if len == 0 || PROCESS_MEMORY_LOCKED.load(std::sync::atomic::Ordering::Relaxed) {
+        return Ok(());
+    }
+    // SAFETY: `ptr..ptr+len` is a live heap allocation of the caller's.
+    if unsafe { libc::mlock(ptr.cast(), len) } != 0 {
+        return Err(format!(
+            "could not lock the plaintext's buffer into memory (mlock of {len} bytes: {}), so it could be written to \
+             swap; nothing was decrypted. Raise RLIMIT_MEMLOCK (ulimit -l, or LimitMEMLOCK= for a systemd unit), or \
+             run with CAP_IPC_LOCK",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+fn run_decrypt(args: DecryptArgs) -> Result<(), String> {
+    let DecryptArgs { key_file_path, mut service_name, algorithm, value, aad, output } = args;
+    let service = prepare_service(&mut service_name)?;
+    let path = CString::new(key_file_path.as_bytes()).map_err(|_| "--key-file-path must not contain a NUL byte".to_string())?;
+
+    let mut text = zeroize::Zeroizing::new(vec![0u8; MAX_VALUE_INPUT_LEN + 1]);
+    let text_len = read_value(&value, &mut text)?;
+    if text_len == 0 {
+        return Err(VALUE_MALFORMED.to_string());
+    }
+    let text = &text[..text_len];
+
+    let aad: zeroize::Zeroizing<Vec<u8>> = zeroize::Zeroizing::new(match aad {
+        DecryptAad::Empty => Vec::new(),
+        DecryptAad::Hex(bytes) => bytes,
+        // ASCII a-z upper-cased, every other character unchanged, as the
+        // ports' invariant upper-casing does for the names they use.
+        DecryptAad::Purpose { prefix, secret_name } => format!("{prefix}{}", secret_name.to_ascii_uppercase()).into_bytes(),
+    });
+
+    let capacity = plaintext_capacity(text);
+    let mut plaintext = zeroize::Zeroizing::new(vec![0u8; capacity.max(1)]);
+    lock_plaintext_buffer(plaintext.as_ptr(), plaintext.capacity())?; // before anything is decrypted into it
+    let mut out_len = capacity as c_int;
+    let rc = hkdfguard_decrypt(
+        service.as_ptr(),
+        path.as_ptr(),
+        algorithm,
+        aad.as_ptr(),
+        aad.len() as c_int,
+        text.as_ptr().cast(),
+        text.len() as c_int,
+        if capacity == 0 { std::ptr::null_mut() } else { plaintext.as_mut_ptr() },
+        &mut out_len,
+    );
+    match rc {
+        status::OK => {}
+        status::CIPHERTEXT_MALFORMED => return Err(VALUE_MALFORMED.to_string()),
+        status::BUFFER_TOO_SMALL => return Err(VALUE_MALFORMED.to_string()), // only a value the sizing above misread
+        code => return Err(format!("HKDFGUARD_ERR_{}: {}", status_name(code), describe_status(code))),
+    }
+    let plaintext = &plaintext[..out_len as usize];
+
+    // Sized once, exactly: a Vec that grew would leave the plaintext in
+    // the allocation it moved out of, which nothing wipes.
+    let rendered_len = match output {
+        OutputMode::Raw => plaintext.len(),
+        OutputMode::Base64 => Base64::encoded_len(plaintext) + 1,
+        OutputMode::Text => plaintext.len() + 1,
+    };
+    let mut rendered = zeroize::Zeroizing::new(Vec::with_capacity(rendered_len));
+    lock_plaintext_buffer(rendered.as_ptr(), rendered.capacity())?; // before the plaintext is copied into it
+    match output {
+        OutputMode::Raw => rendered.extend_from_slice(plaintext),
+        OutputMode::Base64 => {
+            // Straight into the self-wiping buffer: base64 of the plaintext
+            // is the plaintext, and gets no copy of its own.
+            rendered.resize(Base64::encoded_len(plaintext), 0);
+            let n = Base64::encode(plaintext, &mut rendered).map_err(|_| "could not encode the plaintext".to_string())?.len();
+            rendered.truncate(n);
+            rendered.push(b'\n');
+        }
+        OutputMode::Text => {
+            let text = std::str::from_utf8(plaintext).map_err(|_| PLAINTEXT_NOT_TEXT.to_string())?;
+            // SAFETY: isatty takes a descriptor and reads nothing else.
+            if unsafe { libc::isatty(libc::STDOUT_FILENO) } == 1 && has_terminal_controls(text) {
+                return Err(PLAINTEXT_NOT_TEXT.to_string());
+            }
+            rendered.extend_from_slice(plaintext);
+            rendered.push(b'\n');
+        }
+    }
+    // With write(2) itself: no copy of the plaintext is left in a stdout
+    // buffer, and a standard output that can't be written is an error.
+    write_fd1(&rendered).map_err(|e| format!("could not write the plaintext to stdout: {e}"))
 }
 
 // `CAP_IPC_LOCK`'s bit in the capability sets of /proc/self/status.
@@ -2213,7 +3484,7 @@ fn lock_memory() -> Result<(), String> {
         eprintln!(
             "warning: memory not locked as a whole: needs CAP_IPC_LOCK or an unlimited \
              RLIMIT_MEMLOCK (e.g. run as root, or LimitMEMLOCK=infinity for a systemd unit); \
-             the DEK's own buffer is locked instead, but the library's transient copies \
+             the buffers this command keeps key material or plaintext in are locked instead, but the library's transient copies \
              could be written to swap"
         );
         return Ok(());
@@ -2339,6 +3610,28 @@ mod tests {
             assert!(!describe_status(code).starts_with("unknown"), "status {code} has no description");
         }
         assert_eq!(describe_status(status::MAC_KEYCHAIN_READ_FAILED), "unknown status code -100");
+    }
+
+    // `decrypt` names the code in its message (spec 15.6): never the
+    // placeholder, for any code the library can return.
+    #[test]
+    fn every_status_has_its_name() {
+        for code in -128..0 {
+            if !describe_status(code).starts_with("unknown") {
+                assert_ne!(status_name(code), "ERROR", "status {code} has a description but no name");
+            }
+        }
+        assert_eq!(status_name(status::PAYLOAD_MALFORMED), "PAYLOAD_MALFORMED");
+        assert_eq!(status_name(status::MAC_KEYCHAIN_READ_FAILED), "ERROR");
+    }
+
+    #[test]
+    fn a_value_starting_with_a_dash_is_refused_without_being_echoed() {
+        let mut rest = vec!["-AAAAsecretlookingvalue".to_string()].into_iter();
+        let err = take_value("-v", "--value", &mut rest).unwrap_err();
+        assert!(!err.contains("AAAA"), "{err}");
+        let mut rest = vec!["-name".to_string()].into_iter();
+        assert!(take_value("-kf", "--key-file-path", &mut rest).unwrap_err().contains("./-name"));
     }
 
     // Only this user can write to it, whatever the umask, and not under the
@@ -3349,7 +4642,7 @@ mod tests {
         }
         let bad = format!("{}zz", "ab".repeat(31));
         assert!(expect_parse_err(argv(&["prog", "retire", "-sn", "svc", "-fp", &bad])).contains("only hex characters"));
-        assert!(expect_parse_err(argv(&["prog", "frobnicate"])).contains("expected `provision`, `wrap`, `protect` or `retire`"));
+        assert!(expect_parse_err(argv(&["prog", "frobnicate"])).contains("expected `provision`, `wrap`, `protect`, `retire` or `decrypt`"));
     }
 
     #[test]
@@ -3833,5 +5126,406 @@ mod tests {
             .and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
             .unwrap();
         assert!(vm_lck_kb > 0, "the kernel reports no locked memory while the scratch buffer is held");
+    }
+
+    fn parse_decrypt_ok(args: &[&str]) -> DecryptArgs {
+        let mut full = vec!["prog", "decrypt", "-kf", "k", "-sn", "svc", "-alg", "chachapoly", "-v", "AAAA"];
+        full.extend_from_slice(args);
+        match parse_args(argv(&full)) {
+            Ok(ParseOutcome::Run(Command::Decrypt(d))) => d,
+            Ok(_) => panic!("{full:?}: not decrypt"),
+            Err(e) => panic!("{full:?}: {e}"),
+        }
+    }
+
+    #[test]
+    fn parse_decrypt_builds_the_ports_aad() {
+        let d = parse_decrypt_ok(&["-sid", "Db"]);
+        assert_eq!(d.algorithm, 2);
+        assert_eq!(d.value, ValueSource::Arg("AAAA".to_string()));
+        assert_eq!(d.output, OutputMode::Text);
+        assert_eq!(d.aad, DecryptAad::Purpose { prefix: "HkdfGuard.EncryptedConfiguration:", secret_name: "Db".to_string() });
+        let d = parse_decrypt_ok(&["-sid", "Db", "--purpose", "cache", "--raw"]);
+        assert_eq!(d.aad, DecryptAad::Purpose { prefix: "HkdfGuard.Cache:", secret_name: "Db".to_string() });
+        assert_eq!(d.output, OutputMode::Raw);
+        assert_eq!(parse_decrypt_ok(&["--purpose", "none", "--base64"]).aad, DecryptAad::Empty);
+        assert_eq!(parse_decrypt_ok(&["--aad-hex", ""]).aad, DecryptAad::Hex(Vec::new()));
+        assert_eq!(parse_decrypt_ok(&["--aad-hex", "0aFf"]).aad, DecryptAad::Hex(vec![0x0a, 0xff]));
+    }
+
+    #[test]
+    fn parse_decrypt_refuses_ambiguity_and_other_commands_flags() {
+        for extra in [
+            &["-sid", "a", "-sid", "b"][..],
+            &["--aad-hex", "00", "-sid", "a"],
+            &["--aad-hex", "00", "--purpose", "none"],
+            &["--aad-hex", "zz"],
+            &["--aad-hex", "abc"],
+            &["--purpose", "none", "-sid", "a"],
+            &["--purpose", "other", "-sid", "a"],
+            &["-sid", "a", "--raw", "--base64"],
+            &["-sid", "a", "--value-stdin"],
+            &["-sid", "a", "--dek-stdin"],
+            &["-sid", "a", "--stdout"],
+            &["-sid", "a", "-alg", "aesgcm256"],
+            &[],
+        ] {
+            let mut full = vec!["prog", "decrypt", "-kf", "k", "-sn", "svc", "-alg", "chachapoly", "-v", "AAAA"];
+            full.extend_from_slice(extra);
+            assert!(parse_args(argv(&full)).is_err(), "{full:?}");
+        }
+        let err = expect_parse_err(argv(&["prog", "decrypt", "--group", "g"]));
+        assert!(err.contains("`decrypt`"), "{err}");
+        let err = expect_parse_err(argv(&["prog", "decrypt", "-kf", "k", "-sn", "svc", "-alg", "aes-256-gcm"]));
+        assert!(err.contains("aesgcm256 or chachapoly"), "{err}");
+    }
+
+    #[test]
+    fn decrypt_sizes_and_screens_without_echoing() {
+        assert_eq!(plaintext_capacity(b""), 0);
+        assert_eq!(plaintext_capacity(b"AAA"), 0);
+        assert_eq!(plaintext_capacity(&[b'A'; 40]), 2); // 30 bytes decoded
+        assert_eq!(plaintext_capacity(b"gIGCg4SFhoeIiYqLC4hfKXKjWwpwe8oRAVIoMnuYtQUo"), 5);
+        assert_eq!(plaintext_capacity(b"kJGSk5SVlpeYmZqbgqWeYFn7nQFWOvyUIZZnrGgE6QgVmok="), 7);
+        assert!(has_terminal_controls("a\x1b[2J"));
+        assert!(has_terminal_controls("\u{7f}"));
+        assert!(has_terminal_controls("\u{9b}"));
+        assert!(has_terminal_controls("a\rb"));
+        assert!(!has_terminal_controls("tab\tand\nnewline caf\u{e9} \u{a0}"));
+        assert_eq!(parse_hex("0A"), Some(vec![10]));
+        assert_eq!(parse_hex("+1"), None);
+    }
+
+    // ---- Envelope delivery (docs/specs/dek-delivery-v1.md §8) ----
+
+    const FP: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+
+    #[test]
+    fn wrap_takes_exactly_one_of_its_four_dek_sources() {
+        fn wrap<'a>(source: &[&'a str]) -> Vec<&'a str> {
+            [&["prog", "wrap", "-kf", "k", "-sn", "svc"][..], source].concat()
+        }
+        for (source, expected) in [
+            (&["--dek-envelope-stdin"][..], DekSource::EnvelopeStdin),
+            (&["--dek-envelope-file", "e"], DekSource::EnvelopeFile("e".to_string())),
+            (&["--dek-stdin"], DekSource::Stdin),
+            (&["--dek-file", "d"], DekSource::File("d".to_string())),
+        ] {
+            let wrap_command = |dek_source| Command::Wrap {
+                key_file_path: "k".into(),
+                service_name: "svc".into(),
+                dek_source,
+                force: false,
+                group: None,
+                expected_fingerprint: None,
+            };
+            assert_eq!(expect_run(argv(&wrap(source))), wrap_command(expected));
+        }
+        // Two plaintext sources: the message it has always been.
+        assert_eq!(expect_parse_err(argv(&wrap(&["--dek-stdin", "--dek-file", "d"]))), "give exactly one of --dek-stdin or --dek-file");
+        // Any pair with an envelope source, in either order, and the same one twice.
+        for pair in [
+            &["--dek-stdin", "--dek-envelope-stdin"][..],
+            &["--dek-envelope-stdin", "--dek-stdin"],
+            &["--dek-envelope-file", "e", "--dek-file", "d"],
+            &["--dek-envelope-stdin", "--dek-envelope-file", "e"],
+            &["--dek-envelope-stdin", "--dek-envelope-stdin"],
+        ] {
+            let err = expect_parse_err(argv(&wrap(pair)));
+            assert!(err.contains("--dek-envelope-stdin or --dek-envelope-file"), "{pair:?}: {err}");
+        }
+        // None at all still names the two it always named.
+        assert!(expect_parse_err(argv(&wrap(&[]))).starts_with("wrap: missing required --dek-stdin or --dek-file <path>"));
+        // The shared options mean the same with an envelope.
+        assert_eq!(
+            expect_run(argv(&wrap(&["--dek-envelope-file", "e", "--force", "-g", "grp", "-fp", FP]))),
+            Command::Wrap {
+                key_file_path: "k".into(),
+                service_name: "svc".into(),
+                dek_source: DekSource::EnvelopeFile("e".into()),
+                force: true,
+                group: Some("grp".into()),
+                expected_fingerprint: Some(parse_fingerprint_hex(FP).unwrap()),
+            }
+        );
+        // The envelope flags belong to `wrap`.
+        for command in ["provision", "retire"] {
+            let err = expect_parse_err(argv(&["prog", command, "-sn", "svc", "--dek-envelope-stdin"]));
+            assert!(err.contains("belongs to `wrap`"), "{err}");
+        }
+    }
+
+    #[test]
+    fn delivery_key_commands_parse() {
+        assert_eq!(
+            expect_run(argv(&["prog", "delivery-key", "create", "-sn", "svc", "--public-key-out", "ek"])),
+            Command::DeliveryKeyCreate { service_name: "svc".into(), public_key_out: "ek".into() }
+        );
+        assert_eq!(
+            expect_run(argv(&["prog", "delivery-key", "rotate", "--service-name", "svc", "--public-key-out", "ek"])),
+            Command::DeliveryKeyRotate { service_name: "svc".into(), public_key_out: "ek".into() }
+        );
+        assert_eq!(
+            expect_run(argv(&["prog", "delivery-key", "retire", "-sn", "svc", "--fingerprint", FP])),
+            Command::DeliveryKeyRetire { service_name: "svc".into(), fingerprint: parse_fingerprint_hex(FP).unwrap() }
+        );
+        for (args, needle) in [
+            (&["prog", "delivery-key"][..], "missing action"),
+            (&["prog", "delivery-key", "destroy"], "unknown action"),
+            (&["prog", "delivery-key", "create", "-sn", "svc"], "missing required --public-key-out"),
+            (&["prog", "delivery-key", "create", "--public-key-out", "ek"], "missing required --service-name"),
+            (&["prog", "delivery-key", "create", "-sn", "a", "-sn", "b", "--public-key-out", "ek"], "at most once"),
+            (&["prog", "delivery-key", "create", "-sn", "svc", "--public-key-out", "-ek"], "can't start with"),
+            // retire takes a fingerprint and no output; create and rotate the reverse.
+            (&["prog", "delivery-key", "create", "-sn", "svc", "--public-key-out", "ek", "-fp", FP], "not valid for `delivery-key create`"),
+            (&["prog", "delivery-key", "retire", "-sn", "svc", "--public-key-out", "ek"], "not valid for `delivery-key retire`"),
+            (&["prog", "delivery-key", "retire", "-sn", "svc"], "missing required --fingerprint"),
+            (&["prog", "delivery-key", "retire", "-sn", "svc", "-fp", "abcd"], "exactly 64 hex characters"),
+            (&["prog", "delivery-key", "rotate", "-sn", "svc", "--public-key-out", "ek", "--force"], "--force is not valid for `delivery-key rotate`"),
+            (&["prog", "delivery-key", "rotate", "-sn", "svc", "--public-key-out", "ek", "--frobnicate"], "unrecognized argument for `delivery-key rotate`"),
+        ] {
+            let err = expect_parse_err(argv(args));
+            assert!(err.contains(needle), "{args:?}: {err}");
+        }
+        // show: read-only, with exactly one place for the key to go.
+        assert_eq!(
+            expect_run(argv(&["prog", "delivery-key", "show", "-sn", "svc", "--public-key-out", "ek"])),
+            Command::DeliveryKeyShow { service_name: "svc".into(), previous: false, public_key_out: Some("ek".into()) }
+        );
+        assert_eq!(
+            expect_run(argv(&["prog", "delivery-key", "show", "-sn", "svc", "--stdout", "--previous"])),
+            Command::DeliveryKeyShow { service_name: "svc".into(), previous: true, public_key_out: None }
+        );
+        for (args, needle) in [
+            (&["prog", "delivery-key", "show", "-sn", "svc"][..], "missing required --public-key-out <path> or --stdout"),
+            (&["prog", "delivery-key", "show", "-sn", "svc", "--stdout", "--public-key-out", "ek"], "exactly one of --public-key-out or --stdout"),
+            (&["prog", "delivery-key", "show", "--stdout"], "missing required --service-name"),
+            (&["prog", "delivery-key", "show", "-sn", "svc", "--stdout", "--stdout"], "give --stdout at most once"),
+            (&["prog", "delivery-key", "show", "-sn", "svc", "--stdout", "-fp", FP], "not valid for `delivery-key show`"),
+            // --stdout and --previous are show's alone.
+            (&["prog", "delivery-key", "create", "-sn", "svc", "--stdout"], "--stdout is not valid for `delivery-key create`"),
+            (&["prog", "delivery-key", "rotate", "-sn", "svc", "--public-key-out", "ek", "--previous"], "--previous is not valid for `delivery-key rotate`"),
+        ] {
+            let err = expect_parse_err(argv(args));
+            assert!(err.contains(needle), "{args:?}: {err}");
+        }
+        assert!(matches!(parse_args(argv(&["prog", "delivery-key", "--help"])), Ok(ParseOutcome::Help)));
+        assert!(matches!(parse_args(argv(&["prog", "delivery-key", "create", "-h"])), Ok(ParseOutcome::Help)));
+    }
+
+    #[test]
+    fn signer_commands_parse() {
+        assert_eq!(
+            expect_run(argv(&["prog", "delivery-signer", "fingerprint", "--public-key", "pk"])),
+            Command::DeliverySignerFingerprint { public_key: "pk".into(), service_name: None }
+        );
+        assert_eq!(
+            expect_run(argv(&["prog", "delivery-signer", "fingerprint", "--public-key", "pk", "-sn", "svc"])),
+            Command::DeliverySignerFingerprint { public_key: "pk".into(), service_name: Some("svc".into()) }
+        );
+        assert_eq!(
+            expect_run(argv(&["prog", "signer-key", "create", "--private-key-out", "sk", "--public-key-out", "pk"])),
+            Command::SignerKeyCreate { private_key_out: "sk".into(), public_key_out: "pk".into() }
+        );
+        assert_eq!(
+            expect_run(argv(&["prog", "attach-signature", "--envelope", "e", "--signature", "s", "--out", "o"])),
+            Command::AttachSignature { envelope: "e".into(), signature: "s".into(), out: "o".into() }
+        );
+        for (args, needle) in [
+            (&["prog", "delivery-signer", "print"][..], "unknown action"),
+            (&["prog", "delivery-signer", "fingerprint", "--public-key", "pk", "--force"], "--force is not valid for `delivery-signer fingerprint`"),
+            (&["prog", "attach-signature", "--envelope", "e", "--signature", "s", "--out", "o", "--stdout"], "--stdout is not valid for `attach-signature`"),
+            (&["prog", "attach-signature", "--bogus"], "unrecognized argument for `attach-signature`: --bogus"),
+            (&["prog", "delivery-signer", "fingerprint"], "missing required --public-key"),
+            (&["prog", "signer-key", "make"], "unknown action"),
+            (&["prog", "signer-key", "create", "--public-key-out", "pk"], "missing required --private-key-out"),
+            (&["prog", "signer-key", "create", "--private-key-out", "sk"], "missing required --public-key-out"),
+            (&["prog", "signer-key", "create", "--private-key-out", "sk", "--public-key-out", "pk", "-sn", "svc"], "not valid for `signer-key create`"),
+            (&["prog", "attach-signature", "--envelope", "e", "--signature", "s"], "missing required --out"),
+            (&["prog", "attach-signature", "--envelope", "e", "--out", "o"], "missing required --signature"),
+            (&["prog", "attach-signature", "--signature", "s", "--out", "o"], "missing required --envelope"),
+            (&["prog", "attach-signature", "--envelope", "e", "--signature", "s", "--out", "o", "--out", "p"], "at most once"),
+        ] {
+            let err = expect_parse_err(argv(args));
+            assert!(err.contains(needle), "{args:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn expires_in_is_digits_and_a_unit_from_a_minute_to_a_day() {
+        for (text, seconds) in [("60", 60), ("60s", 60), ("900", 900), ("15m", 900), ("1h", 3600), ("24h", 86_400), ("1440m", 86_400), ("86400s", 86_400), ("090", 90)] {
+            assert_eq!(parse_lifetime(text), Ok(seconds), "{text}");
+        }
+        for text in ["", "s", "m", "59", "59s", "0", "0h", "25h", "1441m", "86401", "1d", "1 h", "+60", "-60", "6e1", "1.5h", "15M", "１５m", "99999999999999999999", "1000000000h"] {
+            assert!(parse_lifetime(text).is_err(), "{text:?}");
+        }
+        assert!(parse_lifetime("59").unwrap_err().contains("59 seconds"));
+        assert!(parse_lifetime("soon").unwrap_err().contains("is not a duration"));
+    }
+
+    #[test]
+    fn seal_dek_parses_both_ways_of_signing_and_refuses_a_mixture() {
+        fn with<'a>(more: &[&'a str]) -> Vec<&'a str> {
+            let base = ["prog", "seal-dek", "-sn", "svc", "--to", "ek", "--to-fingerprint", FP, "--expires-in", "15m", "--out", "env"];
+            [&base[..], more].concat()
+        }
+        let sealed = |dek_source, signing| {
+            Command::SealDek(Box::new(SealDekArgs {
+                service_name: "svc".into(),
+                to: "ek".into(),
+                to_fingerprint: parse_fingerprint_hex(FP).unwrap(),
+                lifetime_seconds: 900,
+                dek_source,
+                out: "env".into(),
+                signing,
+            }))
+        };
+        assert_eq!(
+            expect_run(argv(&with(&["--dek-stdin", "--sign-key", "sk"]))),
+            sealed(DekSource::Stdin, SealSigning::Key("sk".into()))
+        );
+        let unsigned = ["--dek-file", "d", "--unsigned", "--signer-public-key", "pk", "--message-out", "m", "--mu-out", "mu"];
+        assert_eq!(
+            expect_run(argv(&with(&unsigned))),
+            sealed(
+                DekSource::File("d".into()),
+                SealSigning::External { signer_public_key: "pk".into(), message_out: "m".into(), mu_out: "mu".into() }
+            )
+        );
+        for (more, needle) in [
+            (&["--dek-stdin"][..], "missing required --sign-key"),
+            (&["--sign-key", "sk"], "missing required --dek-stdin or --dek-file"),
+            (&["--dek-stdin", "--dek-file", "d", "--sign-key", "sk"], "exactly one of --dek-stdin or --dek-file"),
+            (&["--dek-stdin", "--sign-key", "sk", "--unsigned"], "exactly one of --sign-key or --unsigned"),
+            (&["--dek-stdin", "--sign-key", "sk", "--mu-out", "mu"], "--mu-out goes with --unsigned"),
+            (&["--dek-stdin", "--sign-key", "sk", "--signer-public-key", "pk"], "--signer-public-key goes with --unsigned"),
+            (&["--dek-stdin", "--unsigned", "--signer-public-key", "pk", "--message-out", "m"], "--unsigned requires --mu-out"),
+            (&["--dek-stdin", "--unsigned", "--signer-public-key", "pk", "--mu-out", "mu"], "--unsigned requires --message-out"),
+            (&["--dek-stdin", "--unsigned", "--message-out", "m", "--mu-out", "mu"], "--unsigned requires --signer-public-key"),
+            (&["--dek-stdin", "--unsigned", "--unsigned"], "give --unsigned at most once"),
+            // The envelope sources are `wrap`'s: a DEK is sealed from plaintext.
+            (&["--dek-envelope-stdin", "--sign-key", "sk"], "--dek-envelope-stdin is not valid for `seal-dek`"),
+            (&["--dek-stdin", "--sign-key", "sk", "--key-file-path", "k"], "--key-file-path is not valid for `seal-dek`"),
+        ] {
+            let err = expect_parse_err(argv(&with(more)));
+            assert!(err.contains(needle), "{more:?}: {err}");
+        }
+        // Each required flag, left out.
+        for missing in ["-sn", "--to", "--to-fingerprint", "--expires-in", "--out"] {
+            let mut args: Vec<&str> = with(&["--dek-stdin", "--sign-key", "sk"]);
+            let at = args.iter().position(|a| *a == missing).unwrap();
+            args.drain(at..at + 2);
+            assert!(expect_parse_err(argv(&args)).contains("missing required"), "{missing}");
+        }
+        let bad_fingerprint = ["prog", "seal-dek", "-sn", "svc", "--to", "ek", "--to-fingerprint", "xyz"];
+        assert!(expect_parse_err(argv(&bad_fingerprint)).starts_with("--to-fingerprint must be exactly 64 hex characters"));
+    }
+
+    #[test]
+    fn every_delivery_reason_code_has_a_name_and_a_description() {
+        for (code, name) in [
+            (status::DELIVERY_UNSUPPORTED, "DELIVERY_UNSUPPORTED"),
+            (status::DELIVERY_KEY_NOT_FOUND, "DELIVERY_KEY_NOT_FOUND"),
+            (status::ENVELOPE_MALFORMED, "ENVELOPE_MALFORMED"),
+            (status::ENVELOPE_WRONG_SERVICE, "ENVELOPE_WRONG_SERVICE"),
+            (status::ENVELOPE_WRONG_DELIVERY_KEY, "ENVELOPE_WRONG_DELIVERY_KEY"),
+            (status::ENVELOPE_SIGNER_UNTRUSTED, "ENVELOPE_SIGNER_UNTRUSTED"),
+            (status::ENVELOPE_SIGNATURE_INVALID, "ENVELOPE_SIGNATURE_INVALID"),
+            (status::ENVELOPE_EXPIRED, "ENVELOPE_EXPIRED"),
+            (status::ENVELOPE_REPLAYED, "ENVELOPE_REPLAYED"),
+            (status::ENVELOPE_AUTH_FAILED, "ENVELOPE_AUTH_FAILED"),
+            (status::SIGNED_DELIVERY_REQUIRED, "SIGNED_DELIVERY_REQUIRED"),
+        ] {
+            assert_eq!(status_name(code), name);
+            assert!(!describe_status(code).starts_with("unknown"), "{name} has no description");
+        }
+        // The band's reserved codes name nothing.
+        for code in -143..=-139 {
+            assert_eq!(status_name(code), "ERROR");
+            assert!(describe_status(code).starts_with("unknown"));
+        }
+        let e = admin::AdminError { status: status::ENVELOPE_REPLAYED, message: "envelope 00 was refused".into() };
+        assert_eq!(
+            describe_admin_error(&e),
+            "envelope 00 was refused (ENVELOPE_REPLAYED: the envelope was accepted before, or is older than one that was)"
+        );
+    }
+
+    #[test]
+    fn public_input_files_are_bounded_regular_files_and_outputs_never_replace() {
+        let dir = private_tempdir();
+        let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+        std::fs::write(path("exact"), [7u8; 64]).unwrap();
+        assert_eq!(read_public_file("--to", &path("exact"), 64).unwrap(), vec![7u8; 64]);
+        assert!(read_public_file("--to", &path("exact"), 63).unwrap_err().contains("longer than 63 bytes"));
+        assert!(read_public_file("--to", &path("missing"), 64).unwrap_err().contains("failed to open --to"));
+        assert!(read_public_file("--to", dir.path().to_str().unwrap(), 64).unwrap_err().contains("not a regular file"));
+        std::os::unix::fs::symlink(path("exact"), path("link")).unwrap();
+        assert!(read_public_file("--to", &path("link"), 64).unwrap_err().contains("symlink"));
+
+        write_new_file("--out", &path("out"), b"first", 0o600).unwrap();
+        assert_eq!(std::fs::metadata(path("out")).unwrap().permissions().mode() & 0o7777, 0o600);
+        let err = write_new_file("--out", &path("out"), b"second", 0o600).unwrap_err();
+        assert!(err.contains("already exists"), "{err}");
+        assert_eq!(std::fs::read(path("out")).unwrap(), b"first");
+        assert!(require_free_output("--out", &path("out")).is_err());
+        assert!(require_free_output("--out", &path("free")).is_ok());
+        // Never through a symlink, dangling or not.
+        std::os::unix::fs::symlink(path("target"), path("dangling")).unwrap();
+        assert!(write_new_file("--out", &path("dangling"), b"x", 0o644).is_err());
+        assert!(!std::path::Path::new(&path("target")).exists());
+        write_new_file("--public-key-out", &path("public"), b"pk", 0o644).unwrap();
+        assert_eq!(std::fs::metadata(path("public")).unwrap().permissions().mode() & 0o7777, 0o644);
+    }
+
+    #[test]
+    fn every_delivery_command_has_help_at_each_position() {
+        for args in [
+            &["prog", "delivery-signer", "--help"][..],
+            &["prog", "delivery-signer", "fingerprint", "-h"],
+            &["prog", "signer-key", "-h"],
+            &["prog", "signer-key", "create", "--help"],
+            &["prog", "seal-dek", "--help"],
+            &["prog", "attach-signature", "-h"],
+            &["prog", "delivery-key", "show", "--help"],
+        ] {
+            assert!(matches!(parse_args(argv(args)), Ok(ParseOutcome::Help)), "{args:?}");
+        }
+    }
+
+    // An envelope is the library's to open: the two decoders refuse to be
+    // handed one, whatever a later change to `run_wrap` might do.
+    #[test]
+    fn an_envelope_source_is_never_decoded_as_a_dek_or_a_secret() {
+        for source in [DekSource::EnvelopeStdin, DekSource::EnvelopeFile("e".into())] {
+            let mut dek = DekScratch::new();
+            assert!(load_dek(&source, &mut dek).unwrap_err().contains("never decoded as a DEK"));
+            let mut secret = SecretScratch::new();
+            assert!(load_secret(&source, false, &mut secret).unwrap_err().contains("never read from an envelope"));
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "delivery")]
+    fn a_key_whose_file_cannot_be_written_is_reported_with_its_fingerprint() {
+        let dir = private_tempdir();
+        let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+        // A folder that isn't there: not "already exists".
+        let err = write_new_file("--out", &path("no-such-folder/out"), b"x", 0o600).unwrap_err();
+        assert!(err.starts_with("failed to create --out") && !err.contains("already exists"), "{err}");
+
+        // The delivery key exists on the host, and its public key file
+        // could not be written: the fingerprint is given all the same.
+        let key = admin::DeliveryKey { encapsulation_key: Box::new([7u8; admin::ENCAPSULATION_KEY_LEN]), id: [0xab; 32], created: true };
+        std::fs::write(path("taken"), b"").unwrap();
+        let err = publish_delivery_key(&key, &path("taken"), "the delivery key exists").unwrap_err();
+        assert!(err.starts_with("the delivery key exists, but its public key was not written"), "{err}");
+        assert!(err.contains(&"ab".repeat(32)) && err.contains("delivery-key create --public-key-out"), "{err}");
+
+        // signer-key create: a signing key with no public key beside it is
+        // removed again.
+        let err = run_signer_key_create(path("signer.key"), path("no-such-folder/signer.pub")).unwrap_err();
+        assert!(err.contains("the signing key was removed again"), "{err}");
+        assert!(!std::path::Path::new(&path("signer.key")).exists());
     }
 }
