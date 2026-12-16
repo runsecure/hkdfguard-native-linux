@@ -88,7 +88,9 @@
 
 use crate::error::{Error, Result}; // this crate's error type + `Result` alias
 use crate::payload::{Payload, FINGERPRINT_LEN, NONCE_LEN, SALT_LEN}; // wire-format struct + its fixed field sizes
-use crate::provider::{self, KekHandle, PrfOutput}; // provider selection functions, and the handle the PRF runs on
+use crate::provider::{self, KekHandle}; // provider selection functions, and the handle the PRF runs on
+#[cfg(test)]
+use crate::provider::PrfOutput;
 use aes_gcm::{AeadInOut, Aes256Gcm, Key, KeyInit, Nonce, Tag}; // in-place AEAD trait, concrete cipher, and its key/nonce/tag types (all fixed-size, stack-resident)
 use zeroize::{Zeroize, Zeroizing}; // `Zeroize` for explicit scrubbing of stack arrays, `Zeroizing` for auto-scrubbing owned buffers
 
@@ -111,6 +113,18 @@ const FINGERPRINT_LABEL: &[u8] = b"hkdfguard-kek-fingerprint-v1";
 /// always the library's prefix first, and a name holds no zero byte (see
 /// [`is_valid_secret_name`]), so where the label ends is never ambiguous.
 const SECRET_LABEL_PREFIX: &[u8] = b"hkdfguard-secret-v1/";
+
+/// SP 800-108 label for the wrapping key of a delivery key's seed
+/// (docs/specs/dek-delivery-v1.md §5.2). Its own label, so a wrapped seed
+/// can never open as a DEK or a secret, and no DEK or secret as a seed.
+#[cfg(feature = "delivery")]
+const DELIVERY_KEY_LABEL: &[u8] = b"hkdfguard-delivery-key-v1";
+#[cfg(feature = "delivery")]
+const _: () = assert!(DELIVERY_KEY_LABEL.len() <= MAX_LABEL_LEN);
+
+/// The FIPS 203 seed (`d || z`) an ML-KEM-1024 delivery key is derived from.
+#[cfg(feature = "delivery")]
+pub(crate) const DELIVERY_SEED_LEN: usize = 64;
 
 /// Longest secret name, in bytes.
 pub const SECRET_NAME_MAX_LEN: usize = 64;
@@ -152,7 +166,7 @@ const OUTPUT_BITS: u32 = 256;
 /// One SP 800-108 counter-mode block, the input to a single PRF call:
 /// `[i]_32 || Label || 0x00 || Context || [L]_32` with `i = 1`, both
 /// integers big-endian as the standard specifies.
-fn kdf_block(label: &[u8], context: &[u8]) -> Vec<u8> {
+pub(crate) fn kdf_block(label: &[u8], context: &[u8]) -> Vec<u8> {
     let mut block = Vec::with_capacity(4 + label.len() + 1 + context.len() + 4);
     block.extend_from_slice(&1u32.to_be_bytes()); // [i]_32: the first and only block
     block.extend_from_slice(label);
@@ -228,13 +242,55 @@ pub const MAX_WRAPPED_LEN: usize = FIXED_WRAPPED_LEN + MAX_KEY_ID_LEN;
 pub const MIN_SECRET_WRAPPED_LEN: usize = FIXED_WRAPPED_LEN - DEK_LEN + SECRET_BLOCK_LEN;
 pub const MAX_SECRET_WRAPPED_LEN: usize = MIN_SECRET_WRAPPED_LEN + MAX_KEY_ID_LEN;
 
+/// Smallest and largest wrapped delivery seed: as for a DEK, with the
+/// 64-byte seed in place of the DEK.
+#[cfg(feature = "delivery")]
+pub(crate) const MIN_DELIVERY_SEED_WRAPPED_LEN: usize = FIXED_WRAPPED_LEN - DEK_LEN + DELIVERY_SEED_LEN;
+#[cfg(feature = "delivery")]
+pub(crate) const MAX_DELIVERY_SEED_WRAPPED_LEN: usize = MIN_DELIVERY_SEED_WRAPPED_LEN + MAX_KEY_ID_LEN;
+
+/// Wraps a delivery key's seed for `service` under its KEK: the protocol
+/// of [`wrap`], under [`DELIVERY_KEY_LABEL`].
+#[cfg(feature = "delivery")]
+pub(crate) fn wrap_delivery_seed(service: &str, seed: &[u8; DELIVERY_SEED_LEN]) -> Result<Vec<u8>> {
+    seal(DELIVERY_KEY_LABEL, service, seed)
+}
+
+/// Reverses [`wrap_delivery_seed`] into the caller's buffers, as
+/// [`unwrap_into`] does for a DEK: the PRF outputs go to `prf_out`, and
+/// the seed is decrypted in place in `seed`. The wrapping key is wiped on
+/// return; on an error so are `seed` and the fingerprint.
+#[cfg(feature = "delivery")]
+pub(crate) fn unwrap_delivery_seed_into(
+    service: &str,
+    wrapped: &[u8],
+    prf_out: &mut [[u8; 32]; 2],
+    seed: &mut [u8; DELIVERY_SEED_LEN],
+) -> Result<()> {
+    open_core(DELIVERY_KEY_LABEL, service, wrapped, prf_out, &mut seed[..])
+}
+
+/// Whether `wrapped` has the shape [`wrap_delivery_seed`] produces: a
+/// well-formed payload holding a 64-byte plaintext, with a `key_id` no
+/// longer than any wrap records. Needs no key.
+#[cfg(feature = "delivery")]
+pub(crate) fn is_wrapped_delivery_seed(wrapped: &[u8]) -> bool {
+    (MIN_DELIVERY_SEED_WRAPPED_LEN..=MAX_DELIVERY_SEED_WRAPPED_LEN).contains(&wrapped.len())
+        && Payload::from_bytes(wrapped)
+            .is_ok_and(|p| p.ciphertext.len() == DELIVERY_SEED_LEN + TAG_LEN && p.key_id.len() <= MAX_KEY_ID_LEN)
+}
+
 /// The KEK fingerprint and a payload's wrapping key, from one PRF call to
-/// the provider (see the module doc).
+/// the provider (see the module doc). For tests, which want the wrapping
+/// key as a value: [`seal`] and [`open_core`] have the provider write both
+/// straight into a buffer of their own ([`KekHandle::prf_into`]), since a
+/// key returned by value leaves a copy behind on the stack.
 ///
 /// The wrapping key comes back in a self-wiping stack buffer. On its way
 /// here it sits in the `Vec` [`KekHandle::prf`] returns, which is wiped
 /// before it is freed (see below); what a provider's own library leaves
 /// behind while computing it is that library's (see each provider's `prf`).
+#[cfg(test)]
 fn derive_keys(
     handle: &dyn KekHandle,
     label: &[u8],
@@ -285,6 +341,11 @@ pub fn wrap(service: &str, dek: &[u8; DEK_LEN]) -> Result<Vec<u8>> {
 // lives only in the stack-allocated, self-zeroizing array returned to the
 // caller -- never in a heap buffer at any point, and never in a buffer
 // that a panic could leave un-wiped.
+//
+// For tests, which want the DEK as a value. `hkdfguard_unwrap_dek` and a
+// session's reveal use `unwrap_into`: returning the array by value copies
+// it, and leaves the bytes it was copied from in a dead stack frame.
+#[cfg(test)]
 pub fn unwrap(service: &str, wrapped: &[u8]) -> Result<Zeroizing<[u8; DEK_LEN]>> {
     open(WRAP_LABEL, service, wrapped)
 }
@@ -310,10 +371,12 @@ pub fn wrap_secret(service: &str, name: &str, secret: &[u8]) -> Result<Vec<u8>> 
 /// A secret recovered by [`unwrap_secret`]: its padded block, on the
 /// stack and scrubbed on drop, of which [`UnwrappedSecret::as_bytes`] is
 /// the secret.
+#[cfg(test)]
 pub struct UnwrappedSecret {
     block: Zeroizing<[u8; SECRET_BLOCK_LEN]>,
 }
 
+#[cfg(test)]
 impl UnwrappedSecret {
     /// The secret itself, without its length prefix and padding.
     pub fn as_bytes(&self) -> &[u8] {
@@ -326,18 +389,45 @@ impl UnwrappedSecret {
 /// payload wrapped under another name, or a DEK payload, fails: the
 /// derived wrapping key differs ([`Error::AuthFailed`]), or for a DEK
 /// payload already its ciphertext length ([`Error::Malformed`]).
+///
+/// For tests: `hkdfguard_unwrap_secret` uses [`unwrap_secret_into`], which
+/// returns nothing secret by value.
+#[cfg(test)]
 pub fn unwrap_secret(service: &str, name: &str, wrapped: &[u8]) -> Result<UnwrappedSecret> {
     if !is_valid_secret_name(name) {
         return Err(Error::InvalidArgument("secret name out of range"));
     }
-    let block = open::<SECRET_BLOCK_LEN>(&secret_label(name), service, wrapped)?;
+    let mut prf_out = Zeroizing::new([[0u8; 32]; 2]);
+    let mut block = Zeroizing::new([0u8; SECRET_BLOCK_LEN]);
+    unwrap_secret_into(service, name, wrapped, &mut prf_out, &mut block)?;
+    Ok(UnwrappedSecret { block })
+}
+
+/// [`unwrap_secret`], into the caller's buffers, as [`unwrap_into`] is
+/// [`unwrap`]'s: the padded block is decrypted in place in `block`, and
+/// never returned by value (which would leave a copy of it on the stack).
+/// Returns the secret's length: it is `block[2..2 + len]`. On any failure
+/// `block` and `prf_out` are wiped.
+pub(crate) fn unwrap_secret_into(
+    service: &str,
+    name: &str,
+    wrapped: &[u8],
+    prf_out: &mut [[u8; 32]; 2],
+    block: &mut [u8; SECRET_BLOCK_LEN],
+) -> Result<usize> {
+    if !is_valid_secret_name(name) {
+        return Err(Error::InvalidArgument("secret name out of range"));
+    }
+    open_core(&secret_label(name), service, wrapped, prf_out, &mut block[..])?;
     // Authenticated, so only a wrap under this KEK could have produced
-    // these bytes; checked anyway, so `as_bytes` can rely on them.
+    // these bytes; checked anyway, so the caller can rely on them.
     let len = u16::from_le_bytes([block[0], block[1]]) as usize;
     if len == 0 || len > SECRET_MAX_LEN || block[2 + len..].iter().any(|&b| b != 0) {
+        prf_out.zeroize();
+        block.zeroize();
         return Err(Error::Malformed("wrapped secret's padding is not one wrap_secret produces"));
     }
-    Ok(UnwrappedSecret { block })
+    Ok(len)
 }
 
 // The protocol itself (see the module doc), for an `N`-byte plaintext
@@ -374,15 +464,25 @@ fn seal<const N: usize>(label: &[u8], service: &str, plaintext: &[u8; N]) -> Res
     };
     salt.zeroize(); // already copied into the payload; don't leave a second copy on the stack
 
-    let (fingerprint, mut wrapping_key) = derive_keys(&*handle, label, service, &payload.header_bytes())?; // only the KEK's holder can compute these (self-wiping: see `derive_keys`)
-    payload.fingerprint = fingerprint; // identifies *which* KEK this payload is wrapped under, for `unwrap` to check before decrypting
+    // Only the KEK's holder can compute these: the KEK's fingerprint and
+    // this payload's wrapping key, from one PRF call, written by the
+    // provider straight into this self-wiping buffer. Used where they sit:
+    // a key returned or moved by value would leave the bytes it was copied
+    // from behind in a dead stack frame.
+    let mut prf_out = Zeroizing::new([[0u8; 32]; 2]);
+    {
+        let fingerprint_input = fingerprint_block();
+        let wrap_input = labeled_wrap_block(label, service, &payload.header_bytes());
+        handle.prf_into(&[&fingerprint_input, &wrap_input], &mut prf_out[..])?;
+    }
+    payload.fingerprint = prf_out[0]; // identifies *which* KEK this payload is wrapped under, for `unwrap` to check before decrypting
     // Every non-ciphertext byte of the payload, as the AEAD's associated
     // data -- see `Payload::authenticated_bytes`. This is what
     // authenticates `provider_type` (so a payload can't be replayed as
     // another provider's) and the fingerprint.
     let authenticated = payload.authenticated_bytes();
 
-    let cipher = Aes256Gcm::new(aes_key(&wrapping_key)); // set up AES-256-GCM with the derived key
+    let cipher = Aes256Gcm::new(aes_key(&prf_out[1])); // set up AES-256-GCM with the derived key
 
     // Copy the DEK onto the stack (a plain array-to-array copy, no heap
     // involved) and encrypt it in place: `ct_buf` starts as plaintext and
@@ -391,7 +491,8 @@ fn seal<const N: usize>(label: &[u8], service: &str, plaintext: &[u8; N]) -> Res
     // encryption completes.
     let mut ct_buf = Zeroizing::new(*plaintext);
     let tag_result = cipher.encrypt_inout_detached(&Nonce::from(nonce_bytes), &authenticated, (&mut ct_buf[..]).into());
-    wrapping_key.zeroize(); // the derived AES key is no longer needed either way; scrub it immediately
+    drop(cipher); // wipes its key schedule
+    prf_out[1].zeroize(); // the derived AES key is no longer needed either way; scrub it immediately
 
     let tag: Tag = match tag_result {
         Ok(tag) => tag,
@@ -420,20 +521,60 @@ fn seal<const N: usize>(label: &[u8], service: &str, plaintext: &[u8; N]) -> Res
 // Reverses `seal` under the same `label`. The recovered plaintext lives
 // only in the stack-allocated, self-zeroizing array returned to the
 // caller -- never in a heap buffer at any point, and never in a buffer
-// that a panic could leave un-wiped.
+// that a panic could leave un-wiped. A thin wrapper over `open_core`, which
+// a session's reveal calls with buffers in its protected slab instead.
+#[cfg(test)]
 fn open<const N: usize>(label: &[u8], service: &str, wrapped: &[u8]) -> Result<Zeroizing<[u8; N]>> {
-    // No wrap of an N-byte block is longer than this (MAX_WRAPPED_LEN for a
+    let mut prf_out = Zeroizing::new([[0u8; 32]; 2]); // the fingerprint and the wrapping key
+    let mut plaintext = Zeroizing::new([0u8; N]);
+    open_core(label, service, wrapped, &mut prf_out, &mut plaintext[..])?;
+    Ok(plaintext)
+}
+
+/// [`unwrap`], into the caller's buffers: the PRF writes the KEK
+/// fingerprint and the wrapping key into `prf_out` (`[0]` and `[1]`), and
+/// the DEK is decrypted in place in `dek`. An AEAD session passes buffers
+/// in its protected staging region, so neither key exists anywhere else
+/// this crate controls (docs/specs/aead-sessions-v1.md §7.4). Every check
+/// [`unwrap`] makes, in the same order with the same errors: both run
+/// `open_core`. On return the wrapping key is wiped; on an error so is
+/// `dek`. The fingerprint, which is public, is left for the caller.
+pub(crate) fn unwrap_into(
+    service: &str,
+    wrapped: &[u8],
+    prf_out: &mut [[u8; 32]; 2],
+    dek: &mut [u8; DEK_LEN],
+) -> Result<()> {
+    open_core(WRAP_LABEL, service, wrapped, prf_out, &mut dek[..])
+}
+
+// The protocol's unwrap of a `plaintext.len()`-byte block, into caller
+// memory. Wipes the wrapping key on every path, and `plaintext` (with the
+// fingerprint) on every failure.
+fn open_core(label: &[u8], service: &str, wrapped: &[u8], prf_out: &mut [[u8; 32]; 2], plaintext: &mut [u8]) -> Result<()> {
+    let result = open_core_unwiped(label, service, wrapped, prf_out, plaintext);
+    prf_out[1].zeroize(); // the wrapping key, whatever happened
+    if result.is_err() {
+        prf_out.zeroize();
+        plaintext.zeroize();
+    }
+    result
+}
+
+fn open_core_unwiped(label: &[u8], service: &str, wrapped: &[u8], prf_out: &mut [[u8; 32]; 2], plaintext: &mut [u8]) -> Result<()> {
+    let n = plaintext.len();
+    // No wrap of an n-byte block is longer than this (MAX_WRAPPED_LEN for a
     // DEK, MAX_SECRET_WRAPPED_LEN for a secret). Refused before parsing:
     // parsing copies the key_id and ciphertext into allocations of whatever
     // size the payload declares, so a caller passing a huge buffer would
     // otherwise have the library allocate and copy that much first.
-    let longest = FIXED_WRAPPED_LEN - DEK_LEN + N + MAX_KEY_ID_LEN;
+    let longest = FIXED_WRAPPED_LEN - DEK_LEN + n + MAX_KEY_ID_LEN;
     if wrapped.len() > longest {
         return Err(Error::Malformed("wrapped payload is longer than any wrap produces"));
     }
     let payload = Payload::from_bytes(wrapped)?; // parse and structurally validate the wire format (ciphertext stays a heap Vec, but it's ciphertext, not a secret)
 
-    if payload.ciphertext.len() != N + TAG_LEN {
+    if payload.ciphertext.len() != n + TAG_LEN {
         return Err(Error::Malformed("wrapped ciphertext has unexpected length")); // malformed/tampered length; bail out before touching any crypto
     }
     if payload.key_id.len() > MAX_KEY_ID_LEN {
@@ -451,16 +592,18 @@ fn open<const N: usize>(label: &[u8], service: &str, wrapped: &[u8]) -> Result<Z
     let handle = provider.load_kek(service, false)?; // load (never create) that provider's KEK for this service
 
     // Re-derive the same wrapping key from the same header, and the
-    // current KEK's fingerprint, in one PRF call.
-    let (current_fingerprint, mut wrapping_key) = derive_keys(&*handle, label, service, &payload.header_bytes())?;
+    // current KEK's fingerprint, in one PRF call, straight into `prf_out`.
+    let fingerprint_input = fingerprint_block();
+    let wrap_input = labeled_wrap_block(label, service, &payload.header_bytes());
+    handle.prf_into(&[&fingerprint_input, &wrap_input], &mut prf_out[..])?;
+    let [current_fingerprint, wrapping_key] = prf_out;
 
     // Before decrypting, check that this payload was actually wrapped
     // under the KEK `service` resolves to *right now* -- catches a
     // rotated/replaced/wrong KEK with a specific, unambiguous error instead
     // of collapsing into a generic AEAD authentication failure
     // indistinguishable from tampering (see `Error::KekFingerprintMismatch`).
-    if current_fingerprint != payload.fingerprint {
-        wrapping_key.zeroize();
+    if *current_fingerprint != payload.fingerprint {
         return Err(Error::KekFingerprintMismatch);
     }
 
@@ -472,34 +615,28 @@ fn open<const N: usize>(label: &[u8], service: &str, wrapped: &[u8]) -> Result<Z
 
     // Split the wire ciphertext (still just ciphertext bytes, not secret)
     // into its AES-GCM ciphertext body and trailing tag, then copy the
-    // body onto the stack -- this is the *only* place the decrypted DEK
-    // will ever live.
-    let (ct_part, tag_part) = payload.ciphertext.split_at(N);
-    let mut dek = Zeroizing::new([0u8; N]);
-    dek.copy_from_slice(ct_part); // still ciphertext at this point
+    // body into `plaintext` -- the *only* place the decrypted block will
+    // ever live.
+    let (ct_part, tag_part) = payload.ciphertext.split_at(n);
     let tag = Tag::try_from(tag_part).map_err(|_| Error::Malformed("wrapped ciphertext has unexpected length"))?;
+    plaintext.copy_from_slice(ct_part); // still ciphertext at this point
+    crate::reveal_probe::record(plaintext.as_ptr(), n, "DEK (unwrap output)");
 
-    let cipher = Aes256Gcm::new(aes_key(&wrapping_key));
-    let auth_result =
-        cipher.decrypt_inout_detached(&Nonce::from(payload.nonce), &authenticated, (&mut dek[..]).into(), &tag); // decrypts `dek` in place; on success it now holds the real plaintext DEK
+    let cipher = Aes256Gcm::new(aes_key(wrapping_key)); // wipes its key schedule on drop (`zeroize` feature)
+    let auth_result = cipher.decrypt_inout_detached(&Nonce::from(payload.nonce), &authenticated, plaintext.into(), &tag); // decrypts in place; on success it now holds the real plaintext
+    drop(cipher);
     wrapping_key.zeroize(); // the AES key is no longer needed regardless of whether decryption succeeded
 
-    if auth_result.is_err() {
-        // Authentication failed: `dek` may now contain unauthenticated
-        // (attacker-influenced or simply garbage) bytes from the in-place
-        // decryption -- scrub it before returning rather than ever
-        // handing it back to the caller.
-        dek.zeroize();
-        return Err(Error::AuthFailed); // tampered, wrong service, or wrong KEK -- PAYLOAD_AUTH_FAILED, not CRYPTO_ERROR
-    }
-
-    Ok(dek) // genuine plaintext DEK, stack-resident from decryption through to the caller
+    // Authentication failed: `plaintext` may now contain unauthenticated
+    // (attacker-influenced or simply garbage) bytes from the in-place
+    // decryption -- `open_core` scrubs it before returning.
+    auth_result.map_err(|_| Error::AuthFailed) // tampered, wrong service, or wrong KEK -- PAYLOAD_AUTH_FAILED, not CRYPTO_ERROR
 }
 
 // The derived key as the cipher's key type, by reference: no unwiped copy
 // of the key is made on the way in.
-fn aes_key(key: &PrfOutput) -> &Key<Aes256Gcm> {
-    (&key[..]).try_into().expect("an AES-256 key is 32 bytes")
+fn aes_key(key: &[u8; 32]) -> &Key<Aes256Gcm> {
+    key.into()
 }
 
 #[cfg(test)]
@@ -893,9 +1030,9 @@ mod tests {
             b"recording"
         }
 
-        fn prf(&self, inputs: &[&[u8]]) -> Result<Vec<PrfOutput>> {
+        fn prf_into(&self, inputs: &[&[u8]], outputs: &mut [[u8; 32]]) -> Result<()> {
             self.seen.borrow_mut().push(inputs.iter().map(|i| i.to_vec()).collect());
-            Ok(crate::provider::software_prf(&self.key, inputs))
+            crate::provider::software_prf_into(&self.key, inputs, outputs)
         }
     }
 
@@ -921,11 +1058,42 @@ mod tests {
             fn key_id(&self) -> &[u8] {
                 b""
             }
+            fn prf_into(&self, _inputs: &[&[u8]], _outputs: &mut [[u8; 32]]) -> Result<()> {
+                Ok(())
+            }
+            // Overridden, so the wrong count really reaches `derive_keys`.
             fn prf(&self, _inputs: &[&[u8]]) -> Result<Vec<PrfOutput>> {
                 Ok(vec![PrfOutput::new([0; 32])])
             }
         }
         assert!(derive_keys(&Short, WRAP_LABEL, "s", b"h").is_err());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn unwrap_and_unwrap_into_agree_on_every_payload() {
+        with_isolated_ephemeral_provider(|| {
+            crate::provider::create_kek("svc.openinto").unwrap();
+            let dek = [0x6Du8; DEK_LEN];
+            let good = wrap("svc.openinto", &dek).unwrap();
+            let mut corpus = vec![good.clone(), good[..good.len() - 1].to_vec(), Vec::new(), vec![0u8; MAX_WRAPPED_LEN + 1]];
+            for i in 0..good.len() {
+                let mut bad = good.clone();
+                bad[i] ^= 0x01;
+                corpus.push(bad);
+            }
+            for (service, payload) in corpus.iter().map(|p| ("svc.openinto", p)).chain([("svc.other", &good)]) {
+                let a = unwrap(service, payload).map(|d| *d).map_err(|e| e.status_code());
+                let mut prf = [[0xEEu8; 32]; 2];
+                let mut out = [0xEEu8; DEK_LEN];
+                let b = unwrap_into(service, payload, &mut prf, &mut out).map(|()| out).map_err(|e| e.status_code());
+                assert_eq!(a, b);
+                assert_eq!(prf[1], [0u8; 32], "K_wrap wiped on every path");
+                if b.is_err() {
+                    assert_eq!((prf[0], out), ([0u8; 32], [0u8; DEK_LEN]), "wiped on failure");
+                }
+            }
+        });
     }
 
     #[test]

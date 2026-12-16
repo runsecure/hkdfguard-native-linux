@@ -28,12 +28,23 @@
 // the release profile with `--cfg fuzzing`, and its harnesses are never
 // shipped.
 
+//
+// It also links the shared library with `-z nodelete` (DF_1_NODELETE), so
+// `dlclose` never unmaps it (docs/specs/aead-sessions-v1.md §5.10, ADR-0003
+// decision 10). Once a process encrypts or decrypts, the library runs its
+// own threads -- the session refresher and its attempts -- and holds a
+// `pthread_atfork` handler; a host that unloaded it (`dlclose`, .NET's
+// `NativeLibrary.Free`) would leave them running code that is no longer
+// mapped. packaging/check-shipped-binary.sh confirms the flag on every
+// shared object that ships.
+
 const SONAME: &str = "libhkdfguard.so.1";
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
         println!("cargo:rustc-cdylib-link-arg=-Wl,-soname,{SONAME}");
+        println!("cargo:rustc-cdylib-link-arg=-Wl,-z,nodelete");
     }
 
     // Cargo hands a build script every cfg the crate is compiled with,

@@ -1,3 +1,59 @@
+hkdfguard (0.9.4-1) trixie; urgency=medium
+
+  * Envelope delivery (ADR-0004; docs/specs/dek-delivery-v1.md): a DEK can
+    be delivered to `hkdfguard wrap` in an envelope -- encrypted to an
+    ML-KEM-1024 delivery key this host holds for the service, and signed
+    with an ML-DSA-87 key the policy pins -- with --dek-envelope-stdin or
+    --dek-envelope-file. The signature is verified before any private key
+    is touched; the DEK is decrypted in locked memory and wrapped exactly
+    as a plaintext one. Plaintext delivery (--dek-stdin, --dek-file) is
+    unchanged, and is refused only for the services a policy opts in with
+    delivery.require_signed_delivery.
+  * New commands: delivery-key create|rotate|retire (host, root),
+    delivery-key show (reads the public key again; no root, KEK or
+    provider), delivery-signer fingerprint, and for the pipeline signer-key create,
+    seal-dek and attach-signature, which need no policy, provider or KEK.
+  * New policy table [delivery]: key_dir, max_envelope_lifetime_seconds,
+    clock_skew_seconds, require_signed_delivery and pinned_signers. A
+    library older than this refuses a policy that has the table: upgrade
+    the library before the policy.
+  * The packages create /var/lib/hkdfguard/delivery (root:hkdfguard-deployers
+    0750) and its state directory (2770); existing ones are left as they are.
+  * Audit events 1013-1015, 2012 and 2013. Event 1002 gains the field
+    delivery=plaintext for a DEK the caller supplied.
+  * New reason codes -128 to -138, for the CLI's messages and audit
+    records. No C function returns them: the C ABI and the symbols file
+    are unchanged.
+  * Key operations of envelope delivery (ML-KEM, ML-DSA, the key
+    derivation and the DEK's encryption) run on a stack of the library's
+    own, wiped and unmapped when they return, so that no seed, shared
+    secret or key is left in the caller's dead stack frames.
+  * New dependencies, each pinned to an exact version: RustCrypto ml-kem
+    0.3.8 and ml-dsa 0.1.3, held to NIST's ACVP known-answer vectors by the
+    test suite.
+
+ -- runsecure <torin@torinblair.com>  Tue, 15 Dec 2026 12:00:00 +0000
+
+hkdfguard (0.9.3-1) trixie; urgency=medium
+
+  * Encrypt and decrypt: hkdfguard_encrypt and hkdfguard_decrypt encrypt
+    caller data with a key file's DEK, as AES-256-GCM (the .NET, Go, Java,
+    Node and Python ports' format, bare base64 without the enc::v<n>::
+    prefix) or ChaCha20-Poly1305 under a subkey of the DEK. The first call
+    for a (service, key file) reveals the DEK into locked, dump-excluded,
+    fork-wiped memory; later calls reuse it. A background thread refreshes
+    it from the key file and KEK; the new policy table [session] sets the
+    refresh interval, failures tolerated, idle timeout, session limit and
+    memory requirements. Audit events 1008-1012 and 2009-2011.
+  * New status codes -112 to -118 (SESSION_SUSPENDED, SESSION_LIMIT_REACHED,
+    ENCRYPTION_LIMIT_REACHED, ALGORITHM_UNSUPPORTED, CIPHERTEXT_MALFORMED,
+    CIPHERTEXT_AUTH_FAILED, MEMORY_PROTECTION_FAILED).
+  * The CLI's new `decrypt` command decrypts one value and prints the
+    plaintext as text, raw bytes or base64; it refuses to print terminal
+    control characters to a terminal.
+
+ -- runsecure <torin@torinblair.com>  Mon, 14 Dec 2026 12:00:00 +0000
+
 hkdfguard (0.9.2-1) trixie; urgency=medium
 
   * Secrets: hkdfguard_wrap_secret, hkdfguard_unwrap_secret and

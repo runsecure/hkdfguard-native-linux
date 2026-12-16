@@ -64,6 +64,17 @@ fuzz_target!(|input: Input| {
         let _ = decode_secret(&text[..n], false, &mut secret);
     }
 
+    // decrypt: the AAD hex, the output size and the terminal screen.
+    match parse_hex(&input.text) {
+        Some(bytes) => assert_eq!(hex(&bytes), input.text.to_ascii_lowercase(), "--aad-hex decoded {:?} wrongly", input.text),
+        None => assert!(input.text.len() % 2 == 1 || !input.text.bytes().all(|b| b.is_ascii_hexdigit()), "refused hex {:?}", input.text),
+    }
+    let cap = plaintext_capacity(&input.blob);
+    if let Some(decoded) = std::str::from_utf8(&input.blob).ok().and_then(|t| Base64::decode_vec(t).ok()) {
+        assert_eq!(cap, decoded.len().saturating_sub(28), "capacity for {} decoded bytes", decoded.len());
+    }
+    let _ = has_terminal_controls(&input.text);
+
     let mut decoded = [0u8; MAX_DECODED_LEN];
     let _ = decode_dek(&input.blob, &mut decoded);
     let mut buf = [0u8; MAX_DEK_INPUT_LEN + 1];

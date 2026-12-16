@@ -198,7 +198,7 @@ if [ "$MODE" = "reboot" ]; then
     # Deletes exactly the files capture writes -- never anything else in
     # the state dir, which HKDFGUARD_NATIVE_TEST_STATE may point anywhere
     # -- then the dirs themselves if that left them empty.
-    STATE_FILES=(dek.bin wrapped.key srk-name.hex "tpm-keys/$SERVICE.tpmkey")
+    STATE_FILES=(dek.bin wrapped.key srk-name.hex "tpm-keys/$SERVICE.tpmkey" "tpm-keys/$SERVICE.tpmauth")
     remove_state() {
         [ -d "$STATE" ] || { note "no saved state in $STATE"; return 0; }
         local f

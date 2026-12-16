@@ -1,0 +1,5 @@
+# Everything here is built and run on Linux, often inside a container that
+# copies the working tree. A CRLF checkout (core.autocrlf=true on Windows)
+# breaks script shebangs ("bash\r") and the tests that include_str! the
+# docs, so every text file is checked out with LF on every platform.
+* text=auto eol=lf

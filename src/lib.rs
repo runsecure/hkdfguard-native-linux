@@ -8,14 +8,20 @@
 //! unwind across it -- see [`hkdfguard_wrap_dek`], [`hkdfguard_unwrap_dek`],
 //! and [`hkdfguard_generate_and_wrap_dek`].
 
+mod aead; // hkdfguard_encrypt / hkdfguard_decrypt: implicit key-file sessions (ADR-0003)
 mod audit; // the audit trail: syslog (authpriv) records, the Windows build's Event Log events
 mod crypto; // KEK PRF -> AES-GCM protocol
+mod delivery; // signed, ML-KEM-encrypted DEK delivery for the CLI (ADR-0004); never in the C ABI
 mod error; // internal error type + public status codes
+#[cfg(any(feature = "tpm2", feature = "delivery"))]
+mod key_dir; // a directory of key files only the KEK administrator may change: checks, lock, writer
 mod key_file; // reading and checking a wrapped-DEK key file (hkdfguard_open_file)
 mod payload; // wrapped-payload wire format
 mod policy; // administrative key-selection policy (/etc/hkdfguard/policy.toml)
 mod provider; // provider trait + selection chain
+mod reveal_probe; // test builds: where a reveal put each key (docs/specs/aead-sessions-v1.md §11.3)
 mod secure_file; // hardened, check-then-read-safe file access + self-wiping SecretBuffer
+mod secure_pages; // locked, dump- and fork-excluded pages for keys that outlive a call
 mod security_model; // production/developer: who may create and retire KEKs, and whose key files are trusted
 #[cfg(test)]
 mod test_tmp; // where tests make temp dirs: a private root, not the sticky /tmp nothing this crate reads may live under
@@ -37,6 +43,18 @@ pub mod admin {
 
     pub use secure_file::{acl_grants_of_file, acl_problem, strip_acl, AclGrant, AclWho, DirProblem, Owner, PrincipalTrust};
     pub use security_model::{DEPLOYERS_GROUP, OVER_BROAD_GROUPS};
+
+    /// Envelope delivery (ADR-0004; docs/specs/dek-delivery-v1.md §9.1):
+    /// delivery keys, `wrap` from an envelope, the plaintext refusal, and
+    /// the pipeline's sealing operations. Like everything in this module,
+    /// reachable from Rust only: the C ABI has none of it.
+    pub use delivery::{
+        attach_signature, create_delivery_key, generate_signer_key, refuse_plaintext_delivery, retire_delivery_key,
+        rotate_delivery_key, seal_dek, show_delivery_key, signer_fingerprint, wrap_from_envelope, DeliveryKey, PendingDelivery, SealRequest,
+        SealSigner, SealedDek, ENCAPSULATION_KEY_LEN, ENVELOPE_ID_LEN, MAX_ENVELOPE_LEN, MAX_LIFETIME_SECONDS,
+        MAX_UNSIGNED_ENVELOPE_LEN, MIN_LIFETIME_SECONDS, MU_LEN, SIGNATURE_LEN, SIGNER_PUBLIC_KEY_DER_LEN,
+        SIGNER_PUBLIC_KEY_LEN, SIGNER_SEED_LEN,
+    };
 
     /// The first of `dir` and its ancestors, up to `/`, that `trust`
     /// refuses, and why: the library's own per-directory rule (owner, write
@@ -140,6 +158,14 @@ pub mod admin {
             }
             drop(handle);
             provider.retire_kek(&service, expected_fingerprint)?;
+            // The service's delivery keys were sealed under the KEK that
+            // is now gone, and its replay state belongs to them: removed
+            // with it (docs/specs/dek-delivery-v1.md §5.5). A file that
+            // can't be removed is reported, and undoes nothing.
+            #[cfg(feature = "delivery")]
+            for problem in delivery::host::remove_service_files(&service) {
+                log::warn!("hkdfguard: retired the KEK for service \"{service}\", but a delivery file is left: {problem}");
+            }
             Ok(provider.provider_type())
         });
         match result {
@@ -494,7 +520,7 @@ fn declared_capacity(out_len: *const c_int) -> c_int {
 // Zeroes the caller's whole declared `out` buffer, for every unwrap
 // failure path. A no-op when there is no buffer or no positive capacity
 // (a NULL `out_len` gives 0), since then nothing can be safely written.
-fn zero_caller_buffer(out: *mut u8, capacity: c_int) {
+pub(crate) fn zero_caller_buffer(out: *mut u8, capacity: c_int) {
     if !out.is_null() && capacity > 0 {
         // SAFETY: out is non-null and, per caller contract, writable for
         // the `capacity` bytes the caller declared on entry.
@@ -506,6 +532,9 @@ fn zero_caller_buffer(out: *mut u8, capacity: c_int) {
 /// strongest available, policy-allowed provider) if it does not already.
 /// Idempotent: safe to call again for a `service` that already has one --
 /// this just confirms it's still there, doesn't rotate or recreate it.
+/// That holds wherever the KEK is: a service whose KEK is on a provider
+/// later in the policy order keeps it, and no second KEK is made on an
+/// earlier provider that holds none for it.
 ///
 /// This is the *only* way a KEK ever gets created; [`hkdfguard_wrap_dek`]
 /// and [`hkdfguard_generate_and_wrap_dek`] both fail with
@@ -717,9 +746,20 @@ pub(crate) fn harden_process_impl(flags: c_uint) -> c_int {
         log::error!("hkdfguard: hkdfguard_harden_process_with_flags: unknown flag bits {:#x}", flags & !harden_flags::ALL);
         return status::INVALID_ARGUMENT;
     }
-    // REQUIRE_PROTECTED_SIGNATURE needs nothing more here: on Linux the
-    // non-dumpable flag below is what stops same-user debuggers, and it is
-    // applied (or this fails) either way.
+    // REQUIRE_PROTECTED_SIGNATURE: on Linux the non-dumpable flag below is
+    // what stops a same-user debugger attaching, and it is applied (or
+    // this fails) either way. It does nothing about one attached already,
+    // so with the flag that is looked for first, before anything is
+    // changed: a tracer reads whatever this process does.
+    if flags & harden_flags::REQUIRE_PROTECTED_SIGNATURE != 0 && !cfg!(miri) {
+        if let Some(tracer) = tracer_pid() {
+            log::error!(
+                "hkdfguard: hkdfguard_harden_process_with_flags: process {tracer} is already tracing this one (a \
+                 debugger or strace), and can read its memory whatever is done now"
+            );
+            return status::PROCESS_HARDENING_FAILED;
+        }
+    }
 
     // Under Miri, which can't make these system calls, the same steps run
     // with nothing to change.
@@ -744,6 +784,15 @@ pub(crate) fn harden_process_impl(flags: c_uint) -> c_int {
     #[cfg(not(target_os = "linux"))]
     let dumpable_calls: Option<DumpableCalls> = None;
     harden_steps(dumpable_calls, &no_core)
+}
+
+/// The process tracing this one (`TracerPid` in /proc/self/status), if
+/// any. `None` too when that can't be read (no /proc): there is then no
+/// way to tell, and hardening is not refused for it.
+fn tracer_pid() -> Option<u32> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let pid = status.lines().find_map(|line| line.strip_prefix("TracerPid:"))?.trim().parse::<u32>().ok()?;
+    (pid != 0).then_some(pid)
 }
 
 /// The dumpable flag's getter and setter (Linux's `prctl`), for
@@ -823,43 +872,74 @@ fn generate_and_wrap_impl(
 // resolve to the exact same KEK, on both the wrap and unwrap side, since
 // both go through this same function.
 fn cstr_to_service(ptr: *const c_char) -> Result<String, c_int> {
+    let name = cstr_service_bytes(ptr)?;
+    // Valid UTF-8 (pure ASCII, in fact): `cstr_service_bytes` checked it.
+    Ok(normalize_service(std::str::from_utf8(name.as_bytes()).map_err(|_| status::INVALID_SERVICE_NAME)?))
+}
+
+/// A short C string of the caller's, copied out of the caller's memory:
+/// up to `N` bytes on the stack, each read exactly once. What is
+/// validated is then what is used. Checking the caller's buffer in place
+/// and reading it again to make the copy would let a caller whose buffer
+/// another thread (or another process, through shared memory) can write
+/// change the string between the two: a service name that passed the
+/// check as `com.example.orders` could reach a provider, where it becomes
+/// a file name, as `../../../tmp/x`.
+pub(crate) struct CallerName<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> CallerName<N> {
+    /// Copies the NUL-terminated string at `ptr`, reading at most `N + 1`
+    /// bytes and nothing past the terminator. `None` when no NUL is found
+    /// within them: longer than `N` bytes, or unterminated.
+    ///
+    /// # Safety
+    /// `ptr` is non-NULL and points to a readable, NUL-terminated string.
+    unsafe fn read(ptr: *const c_char) -> Option<Self> {
+        let mut name = CallerName { buf: [0u8; N], len: 0 };
+        loop {
+            // SAFETY: per the contract; each read is at offset `len` <= N,
+            // and the loop stops at the first NUL, so no byte beyond the
+            // terminator -- and never more than N + 1 in total -- is read.
+            // Bounded and byte by byte, rather than `CStr::from_ptr`, which
+            // would read until it found a NUL, however far away, before
+            // any length rule could apply. Volatile: one read per byte, of
+            // memory something else may be writing.
+            let byte = unsafe { ptr.add(name.len).cast::<u8>().read_volatile() };
+            if byte == 0 {
+                return Some(name);
+            }
+            if name.len == N {
+                return None;
+            }
+            name.buf[name.len] = byte;
+            name.len += 1;
+        }
+    }
+
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+/// The caller's service string, validated as [`cstr_to_service`] validates
+/// it and copied onto the stack (see [`CallerName`]), but not normalized
+/// and not on the heap: what the encrypt and decrypt hot path reads, so
+/// that finding an open session allocates nothing.
+pub(crate) fn cstr_service_bytes(ptr: *const c_char) -> Result<CallerName<MAX_SERVICE_LEN>, c_int> {
     if ptr.is_null() {
         return Err(status::INVALID_SERVICE_NAME); // no service string supplied at all
     }
-    // Bounded scan for the terminator, rather than `CStr::from_ptr`, which
-    // would read until it found a NUL -- however far away that was --
-    // *before* the length rule below could apply. A caller that passes an
-    // unterminated buffer is violating the contract either way, but this
-    // reads at most MAX_SERVICE_LEN + 1 bytes and then fails safe, instead
-    // of over-reading until it happens to hit a zero byte. Byte-by-byte,
-    // so a correctly terminated short string never has anything past its
-    // own NUL touched.
-    let mut len = 0usize;
-    loop {
-        if len > MAX_SERVICE_LEN {
-            return Err(status::INVALID_SERVICE_NAME); // no NUL within 129 bytes: either over the limit or unterminated; reject without reading further
-        }
-        // SAFETY: caller contract (see function-level Safety docs)
-        // guarantees `ptr` points to a readable, NUL-terminated string. Each
-        // read is at offset `len` <= MAX_SERVICE_LEN, and the loop stops at
-        // the first NUL, so no byte beyond the terminator -- and never more
-        // than MAX_SERVICE_LEN + 1 bytes in total -- is ever read.
-        if unsafe { *ptr.add(len) } == 0 {
-            break;
-        }
-        len += 1;
-    }
-    if len == 0 {
-        return Err(status::INVALID_SERVICE_NAME); // a service string was supplied, but it's empty
-    }
-    // SAFETY: the loop above established that `len` bytes starting at `ptr`
-    // are readable and non-NUL.
-    let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) };
-    let s = std::str::from_utf8(bytes).map_err(|_| status::INVALID_SERVICE_NAME)?; // reject non-UTF-8 byte sequences
+    // SAFETY: caller contract (see function-level Safety docs): a
+    // readable, NUL-terminated string.
+    let name = unsafe { CallerName::<MAX_SERVICE_LEN>::read(ptr) }.ok_or(status::INVALID_SERVICE_NAME)?; // over the limit, or unterminated
+    let s = std::str::from_utf8(name.as_bytes()).map_err(|_| status::INVALID_SERVICE_NAME)?; // reject non-UTF-8 byte sequences
     if service_name_problem(s).is_some() {
-        return Err(status::INVALID_SERVICE_NAME);
+        return Err(status::INVALID_SERVICE_NAME); // empty, or a character or shape the rule refuses
     }
-    Ok(normalize_service(s))
+    Ok(name)
 }
 
 // What is wrong with `s` as a service name, if anything: the one rule, for
@@ -1160,16 +1240,19 @@ fn unwrap_impl(
     let wrapped_slice = wrapped_copy.as_slice(); // the caller's buffer is not read again
 
     let _policy = policy::snapshot_for_call(); // one read of the policy file serves the whole call
-    let mut dek = match crypto::unwrap(&service_str, wrapped_slice) {
-        Ok(dek) => dek, // recovered plaintext DEK, in a self-zeroizing local
-        Err(e) => {
-            log::error!("hkdfguard: unwrap failed for service \"{service_str}\": {e}"); // log the reason, never the key material
-            zero_out_buffer();
-            let code = e.status_code();
-            audit::operation_failed(audit::Op::Unwrap, &service_str, code);
-            return code;
-        }
-    };
+    // Decrypted in place in this frame's own self-wiping buffers, which
+    // the provider and the cipher write through references: a DEK returned
+    // by value would be copied on the way back, and the bytes it was
+    // copied from left in a dead stack frame that nothing wipes.
+    let mut prf_out = zeroize::Zeroizing::new([[0u8; 32]; 2]); // the KEK fingerprint and the wrapping key
+    let mut dek = zeroize::Zeroizing::new([0u8; crypto::DEK_LEN]);
+    if let Err(e) = crypto::unwrap_into(&service_str, wrapped_slice, &mut prf_out, &mut dek) {
+        log::error!("hkdfguard: unwrap failed for service \"{service_str}\": {e}"); // log the reason, never the key material
+        zero_out_buffer();
+        let code = e.status_code();
+        audit::operation_failed(audit::Op::Unwrap, &service_str, code);
+        return code;
+    }
 
     // Unless policy turns it off (audit.unwrap_success = false): who
     // unwrapped, and the same payload hash its wrap record carries. Before
@@ -1200,22 +1283,10 @@ fn cstr_to_secret_name(ptr: *const c_char) -> Result<String, c_int> {
     if ptr.is_null() {
         return Err(status::INVALID_ARGUMENT);
     }
-    let mut len = 0usize;
-    loop {
-        if len > crypto::SECRET_NAME_MAX_LEN {
-            return Err(status::INVALID_ARGUMENT); // no NUL within the limit: too long, or unterminated
-        }
-        // SAFETY: caller contract guarantees a readable, NUL-terminated
-        // string; each read is at offset len <= SECRET_NAME_MAX_LEN and the
-        // loop stops at the first NUL, so nothing past it is read.
-        if unsafe { *ptr.add(len) } == 0 {
-            break;
-        }
-        len += 1;
-    }
-    // SAFETY: the loop established that `len` bytes at `ptr` are readable.
-    let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) };
-    match std::str::from_utf8(bytes) {
+    // Copied before it is checked, as a service name is (see `CallerName`).
+    // SAFETY: caller contract guarantees a readable, NUL-terminated string.
+    let name = unsafe { CallerName::<{ crypto::SECRET_NAME_MAX_LEN }>::read(ptr) }.ok_or(status::INVALID_ARGUMENT)?; // too long, or unterminated
+    match std::str::from_utf8(name.as_bytes()) {
         Ok(name) if crypto::is_valid_secret_name(name) => Ok(name.to_owned()),
         _ => Err(status::INVALID_ARGUMENT),
     }
@@ -1347,8 +1418,11 @@ fn unwrap_secret_impl(
     let wrapped_slice = wrapped_copy.as_slice(); // the caller's buffer is not read again
 
     let _policy = policy::snapshot_for_call();
-    let secret = match crypto::unwrap_secret(&service_str, &name, wrapped_slice) {
-        Ok(s) => s, // the padded block, on the stack, scrubbed on drop
+    // In place in this frame's own self-wiping buffers, as in `unwrap_impl`.
+    let mut prf_out = zeroize::Zeroizing::new([[0u8; 32]; 2]);
+    let mut block = zeroize::Zeroizing::new([0u8; crypto::SECRET_BLOCK_LEN]);
+    let secret_len = match crypto::unwrap_secret_into(&service_str, &name, wrapped_slice, &mut prf_out, &mut block) {
+        Ok(len) => len,
         Err(e) => {
             log::error!("hkdfguard: unwrap_secret failed for service \"{service_str}\", secret \"{name}\": {e}");
             zero_out_buffer();
@@ -1364,14 +1438,14 @@ fn unwrap_secret_impl(
         audit::secret_operation(audit::Op::UnwrapSecret, &service_str, &name, wrapped_slice);
     }
 
-    let bytes = secret.as_bytes();
+    let bytes = &block[2..2 + secret_len]; // length checked by `unwrap_secret_into`
     // SAFETY: out is non-null and writable for capacity >= SECRET_MAX_LEN
-    // >= bytes.len(). `secret` is our own copy, so it never overlaps `out`.
+    // >= bytes.len(). `block` is our own copy, so it never overlaps `out`.
     unsafe {
         ptr::copy_nonoverlapping(bytes.as_ptr(), out, bytes.len());
         *out_len = bytes.len() as c_int;
     }
-    drop(secret); // scrubbed now rather than at scope exit
+    block.zeroize(); // scrubbed now rather than at scope exit
     status::OK
 }
 
@@ -1591,15 +1665,90 @@ pub extern "C" fn hkdfguard_open_secret_file(path: *const c_char, out: *mut u8, 
     }
 }
 
+/// Encrypts `plaintext` with the DEK in the key file at `key_file_path`,
+/// writing the value -- standard padded base64 of `nonce || ciphertext ||
+/// tag` -- and a NUL into `out`. The first call for a (service, key file)
+/// pair reads the file and reveals its DEK into protected memory, as that
+/// pair's session; later calls reuse it. See `include/hkdfguard.h` and
+/// docs/specs/aead-sessions-v1.md for the full contract.
+///
+/// # Safety
+/// `service` and `key_file_path` must be readable C strings; `aad` and
+/// `plaintext` readable for their lengths unless NULL with length 0;
+/// `out_len` a valid, readable and writable `int`; `out` writable for
+/// `*out_len` bytes unless NULL with `*out_len == 0`.
+#[no_mangle]
+pub extern "C" fn hkdfguard_encrypt(
+    service: *const c_char,
+    key_file_path: *const c_char,
+    algorithm: c_int,
+    aad: *const u8,
+    aad_len: c_int,
+    plaintext: *const u8,
+    plaintext_len: c_int,
+    out: *mut c_char,
+    out_len: *mut c_int,
+) -> c_int {
+    let capacity = declared_capacity(out_len);
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        aead::encrypt_impl(service, key_file_path, algorithm, aad, aad_len, plaintext, plaintext_len, out, out_len, capacity)
+    })) {
+        Ok(code) => code,
+        Err(_) => {
+            zero_caller_buffer(out.cast(), capacity); // first: the reporting below runs host code
+            report_caught_panic("hkdfguard_encrypt", Some((audit::Op::Encrypt, service)));
+            status::INTERNAL_ERROR
+        }
+    }
+}
+
+/// Decrypts a value `hkdfguard_encrypt` (or a .NET/Go/Java/Node/Python
+/// port, without its `enc::v<n>::` prefix) wrote, with the DEK in the key
+/// file at `key_file_path`. `value` is `value_len` characters of strict,
+/// padded, standard base64; no NUL is needed. See `include/hkdfguard.h`.
+///
+/// # Safety
+/// As for [`hkdfguard_encrypt`], with `value` readable for `value_len`
+/// bytes and `out` writable for `*out_len` bytes.
+#[no_mangle]
+pub extern "C" fn hkdfguard_decrypt(
+    service: *const c_char,
+    key_file_path: *const c_char,
+    algorithm: c_int,
+    aad: *const u8,
+    aad_len: c_int,
+    value: *const c_char,
+    value_len: c_int,
+    out: *mut u8,
+    out_len: *mut c_int,
+) -> c_int {
+    let capacity = declared_capacity(out_len);
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        aead::decrypt_impl(service, key_file_path, algorithm, aad, aad_len, value, value_len, out, out_len, capacity)
+    })) {
+        Ok(code) => code,
+        Err(_) => {
+            zero_caller_buffer(out, capacity); // first: the reporting below runs host code
+            report_caught_panic("hkdfguard_decrypt", Some((audit::Op::Decrypt, service)));
+            status::INTERNAL_ERROR
+        }
+    }
+}
+
 // Longest `path` hkdfguard_open_file accepts, terminator included: Linux's
 // PATH_MAX, which no path the kernel would open can exceed.
-const MAX_PATH_BYTES: usize = libc::PATH_MAX as usize;
+pub(crate) const MAX_PATH_BYTES: usize = libc::PATH_MAX as usize;
 
 // Reads a NUL-terminated path from `ptr`, scanning at most MAX_PATH_BYTES
 // bytes for the terminator -- the same bounded scan as `cstr_to_service`,
 // so an unterminated buffer is refused instead of over-read.
 fn cstr_to_path(ptr: *const c_char) -> Result<std::path::PathBuf, c_int> {
     use std::os::unix::ffi::OsStrExt;
+    Ok(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(cstr_path_bytes(ptr)?)))
+}
+
+/// The caller's path, bounded as [`cstr_to_path`] bounds it, without a copy.
+pub(crate) fn cstr_path_bytes<'a>(ptr: *const c_char) -> Result<&'a [u8], c_int> {
     if ptr.is_null() {
         return Err(status::INVALID_ARGUMENT);
     }
@@ -1619,9 +1768,9 @@ fn cstr_to_path(ptr: *const c_char) -> Result<std::path::PathBuf, c_int> {
     if len == 0 {
         return Err(status::INVALID_ARGUMENT);
     }
-    // SAFETY: the loop above established that `len` bytes at `ptr` are readable.
-    let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) };
-    Ok(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
+    // SAFETY: the loop above established that `len` bytes at `ptr` are
+    // readable; the caller's string outlives the call.
+    Ok(unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) })
 }
 
 // The actual logic behind `hkdfguard_open_file`, running inside the
@@ -1705,7 +1854,7 @@ fn open_file_impl(kind: key_file::Kind, path: *const c_char, out: *mut u8, out_l
             // Audited: a possible key exposure (event 2006), and a file
             // that could have been replaced or isn't a payload (2003).
             if code == status::FILE_PLAINTEXT_KEY {
-                audit::plaintext_key_file(&path);
+                audit::plaintext_key_file(op, &path);
             } else {
                 audit::key_file_refused(op, &path, code);
             }
@@ -3852,6 +4001,124 @@ pub mod fuzz_support {
     }
 
     pub const TPM_AUTH_VALUE_LEN: usize = crate::provider::tpm_key_file::AUTH_VALUE_LEN;
+
+    /// The fixed host the `envelope` target checks every input against
+    /// (docs/specs/dek-delivery-v1.md §12.5): the service, delivery key,
+    /// pinned signer, clock and limits of the spec's envelope vectors
+    /// (docs/specs/dek-delivery-v1-vectors.json), whose valid envelopes it
+    /// therefore accepts.
+    #[cfg(feature = "delivery")]
+    pub mod envelope_host {
+        pub const SERVICE: &str = "com.company.orders";
+        /// `delivery_key.id` of the vectors.
+        pub const DELIVERY_KEY_ID: [u8; 32] = [
+            0xb8, 0x8c, 0xea, 0x32, 0xbb, 0x54, 0xed, 0x0f, 0x42, 0x24, 0xe9, 0xa3, 0xd9, 0x25, 0x6a, 0x63, 0x65, 0x05, 0xc2, 0x2e,
+            0x33, 0x9d, 0x1e, 0x1d, 0xbb, 0xa7, 0x30, 0x7a, 0x82, 0x82, 0x3b, 0xc0,
+        ];
+        /// `signer.fingerprint` of the vectors.
+        pub const PINNED_SIGNER: [u8; 32] = [
+            0x5c, 0x7f, 0x78, 0xc4, 0xe8, 0x1b, 0x02, 0x50, 0x18, 0x28, 0x89, 0x5f, 0xf6, 0x1f, 0x0b, 0xc5, 0xd8, 0xeb, 0xcd, 0x10,
+            0x4a, 0x13, 0xe1, 0x09, 0x66, 0xa5, 0x67, 0x9a, 0x41, 0xae, 0xe1, 0x9e,
+        ];
+        /// `host.now`, `host.max_envelope_lifetime_seconds` and
+        /// `host.clock_skew_seconds` of the vectors.
+        pub const NOW: u64 = 1_797_000_060;
+        pub const MAX_LIFETIME_SECONDS: u64 = 3_600;
+        pub const CLOCK_SKEW_SECONDS: u64 = 300;
+    }
+
+    /// What the envelope parser made of some bytes.
+    #[cfg(feature = "delivery")]
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ParsedEnvelope {
+        pub service: String,
+        pub created_at: u64,
+        pub expires_at: u64,
+        pub envelope_id: [u8; 16],
+        /// Its fields, concatenated in wire order after the 8-byte prefix
+        /// and the service name: what the input must be, byte for byte.
+        pub fields: Vec<u8>,
+    }
+
+    /// The envelope parser (`delivery::format::parse`): `None` when the
+    /// bytes are refused as `ENVELOPE_MALFORMED`.
+    #[cfg(feature = "delivery")]
+    pub fn envelope_parse(bytes: &[u8]) -> Option<ParsedEnvelope> {
+        let e = crate::delivery::format::parse(bytes).ok()?;
+        let mut fields = Vec::with_capacity(bytes.len());
+        fields.extend_from_slice(e.delivery_key_id());
+        fields.extend_from_slice(e.signer_pubkey());
+        fields.extend_from_slice(e.envelope_id());
+        fields.extend_from_slice(&e.created_at().to_le_bytes());
+        fields.extend_from_slice(&e.expires_at().to_le_bytes());
+        fields.extend_from_slice(e.kem_ciphertext());
+        fields.extend_from_slice(e.nonce());
+        fields.extend_from_slice(e.encrypted_dek());
+        fields.extend_from_slice(e.signature()?);
+        Some(ParsedEnvelope {
+            service: e.service().to_string(),
+            created_at: e.created_at(),
+            expires_at: e.expires_at(),
+            envelope_id: *e.envelope_id(),
+            fields,
+        })
+    }
+
+    /// Steps 1 to 7 of docs/specs/dek-delivery-v1.md §7.1 for `bytes`, on
+    /// the fixed host of [`envelope_host`]: structure, service, delivery
+    /// key, pinned signer, signature, time, replay. `state` is the
+    /// service's replay state file, if it has one; one that does not parse
+    /// counts as none. No secret, no provider, no file. `Err` is the
+    /// reason code of the refusal.
+    #[cfg(feature = "delivery")]
+    pub fn envelope_check(bytes: &[u8], state: Option<&[u8]>) -> Result<(), i32> {
+        use crate::delivery::host;
+        let envelope = crate::delivery::format::parse(bytes).map_err(|_| crate::status::ENVELOPE_MALFORMED)?;
+        host::check_service(&envelope, envelope_host::SERVICE).map_err(|e| e.status)?;
+        host::check_public(
+            &envelope,
+            &host::Acceptance {
+                delivery_key_ids: &[envelope_host::DELIVERY_KEY_ID],
+                pinned_signers: &[envelope_host::PINNED_SIGNER],
+                now: envelope_host::NOW,
+                max_lifetime_seconds: envelope_host::MAX_LIFETIME_SECONDS,
+                clock_skew_seconds: envelope_host::CLOCK_SKEW_SECONDS,
+            },
+        )
+        .map_err(|e| e.status)?;
+        let state = state.and_then(|bytes| crate::delivery::files::ReplayState::from_bytes(bytes).ok());
+        host::check_replay(&envelope, state.as_ref(), envelope_host::NOW, envelope_host::CLOCK_SKEW_SECONDS)
+            .map(|_| ())
+            .map_err(|e| e.status)
+    }
+
+    /// The delivery key file parser (`DeliveryKeyFile::from_bytes`): the
+    /// file re-encoded from what was parsed, or `None` when it is refused
+    /// as `FILE_MALFORMED`.
+    #[cfg(feature = "delivery")]
+    pub fn delivery_key_file_parse(bytes: &[u8]) -> Option<Vec<u8>> {
+        crate::delivery::files::DeliveryKeyFile::from_bytes(bytes).ok().map(|file| file.to_bytes())
+    }
+
+    /// A replay state file, parsed (`ReplayState::from_bytes`): its floor,
+    /// the envelopes it remembers as `(created_at, envelope_id)`, and the
+    /// file re-encoded. `None` when it is refused as `FILE_MALFORMED`.
+    #[cfg(feature = "delivery")]
+    #[allow(clippy::type_complexity)]
+    pub fn delivery_state_file_parse(bytes: &[u8]) -> Option<(u64, Vec<(u64, [u8; 16])>, Vec<u8>)> {
+        crate::delivery::files::ReplayState::from_bytes(bytes).ok().map(|s| (s.floor, s.entries.clone(), s.to_bytes()))
+    }
+
+    /// The replay check of §5.3 against the state in `state` (`None`, or
+    /// bytes that are no state file: nothing accepted yet), for an
+    /// envelope checked when the clock reads `now`: the state file after
+    /// accepting it, or `None` when it is refused.
+    #[cfg(feature = "delivery")]
+    pub fn delivery_replay_step(state: Option<&[u8]>, created_at: u64, envelope_id: &[u8; 16], now: u64) -> Option<Vec<u8>> {
+        use crate::delivery::files;
+        let state = state.and_then(|bytes| files::ReplayState::from_bytes(bytes).ok());
+        files::accept(state.as_ref(), created_at, envelope_id, now).ok().map(|next| next.to_bytes())
+    }
 
     /// `secure_file::resolve_trusted` under the developer-model rule for
     /// configuration (root or this user, nothing group- or other-writable).

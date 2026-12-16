@@ -84,8 +84,11 @@ use crate::provider::tpm_key_file::{self, KeyBlob}; // the key file's on-disk fo
 use crate::provider::{Backend, KekHandle, KekProvider, PrfOutput, ProviderType, KEK_LEN}; // traits/types this module implements
 use crate::secure_file::{FileIdentity, Owner};
 use sha2::{Digest as ShaDigest, Sha256}; // the payload's key_id tag and TPM Names (aliased to avoid clashing with tss-esapi's own `Digest`)
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::io::AsRawFd; // the key directory lock file's descriptor, for flock
+use std::os::unix::fs::MetadataExt;
+#[cfg(test)]
+use std::os::unix::fs::PermissionsExt;
+#[cfg(test)]
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf}; // the key directory and key files
 use std::str::FromStr; // brings `TctiNameConf::from_str` into scope
 use std::sync::{Arc, Mutex, OnceLock}; // shared, lock-protected TPM context; `OnceLock` for the per-process conformance verdict
@@ -137,18 +140,9 @@ fn auth_file_path(dir: &Path, service: &str) -> PathBuf {
 }
 
 /// Who may own key files, and the directories above them: whoever may
-/// create KEKs. Root under the production model; root or this process's
-/// user under the developer model (and in test builds -- see
-/// [`crate::secure_file::config_owner`]). A key file anyone else could have
-/// written could hold a key they also hold a copy of.
+/// create KEKs (see [`crate::key_dir::key_owner`]).
 fn key_owner() -> Result<Owner> {
-    if crate::secure_file::config_owner() == Owner::RootOrCurrentUser {
-        return Ok(Owner::RootOrCurrentUser);
-    }
-    Ok(match crate::security_model::current()? {
-        crate::security_model::SecurityModel::Developer => Owner::RootOrCurrentUser,
-        crate::security_model::SecurityModel::Production => Owner::Root,
-    })
+    crate::key_dir::key_owner()
 }
 
 /// One service's key file, as read: its public area, its encrypted private
@@ -220,12 +214,7 @@ fn read_key_file(service: &str) -> Result<Option<KeyFile>> {
 /// [`key_owner`], readable by nobody else except the group of a root-owned
 /// file (`root:<group> 0440`), and not a symlink.
 fn key_dir_file_requirements() -> Result<crate::secure_file::FileRequirements> {
-    Ok(crate::secure_file::FileRequirements {
-        owner: Some(key_owner()?),
-        forbidden_mode_bits: crate::secure_file::FORBID_GROUP_OTHER_ACCESS,
-        follow_symlinks: false,
-        allow_group_read_if_root_owned: true, // root:<group> 0440, for a service that doesn't run as root
-    })
+    crate::key_dir::file_requirements()
 }
 
 /// Reads `service`'s authValue file: exactly [`AUTH_VALUE_LEN`] bytes, held
@@ -412,10 +401,7 @@ fn auth_file_readers(service: &str) -> Result<Readers> {
     }
 }
 
-fn running_as_root() -> bool {
-    // SAFETY: geteuid has no preconditions.
-    unsafe { libc::geteuid() == 0 }
-}
+use crate::key_dir::running_as_root;
 
 /// `service`'s authValue, for a key file that exists. A key file whose
 /// authValue file is missing can't be used, and is an error rather than
@@ -441,19 +427,7 @@ fn write_key_file(service: &str, blob: &KeyBlob) -> Result<()> {
     write_key_dir_file(service, KEY_FILE_SUFFIX, "TPM key", pem.as_bytes(), Readers::DirGroup, Publish::NewKey).map(|_| ())
 }
 
-/// Who besides its owner may read a file root writes into the key
-/// directory. A file anyone else writes is always `0400`: a group-readable
-/// file its own (non-root) user owns is refused (see [`read_key_file`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Readers {
-    /// The key directory's group (`root:<key-users> 0440`): for key files,
-    /// useless without their authValue.
-    DirGroup,
-    /// One named group (`root:<group> 0440`).
-    Group(libc::gid_t),
-    /// Nobody (`root:root 0400`).
-    OwnerOnly,
-}
+use crate::key_dir::Readers; // who besides its owner may read a file root writes into the key directory
 
 /// What [`write_key_dir_file`] does when the file already exists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -468,35 +442,30 @@ enum Publish {
     New,
 }
 
+/// The TPM key directory, as [`crate::key_dir`] words it.
+const TPM_KEY_DIR: crate::key_dir::Kind = crate::key_dir::Kind {
+    noun: "TPM key directory",
+    keys: "TPM keys",
+    how_to_create: |dir| {
+        format!(
+            "Create it as root, with the group of the services that may use TPM keys: install -d -m 0750 -o root -g \
+             <key-users> {}",
+            dir.display()
+        )
+    },
+    lock_held_for: "provisioning or retiring a key",
+};
+
 /// The key directory, resolved and checked: it must already exist, set up
 /// by an administrator, and nobody but [`key_owner`] may be able to change
 /// it or anything above it.
 fn checked_key_dir() -> Result<PathBuf> {
-    let configured = key_dir()?;
-    let dir = match std::fs::canonicalize(&configured) {
-        Ok(dir) => dir,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(Error::Provider(format!(
-                "TPM key directory {dir} does not exist. Create it as root, with the group of the services \
-                 that may use TPM keys: install -d -m 0750 -o root -g <key-users> {dir}",
-                dir = configured.display()
-            )));
-        }
-        Err(e) => return Err(Error::Provider(format!("TPM key directory {}: {e}", configured.display()))),
-    };
-    crate::secure_file::check_dir_chain(&dir, key_owner()?)
-        .map_err(|e| Error::Provider(format!("TPM key directory {} can't be trusted: {e}", dir.display())))?;
-    Ok(dir)
+    crate::key_dir::checked(&TPM_KEY_DIR, &key_dir()?)
 }
 
-/// The lock file's name in the key directory. Hidden, like the temporary
-/// files [`write_key_dir_file`] makes: a service name never starts with '.'.
-const LOCK_FILE_NAME: &str = ".lock";
-
-/// How long [`KeyDirLock::acquire`] waits for another provisioner or
-/// retirer to finish before giving up. Each holds the lock for a handful of
-/// TPM commands, so this is far longer than any honest wait.
-const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+#[cfg(test)]
+use crate::key_dir::LOCK_FILE_NAME;
+use crate::key_dir::LOCK_WAIT;
 
 /// An exclusive `flock`, held while a service's files are created or
 /// deleted, so provisioning and retiring are one step each as far as every
@@ -507,14 +476,11 @@ const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 /// descriptor closes).
 ///
 /// The lock is on a file of its own in the key directory, `.lock`, which
-/// only [`key_owner`] can open (mode `0600`) -- not on the directory.
-/// `flock` needs no more than a descriptor opened for reading, and every
-/// service that uses TPM keys can open the directory (`root:<key-users>
-/// 0750`): any one of them could hold a lock on it for as long as it liked,
-/// and root could then neither provision nor retire a key. Nor does the
-/// wait go on for ever: after [`LOCK_WAIT`] it fails, saying so.
+/// only [`key_owner`] can open (mode `0600`) -- not on the directory: see
+/// [`crate::key_dir::Lock::acquire`]. Nor does the wait go on for ever:
+/// after [`LOCK_WAIT`] it fails, saying so.
 struct KeyDirLock {
-    _file: std::fs::File,
+    _lock: crate::key_dir::Lock,
 }
 
 impl KeyDirLock {
@@ -524,69 +490,8 @@ impl KeyDirLock {
 
     fn acquire_within(wait: std::time::Duration) -> Result<KeyDirLock> {
         let dir = checked_key_dir()?;
-        let path = dir.join(LOCK_FILE_NAME);
-        let file = open_lock_file(&path)?;
-        let deadline = std::time::Instant::now() + wait;
-        loop {
-            // SAFETY: `file` is an open descriptor for the life of this call.
-            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-                return Ok(KeyDirLock { _file: file });
-            }
-            let e = std::io::Error::last_os_error();
-            match e.raw_os_error() {
-                Some(libc::EINTR) => {}
-                Some(libc::EWOULDBLOCK) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                }
-                Some(libc::EWOULDBLOCK) => {
-                    return Err(Error::Provider(format!(
-                        "the TPM key directory's lock ({}) is still held after {} seconds, by another process                          provisioning or retiring a key; nothing was changed. Run this again once that process has                          finished",
-                        path.display(),
-                        wait.as_secs()
-                    )));
-                }
-                _ => return Err(Error::Provider(format!("could not lock {}: {e}", path.display()))),
-            }
-        }
+        Ok(KeyDirLock { _lock: crate::key_dir::Lock::acquire(&TPM_KEY_DIR, &dir, wait)? })
     }
-}
-
-/// Opens the key directory's lock file, creating it if this is the first
-/// lock taken there. The directory is already known to be writable by
-/// nobody but [`key_owner`] (see [`checked_key_dir`]), so whatever is at
-/// the name was put there by them; it is checked all the same, on the
-/// opened descriptor, and given mode `0600` with no ACL -- a default ACL on
-/// the directory would otherwise let whoever it names open the file, and
-/// so hold the lock.
-fn open_lock_file(path: &Path) -> Result<std::fs::File> {
-    use crate::secure_file::PrincipalTrust;
-
-    let fail = |why: String| Error::Provider(format!("TPM key directory lock file {}: {why}", path.display()));
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true) // `create` needs it; nothing is ever written
-        .create(true)
-        .mode(0o600)
-        // O_NOFOLLOW: never through a symlink. O_NONBLOCK: a FIFO at the
-        // name can't hang the open; the regular-file check then refuses it.
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC)
-        .open(path)
-        .map_err(|e| {
-            fail(format!(
-                "could not be opened ({e}). Only the account that may create TPM keys here can take the lock: root,                  under the production security model"
-            ))
-        })?;
-    let meta = file.metadata().map_err(|e| fail(e.to_string()))?;
-    if !meta.file_type().is_file() {
-        return Err(fail("is not a regular file".into()));
-    }
-    if !key_owner()?.trusts_owner(meta.uid()) {
-        return Err(fail(format!("is owned by uid {}, which may not create TPM keys here", meta.uid())));
-    }
-    crate::secure_file::strip_acl(&file).map_err(|e| fail(format!("could not remove its ACL: {e}")))?;
-    file.set_permissions(std::fs::Permissions::from_mode(0o600))
-        .map_err(|e| fail(format!("could not set its mode to 0600: {e}")))?;
-    Ok(file)
 }
 
 /// Writes `<service><suffix>` into the key directory. `what` names the file
@@ -597,7 +502,8 @@ fn open_lock_file(path: &Path) -> Result<std::fs::File> {
 /// its real name by a hard link, which fails if the name exists: nothing in
 /// the key directory is ever replaced, and what was to be written is
 /// discarded (`publish` chooses the error). A crash never leaves a partial
-/// file under the real name. Returns the identity of the file written.
+/// file under the real name. Returns the identity of the file written. See
+/// [`crate::key_dir::write_file`].
 fn write_key_dir_file(
     service: &str,
     suffix: &str,
@@ -606,73 +512,18 @@ fn write_key_dir_file(
     readers: Readers,
     publish: Publish,
 ) -> Result<FileIdentity> {
-    use std::io::Write;
+    use crate::key_dir::WriteError;
 
     let dir = checked_key_dir()?;
-    let dir_gid = std::fs::metadata(&dir)
-        .map_err(|e| Error::Provider(format!("TPM key directory {}: {e}", dir.display())))?
-        .gid();
-
-    let mut nonce = [0u8; 8];
-    getrandom::fill(&mut nonce).map_err(|_| Error::Crypto("the OS random number generator failed"))?;
-    let temp = dir.join(format!(".{service}{suffix}.{:016x}", u64::from_ne_bytes(nonce)));
-    let target = dir.join(format!("{service}{suffix}"));
-    let fail = |doing: &str, e: std::io::Error| Error::Provider(format!("could not {doing} {what} file {}: {e}", target.display()));
-
-    let written = (|| -> std::io::Result<FileIdentity> {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true) // O_EXCL: never through an existing file or symlink
-            .mode(0o400)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&temp)?;
-        // A default ACL on the key directory is copied onto every file made
-        // in it: removed before a byte is written, so the file is readable
-        // by exactly its owner and group below, never by someone that ACL
-        // names. Its mode is then set explicitly, since the ACL also decides
-        // the mode a new file is created with.
-        crate::secure_file::strip_acl(&file)?;
-        let mode = if running_as_root() {
-            // Explicitly, whatever group a setgid directory or root's own
-            // primary group would have given the file.
-            let (gid, mode) = match readers {
-                Readers::DirGroup => (dir_gid, 0o440),
-                Readers::Group(gid) => (gid, 0o440),
-                Readers::OwnerOnly => (0, 0o400),
-            };
-            std::os::unix::fs::fchown(&file, None, Some(gid))?;
-            mode
-        } else {
-            0o400
-        };
-        file.set_permissions(std::fs::Permissions::from_mode(mode))?;
-        file.write_all(contents)?;
-        file.sync_all()?;
-        // Read once everything that changes it is done: linking the file
-        // under its real name, below, changes none of what an identity holds.
-        FileIdentity::of_file(&file).ok_or_else(|| std::io::Error::other("the file just written can't be examined"))
-    })();
-    let identity = match written {
-        Ok(identity) => identity,
-        Err(e) => {
-            let _ = std::fs::remove_file(&temp);
-            return Err(fail("write", e));
-        }
-    };
-    let linked = std::fs::hard_link(&temp, &target);
-    let _ = std::fs::remove_file(&temp);
-    match linked {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            return Err(match publish {
-                Publish::NewKey => key_file_appeared(&target),
-                Publish::New => orphaned_auth_file(&target, &dir.join(format!("{service}{KEY_FILE_SUFFIX}"))),
-            });
-        }
-        Err(e) => return Err(fail("create", e)),
+    let name = format!("{service}{suffix}");
+    match crate::key_dir::write_file(&TPM_KEY_DIR, &dir, &name, what, contents, readers, crate::key_dir::Publish::New) {
+        Ok(identity) => Ok(identity),
+        Err(WriteError::Exists(target)) => Err(match publish {
+            Publish::NewKey => key_file_appeared(&target),
+            Publish::New => orphaned_auth_file(&target, &dir.join(format!("{service}{KEY_FILE_SUFFIX}"))),
+        }),
+        Err(WriteError::Failed(e)) => Err(e),
     }
-    sync_dir(&dir).map_err(|e| fail("persist", e))?;
-    Ok(identity)
 }
 
 /// A key file turned up at `key` while its service was being provisioned:
@@ -733,11 +584,7 @@ fn remove_leftover_temp_files(dir: &Path, service: &str) {
     }
 }
 
-/// Flushes `dir`'s entries to disk, so a created or deleted key file
-/// survives a crash.
-fn sync_dir(dir: &Path) -> std::io::Result<()> {
-    std::fs::File::open(dir)?.sync_all()
-}
+use crate::key_dir::sync_dir;
 
 /// Whether policy lets `service` use the key whose public area is `public`.
 /// `Err` when policy pins a different Name for the service: that is the
@@ -874,15 +721,29 @@ fn read_owner_auth(path: &std::path::Path) -> Result<tss_esapi::structures::Auth
 /// again until the file -- or the policy setting -- changes.
 static OWNER_AUTH: Mutex<OwnerAuthState> = Mutex::new(OwnerAuthState { confirmed: None, rejected: None });
 
-type OwnerAuthKey = (Option<PathBuf>, Option<crate::secure_file::FileIdentity>);
+/// What a verdict on the Owner authorization is a verdict about: the
+/// configured file (its path and the version of it read), and whether the
+/// TPM says an Owner password is set at all (`TPMA_PERMANENT.ownerAuthSet`,
+/// which needs no authorization to read; `None` when it couldn't be read).
+/// The last is what lets a rejection end without a restart when nothing in
+/// policy changes: with no `tpm.owner_auth_file`, an Owner password someone
+/// set and then cleared again flips it back, and one attempt is made.
+type OwnerAuthKey = (Option<PathBuf>, Option<crate::secure_file::FileIdentity>, Option<bool>);
 
 struct OwnerAuthState {
     confirmed: Option<OwnerAuthKey>,
     rejected: Option<(OwnerAuthKey, String)>,
 }
 
-fn owner_auth_key(file: Option<&std::path::Path>) -> OwnerAuthKey {
-    (file.map(std::path::Path::to_path_buf), file.and_then(crate::secure_file::FileIdentity::of))
+fn owner_auth_key(file: Option<&std::path::Path>, owner_auth_set: Option<bool>) -> OwnerAuthKey {
+    (file.map(std::path::Path::to_path_buf), file.and_then(crate::secure_file::FileIdentity::of), owner_auth_set)
+}
+
+/// Whether the TPM reports an Owner password as set: bit 0 of
+/// `TPM2_PT_PERMANENT`, read with `TPM2_GetCapability`, which takes no
+/// authorization and so spends no dictionary-attack attempt.
+fn owner_auth_is_set(ctx: &mut Context) -> Option<bool> {
+    ctx.get_tpm_property(tss_esapi::constants::PropertyTag::Permanent).ok().flatten().map(|permanent| permanent & 1 != 0)
 }
 
 /// Whether the TPM rejected the authorization itself (`TPM_RC_AUTH_FAIL`,
@@ -910,9 +771,10 @@ fn rejection_reason(file: Option<&std::path::Path>) -> String {
 /// per verdict.
 fn confirm_owner_auth(
     file: Option<&std::path::Path>,
+    owner_auth_set: Option<bool>,
     probe: impl FnOnce() -> std::result::Result<(), tss_esapi::Error>,
 ) -> std::result::Result<(), String> {
-    let key = owner_auth_key(file);
+    let key = owner_auth_key(file, owner_auth_set);
     let mut state = OWNER_AUTH.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some((rejected, reason)) = &state.rejected {
         if *rejected == key {
@@ -948,7 +810,9 @@ fn note_owner_auth_failure(e: &tss_esapi::Error) {
     let file = crate::policy::tpm_owner_auth_file().ok().flatten();
     let mut state = OWNER_AUTH.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     state.confirmed = None;
-    state.rejected = Some((owner_auth_key(file.as_deref()), rejection_reason(file.as_deref())));
+    // The TPM's own state isn't known here (`None`): the next call, which
+    // reads it, makes the one attempt that latches under the full key.
+    state.rejected = Some((owner_auth_key(file.as_deref(), None), rejection_reason(file.as_deref())));
 }
 
 // ---------------------------------------------------------------------
@@ -1046,6 +910,23 @@ impl Tpm2Provider {
 
     fn connected(&self) -> bool {
         self.context.lock().map(|guard| guard.is_some()).unwrap_or(false) // a poisoned lock counts as not connected
+    }
+
+    /// The error for a service policy pins a TPM key Name for
+    /// (`tpm.pinned_names`) that has no usable TPM key here: an outage of
+    /// the provider the administrator says holds its KEK, never "no key",
+    /// which would send the call on to the next provider and go unaudited.
+    fn pinned_but_missing(service: &str) -> Result<()> {
+        if crate::policy::pinned_tpm_name(service)?.is_some() {
+            return Err(Error::Provider(
+                "policy pins a TPM key Name for this service (tpm.pinned_names), but it has no TPM key file this \
+                 process can use. Refusing rather than using a weaker provider: restore the key file and this \
+                 process's access to the TPM; or, if the service is to be provisioned again or no longer keeps its \
+                 KEK on the TPM, remove its pin from the policy"
+                    .into(),
+            ));
+        }
+        Ok(())
     }
 
     fn check_not_refused(&self) -> Result<()> {
@@ -1166,7 +1047,8 @@ fn open_context() -> Backend<Context> {
         let _ = ctx.flush_context(handle.into());
         Ok(())
     };
-    if let Err(reason) = confirm_owner_auth(owner_auth_file.as_deref(), || probe(&mut ctx)) {
+    let owner_auth_set = owner_auth_is_set(&mut ctx);
+    if let Err(reason) = confirm_owner_auth(owner_auth_file.as_deref(), owner_auth_set, || probe(&mut ctx)) {
         return Backend::Refused(reason);
     }
 
@@ -1873,8 +1755,15 @@ fn start_plain_session(ctx: &mut Context) -> Result<AuthSession> {
 /// One `TPM2_HMAC` of `input` with `key`, authorized by `session`, or --
 /// for the self-test's known-answer key, which has no authValue -- by a
 /// throwaway null-auth session. One-shot, never a sequence (see the module
-/// doc).
-fn tpm_hmac(ctx: &mut Context, session: Option<AuthSession>, key: KeyHandle, input: &[u8]) -> Result<PrfOutput> {
+/// doc). The digest is copied into `out`, the caller's buffer.
+///
+/// What else holds it: tss-esapi returns it as a `Digest`, which wipes
+/// itself on drop (tss-esapi 7's `Digest` is a `Zeroizing` buffer), and is
+/// dropped before this returns; the copies tss-esapi and libtss2 made on
+/// the way (the response buffer, the unmarshalled `TPM2B_DIGEST`) are
+/// theirs, and aren't wiped. The README's "Encrypt and decrypt: reveal path"
+/// lists them.
+fn tpm_hmac_into(ctx: &mut Context, session: Option<AuthSession>, key: KeyHandle, input: &[u8], out: &mut [u8; 32]) -> Result<()> {
     let buffer = MaxBuffer::try_from(input.to_vec())
         .map_err(|e| Error::Provider(format!("a {}-byte PRF input does not fit one TPM2_HMAC: {e}", input.len())))?;
     let mac = match session {
@@ -1885,10 +1774,17 @@ fn tpm_hmac(ctx: &mut Context, session: Option<AuthSession>, key: KeyHandle, inp
     if mac.value().len() != 32 {
         return Err(Error::Provider(format!("TPM2_HMAC returned {} bytes, not an HMAC-SHA-256", mac.value().len())));
     }
-    // Self-wiping from here on. Returning it moves it, though, and a move
-    // may leave a copy in the stack frame it came from.
-    let mut out = PrfOutput::new([0u8; 32]);
     out.copy_from_slice(mac.value());
+    crate::reveal_probe::record(out.as_ptr(), out.len(), "K_wrap (TPM2_HMAC output)");
+    Ok(())
+}
+
+/// [`tpm_hmac_into`], into a self-wiping buffer of its own. Returning it
+/// moves it, though, and a move may leave a copy in the stack frame it
+/// came from.
+fn tpm_hmac(ctx: &mut Context, session: Option<AuthSession>, key: KeyHandle, input: &[u8]) -> Result<PrfOutput> {
+    let mut out = PrfOutput::new([0u8; 32]);
+    tpm_hmac_into(ctx, session, key, input, &mut out)?;
     Ok(out)
 }
 
@@ -1896,16 +1792,19 @@ fn tpm_hmac(ctx: &mut Context, session: Option<AuthSession>, key: KeyHandle, inp
 /// it -- verifying its Name, and any policy-pinned Name, *before* it is
 /// used, so a key that isn't the one policy expects never computes
 /// anything -- runs one `TPM2_HMAC` per input in one session keyed by the
-/// key's authValue, and flushes everything on every path, so no transient
-/// object or session slot (TPMs have very few) can leak.
-fn tpm_prf(
+/// key's authValue, writing each into `outputs`, and flushes everything on
+/// every path, so no transient object or session slot (TPMs have very
+/// few) can leak.
+fn tpm_prf_into(
     ctx: &mut Context,
     service: &str,
     public: &Public,
     private: &Private,
     auth: &Auth,
     inputs: &[&[u8]],
-) -> Result<Vec<PrfOutput>> {
+    outputs: &mut [[u8; 32]],
+) -> Result<()> {
+    crate::provider::check_output_count(inputs, outputs)?;
     let srk = create_srk(ctx)?;
     let key = match load_service_key(ctx, srk, service, public, private, auth) {
         Ok(key) => key,
@@ -1915,14 +1814,17 @@ fn tpm_prf(
         }
     };
     let session = if session_encryption_enabled() { start_encrypted_session(ctx, srk) } else { start_plain_session(ctx) };
-    let outputs = session.and_then(|session| {
-        let outputs = crate::provider::collect_outputs(inputs, |input| tpm_hmac(ctx, Some(session), key, input));
+    let result = session.and_then(|session| {
+        let result = inputs
+            .iter()
+            .zip(outputs.iter_mut())
+            .try_for_each(|(input, out)| tpm_hmac_into(ctx, Some(session), key, input, out));
         let _ = ctx.flush_context(SessionHandle::from(session).into());
-        outputs
+        result
     });
     let _ = ctx.flush_context(key.into());
     let _ = ctx.flush_context(srk.into());
-    outputs
+    result
 }
 
 // ---------------------------------------------------------------------
@@ -1948,8 +1850,8 @@ impl KekHandle for Tpm2Handle {
         &self.key_id
     }
 
-    fn prf(&self, inputs: &[&[u8]]) -> Result<Vec<PrfOutput>> {
-        with_context(&self.context, |ctx| tpm_prf(ctx, &self.service, &self.public, &self.private, &self.auth, inputs))
+    fn prf_into(&self, inputs: &[&[u8]], outputs: &mut [[u8; 32]]) -> Result<()> {
+        with_context(&self.context, |ctx| tpm_prf_into(ctx, &self.service, &self.public, &self.private, &self.auth, inputs, outputs))
     }
 }
 
@@ -1968,7 +1870,7 @@ impl KekProvider for Tpm2Provider {
     fn claims_while_absent(&self, service: &str) -> Result<()> {
         match self.unreachable_for(service)? {
             Some(e) => Err(e),
-            None => Ok(()),
+            None => Self::pinned_but_missing(service),
         }
     }
 
@@ -1983,6 +1885,7 @@ impl KekProvider for Tpm2Provider {
             return Err(e);
         }
         if !self.connected() {
+            Self::pinned_but_missing(service)?;
             return Ok(false);
         }
         match read_key_file(service)? {
@@ -1990,7 +1893,10 @@ impl KekProvider for Tpm2Provider {
                 required_auth_file(service)?;
                 pin_allows(service, &file.public)
             }
-            None => Ok(false),
+            None => {
+                Self::pinned_but_missing(service)?;
+                Ok(false)
+            }
         }
     }
 
@@ -2002,6 +1908,7 @@ impl KekProvider for Tpm2Provider {
         if self.unreachable.is_some() {
             // No key file: the TPM isn't this service's provider, and a key
             // can't be created on a TPM this process can't open.
+            Self::pinned_but_missing(service)?;
             return Err(Error::KeyNotProvisioned("this process can't open the TPM, and the service has no TPM key file"));
         }
         if !self.connected() {
@@ -2009,7 +1916,10 @@ impl KekProvider for Tpm2Provider {
         }
         let (file, auth) = match read_key_file(service)? {
             Some(file) => (file, required_auth_file(service)?),
-            None if !create_if_missing => return Err(Error::KeyNotProvisioned("no TPM key file for this service")),
+            None if !create_if_missing => {
+                Self::pinned_but_missing(service)?;
+                return Err(Error::KeyNotProvisioned("no TPM key file for this service"));
+            }
             None => {
                 // One provisioner at a time (see `KeyDirLock`). Whoever held
                 // the lock before may have provisioned the service: look
@@ -2072,7 +1982,8 @@ impl KekProvider for Tpm2Provider {
         if create_if_missing {
             // Provisioning reports the KEK as ready, so prove the key file
             // loads on *this* TPM and its authValue authorizes it first.
-            with_context(&self.context, |ctx| tpm_prf(ctx, service, &file.public, &file.private, &auth, &[b"provisioned"]))?;
+            let mut proof = zeroize::Zeroizing::new([[0u8; 32]; 1]);
+            with_context(&self.context, |ctx| tpm_prf_into(ctx, service, &file.public, &file.private, &auth, &[b"provisioned"], &mut *proof))?;
         }
         Ok(Box::new(Tpm2Handle {
             key_id: service_fingerprint(service),
@@ -2230,22 +2141,47 @@ mod tests {
         std::fs::write(&file, b"wrong").unwrap();
         assert!(is_auth_rejection(&auth_fail()) && !is_auth_rejection(&lockout()));
 
-        let err = confirm_owner_auth(Some(&file), || Err(auth_fail())).unwrap_err();
+        let err = confirm_owner_auth(Some(&file), None, || Err(auth_fail())).unwrap_err();
         assert!(err.contains("rejected the Owner-hierarchy authorization"), "{err}");
         for _ in 0..5 {
-            let again = confirm_owner_auth(Some(&file), || panic!("a latched password must not reach the TPM"));
+            let again = confirm_owner_auth(Some(&file), None, || panic!("a latched password must not reach the TPM"));
             assert_eq!(again.unwrap_err(), err);
         }
 
         // An operator corrects the file: exactly one attempt finds out.
         std::fs::write(&file, b"corrected password").unwrap();
         let mut probes = 0;
-        confirm_owner_auth(Some(&file), || {
+        confirm_owner_auth(Some(&file), None, || {
             probes += 1;
             Ok(())
         })
         .unwrap();
-        confirm_owner_auth(Some(&file), || panic!("a confirmed password is not probed again")).unwrap();
+        confirm_owner_auth(Some(&file), None, || panic!("a confirmed password is not probed again")).unwrap();
+        assert_eq!(probes, 1);
+        reset_owner_auth();
+    }
+
+    // With no owner_auth_file nothing in policy can change, and the latch
+    // used to hold until the process restarted. An Owner password someone
+    // set and cleared again is seen in the TPM's own ownerAuthSet flag.
+    #[test]
+    #[serial]
+    fn a_rejection_with_no_file_ends_when_the_tpm_reports_the_owner_password_cleared() {
+        reset_owner_auth();
+        // Someone set an Owner password: the empty one is rejected, once.
+        let err = confirm_owner_auth(None, Some(true), || Err(auth_fail())).unwrap_err();
+        for _ in 0..5 {
+            let again = confirm_owner_auth(None, Some(true), || panic!("latched while the TPM still reports a password set"));
+            assert_eq!(again.unwrap_err(), err);
+        }
+        // Cleared again: exactly one attempt finds out.
+        let mut probes = 0;
+        confirm_owner_auth(None, Some(false), || {
+            probes += 1;
+            Ok(())
+        })
+        .unwrap();
+        confirm_owner_auth(None, Some(false), || panic!("confirmed: not probed again")).unwrap();
         assert_eq!(probes, 1);
         reset_owner_auth();
     }
@@ -2256,9 +2192,9 @@ mod tests {
         reset_owner_auth();
         // In lockout the TPM refuses without counting: nothing to protect,
         // and no verdict about the password, so the next call tries again.
-        assert!(confirm_owner_auth(None, || Err(lockout())).unwrap_err().contains("could not confirm"));
+        assert!(confirm_owner_auth(None, None, || Err(lockout())).unwrap_err().contains("could not confirm"));
         let mut probed = false;
-        confirm_owner_auth(None, || {
+        confirm_owner_auth(None, None, || {
             probed = true;
             Ok(())
         })
@@ -2272,11 +2208,11 @@ mod tests {
     fn a_rotation_after_confirmation_latches_at_the_failing_command() {
         reset_owner_auth();
         let _no_policy = TestPolicy::minimal(); // so `note_owner_auth_failure` reads "no owner_auth_file"
-        confirm_owner_auth(None, || Ok(())).unwrap();
+        confirm_owner_auth(None, None, || Ok(())).unwrap();
         note_owner_auth_failure(&lockout()); // not an auth rejection: ignored
-        confirm_owner_auth(None, || panic!("still confirmed")).unwrap();
+        confirm_owner_auth(None, None, || panic!("still confirmed")).unwrap();
         note_owner_auth_failure(&auth_fail()); // the password changed underneath the process
-        let err = confirm_owner_auth(None, || panic!("latched: must not reach the TPM")).unwrap_err();
+        let err = confirm_owner_auth(None, None, || panic!("latched: must not reach the TPM")).unwrap_err();
         assert!(err.contains("empty Owner password"), "{err}");
         reset_owner_auth();
     }
@@ -2290,7 +2226,7 @@ mod tests {
             .map(|_| {
                 let attempts = attempts.clone();
                 std::thread::spawn(move || {
-                    confirm_owner_auth(None, || {
+                    confirm_owner_auth(None, None, || {
                         attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         std::thread::sleep(std::time::Duration::from_millis(50));
                         Err(auth_fail())
@@ -3475,7 +3411,7 @@ mod tests {
         // The test above cannot tell an encrypting session from one that
         // silently isn't: the HMAC is identical either way. This checks
         // what decides it -- the session's own attributes, as ESAPI
-        // reports them for the session `tpm_prf` would use.
+        // reports them for the session `tpm_prf_into` would use.
         let attributes = with_tpm_context(|ctx| {
             let srk = create_srk(ctx)?;
             let session = start_encrypted_session(ctx, srk);

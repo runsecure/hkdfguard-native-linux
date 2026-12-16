@@ -70,11 +70,11 @@
 //! locks, such a child should `exec`, not call in (see include/hkdfguard.h).
 
 use crate::error::{Error, Result}; // this crate's error type + `Result` alias
-use crate::provider::{KekHandle, KekProvider, PrfOutput, ProviderType, KEK_LEN}; // the traits/types this module implements
+use crate::provider::{KekHandle, KekProvider, ProviderType, KEK_LEN}; // the traits/types this module implements
+use crate::secure_pages::{MapError, Options, SecurePages}; // the protected pages the keys live in
 use std::collections::HashMap; // service name -> slot index
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock}; // guards the store so concurrent calls don't race
-use zeroize::{Zeroize, Zeroizing};
 
 const KEY_LEN: usize = KEK_LEN; // one HMAC-SHA-256 key
 
@@ -83,92 +83,61 @@ static PROCESS_KEYS: OnceLock<Arc<Mutex<KeyStore>>> = OnceLock::new();
 /// Set by [`refuse_in_this_process`].
 static REFUSED: AtomicBool = AtomicBool::new(false);
 
-/// Makes this provider refuse every `load_kek` in this process from now on
-/// (see the module docs). `kek_exists` still answers "no", so a policy that
-/// lists a persistent provider ahead of this one keeps working.
+/// Makes this provider refuse every `load_kek` in this process from now on,
+/// saying why (see the module docs). `kek_exists` still answers "no", and
+/// `create_kek` passes this provider over when it looks for an existing
+/// key ([`refused_in_this_process`]), so a policy that lists a persistent
+/// provider ahead of this one keeps working.
 pub fn refuse_in_this_process() {
     REFUSED.store(true, Ordering::SeqCst);
+}
+
+/// Whether [`refuse_in_this_process`] has been called: if so, this process
+/// has never created an ephemeral key, and holds none.
+pub(crate) fn refused_in_this_process() -> bool {
+    REFUSED.load(Ordering::SeqCst)
 }
 
 /// What every key page starts with ([`KeyPage::intact`]). No byte of it is
 /// zero, so no part of it survives the kernel's wipe.
 const PAGE_MARKER: [u8; KEY_LEN] = [0xA5; KEY_LEN];
 
-/// One page of anonymous memory: [`PAGE_MARKER`], then up to
-/// `len / KEY_LEN - 1` keys. Mapped once and never moved, so no copy of a
-/// key is ever left behind by a reallocation, and unmapped only by a forked
-/// child discarding what it inherited ([`KeyPage::discard`]).
+/// One page of protected memory (`crate::secure_pages`): [`PAGE_MARKER`],
+/// then up to `len / KEY_LEN - 1` keys. Mapped once and never moved, so no
+/// copy of a key is ever left behind by a reallocation, and unmapped only
+/// by a forked child discarding what it inherited ([`KeyPage::discard`]).
 struct KeyPage {
-    base: *mut u8,
-    len: usize,
+    pages: SecurePages,
 }
-
-// SAFETY: a `KeyPage` is only ever reached through the store's mutex.
-unsafe impl Send for KeyPage {}
 
 impl KeyPage {
     fn new() -> Result<Self> {
-        // SAFETY: sysconf takes only a name constant.
-        let len = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(4096).max(2 * KEY_LEN);
-        // SAFETY: an anonymous private mapping with no address hint; the
-        // result is checked against MAP_FAILED before use.
-        let base = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            )
-        };
-        if base == libc::MAP_FAILED {
-            return Err(Error::Provider(format!(
-                "could not map memory for ephemeral keys (mmap): {}",
-                std::io::Error::last_os_error()
-            )));
-        }
-        // Under Miri, which runs the tests to check the `unsafe` code here
-        // and supports neither advice nor locking, the page is used as
-        // mapped.
-        #[cfg(all(target_os = "linux", not(miri)))]
-        {
-            // Both required: a page that would be written to a core dump,
-            // or copied whole into every forked child -- which may go on to
-            // run less trusted code -- holds no key. Nothing is in it yet,
-            // so it is simply unmapped. MADV_WIPEONFORK is also what makes
-            // a forked child recognisable at all (`intact`).
-            for (advice, name, purpose) in [
-                (libc::MADV_DONTDUMP, "MADV_DONTDUMP", "exclude ephemeral key memory from core dumps"),
-                (
-                    libc::MADV_WIPEONFORK,
-                    "MADV_WIPEONFORK",
-                    "keep ephemeral key memory out of forked child processes (Linux 4.14 or later is needed)",
-                ),
-            ] {
-                // SAFETY: `base..base+len` is the mapping just created.
-                if unsafe { libc::madvise(base, len, advice) } != 0 {
-                    let e = std::io::Error::last_os_error();
-                    // SAFETY: the mapping just created, which nothing refers to yet.
-                    unsafe { libc::munmap(base, len) };
-                    return Err(Error::Provider(format!(
-                        "refusing to create an ephemeral key: could not {purpose} (madvise {name}: {e})"
-                    )));
-                }
+        // Both pieces of advice are required (`SecurePages` refuses a
+        // mapping without them): a page that would be written to a core
+        // dump, or copied whole into every forked child -- which may go on
+        // to run less trusted code -- holds no key. MADV_WIPEONFORK is
+        // also what makes a forked child recognisable at all (`intact`).
+        let pages = SecurePages::new(2 * KEY_LEN, Options::default()).map_err(|e| match e {
+            MapError::Advise { advice, err } => {
+                let purpose = if advice == "MADV_DONTDUMP" {
+                    "exclude ephemeral key memory from core dumps"
+                } else {
+                    "keep ephemeral key memory out of forked child processes (Linux 4.14 or later is needed)"
+                };
+                Error::Provider(format!("refusing to create an ephemeral key: could not {purpose} (madvise {advice}: {err})"))
             }
-        }
-        // SAFETY: as above.
-        if !cfg!(miri) && unsafe { libc::mlock(base, len) } != 0 {
+            other => Error::Provider(format!("could not map memory for ephemeral keys ({other})")),
+        })?;
+        if let Err(e) = pages.lock() {
             crate::provider::log_once(
                 log::Level::Warn,
                 format!(
-                    "hkdfguard: could not lock ephemeral key memory into RAM (mlock: {}); it could be written \
-                     to swap. Raise RLIMIT_MEMLOCK (e.g. LimitMEMLOCK= in the systemd unit) to allow it",
-                    std::io::Error::last_os_error()
+                    "hkdfguard: could not lock ephemeral key memory into RAM (mlock: {e}); it could be written \
+                     to swap. Raise RLIMIT_MEMLOCK (e.g. LimitMEMLOCK= in the systemd unit) to allow it"
                 ),
             );
         }
-        let mut page = KeyPage { base: base.cast(), len };
+        let mut page = KeyPage { pages };
         *page.block(0) = PAGE_MARKER;
         Ok(page)
     }
@@ -176,7 +145,7 @@ impl KeyPage {
     /// How many keys the page holds: every `KEY_LEN`-byte block but the
     /// first, the marker's.
     fn slots(&self) -> usize {
-        self.len / KEY_LEN - 1
+        self.pages.len() / KEY_LEN - 1
     }
 
     /// Key slot `i`: the block after the marker's, and on from there.
@@ -187,11 +156,11 @@ impl KeyPage {
 
     /// The page's `i`th `KEY_LEN`-byte block: the marker (0), then the keys.
     fn block(&mut self, i: usize) -> &mut [u8; KEY_LEN] {
-        assert!(i < self.len / KEY_LEN);
+        assert!(i < self.pages.len() / KEY_LEN);
         // SAFETY: `i` is in range, the page is readable and writable for
-        // the life of the process, and `&mut self` (behind the store's
-        // mutex) makes this the only reference.
-        unsafe { &mut *self.base.add(i * KEY_LEN).cast::<[u8; KEY_LEN]>() }
+        // as long as `self.pages` lives, and `&mut self` (behind the
+        // store's mutex) makes this the only reference.
+        unsafe { &mut *self.pages.base().add(i * KEY_LEN).cast::<[u8; KEY_LEN]>() }
     }
 
     /// Whether the page still starts with [`PAGE_MARKER`]: that is, whether
@@ -202,15 +171,11 @@ impl KeyPage {
         *self.block(0) == PAGE_MARKER
     }
 
-    /// Wipes the page and unmaps it. Wiped first: on a platform with no
-    /// `MADV_WIPEONFORK`, a forked child's copy still holds the parent's keys.
+    /// Wipes the page and unmaps it (`SecurePages`' drop). Wiped first: on
+    /// a platform with no `MADV_WIPEONFORK`, a forked child's copy still
+    /// holds the parent's keys.
     fn discard(self) {
-        // SAFETY: `base..base+len` is this page's own mapping, readable and
-        // writable, and `self` is consumed, so nothing refers to it afterwards.
-        unsafe {
-            std::slice::from_raw_parts_mut(self.base, self.len).zeroize();
-            libc::munmap(self.base.cast(), self.len);
-        }
+        drop(self.pages);
     }
 }
 
@@ -273,9 +238,12 @@ impl KeyStore {
         self.pages[n / per_page].slot(n % per_page)
     }
 
-    fn load(&mut self, service: &str) -> Option<Zeroizing<[u8; KEY_LEN]>> {
+    fn load(&mut self, service: &str) -> Option<crate::provider::HeldKek> {
         let n = *self.index.get(service)?;
-        let key = Zeroizing::new(*self.slot(n));
+        // Copied straight into the allocation the handle will own, never
+        // through a value on the stack (see `HeldKek`).
+        let mut key = crate::provider::held_kek();
+        key.copy_from_slice(self.slot(n));
         // No generated key is all zeroes: this would be a page the kernel
         // wiped (`MADV_WIPEONFORK`) that `forget_if_forked` didn't catch.
         // It checks every page's marker first, so nothing should get here;
@@ -290,7 +258,7 @@ impl KeyStore {
     }
 
     /// Generates and stores a key for `service`, which has none yet.
-    fn create(&mut self, service: &str) -> Result<Zeroizing<[u8; KEY_LEN]>> {
+    fn create(&mut self, service: &str) -> Result<crate::provider::HeldKek> {
         // A key is only ever created in a hardened process.
         if crate::harden_process_impl(0) != crate::status::OK {
             return Err(Error::Provider(
@@ -312,7 +280,8 @@ impl KeyStore {
         let n = self.used;
         // Generated straight into its slot: no other copy is ever made.
         getrandom::fill(&mut self.slot(n)[..]).map_err(|_| Error::Provider("the OS random number generator failed".into()))?;
-        let key = Zeroizing::new(*self.slot(n));
+        let mut key = crate::provider::held_kek();
+        key.copy_from_slice(self.slot(n));
         self.used += 1;
         self.index.insert(service.to_string(), n);
         Ok(key)
@@ -377,7 +346,7 @@ impl Default for EphemeralProvider {
 // of the service's key (zeroed on drop) for the duration of one call.
 struct EphemeralHandle {
     key_id: Vec<u8>,                // diagnostic-only tag, embedded in the wrapped payload
-    key: Zeroizing<[u8; KEY_LEN]>, // the actual key material for this service
+    key: crate::provider::HeldKek, // the actual key material for this service
 }
 
 impl KekHandle for EphemeralHandle {
@@ -385,8 +354,8 @@ impl KekHandle for EphemeralHandle {
         &self.key_id // just hand back the borrowed bytes
     }
 
-    fn prf(&self, inputs: &[&[u8]]) -> Result<Vec<PrfOutput>> {
-        Ok(crate::provider::software_prf(&self.key, inputs))
+    fn prf_into(&self, inputs: &[&[u8]], outputs: &mut [[u8; 32]]) -> Result<()> {
+        crate::provider::software_prf_into(&self.key, inputs, outputs)
     }
 }
 
@@ -410,6 +379,9 @@ impl KekProvider for EphemeralProvider {
     }
 
     fn load_kek(&self, service: &str, create_if_missing: bool) -> Result<Box<dyn KekHandle>> {
+        // A lookup is refused too, not answered "none here": `wrap` in the
+        // CLI must say why it can't use this provider, not send the user to
+        // provision a key it would then refuse to create.
         if REFUSED.load(Ordering::SeqCst) {
             return Err(Error::Provider(
                 "ephemeral keys exist only inside the process that creates them, so a key created here would \
@@ -539,7 +511,7 @@ mod tests {
     fn store_with_key(service: &str) -> (KeyStore, [u8; KEY_LEN]) {
         let mut store = KeyStore::default();
         store.forget_if_forked();
-        let key = *store.create(service).unwrap();
+        let key = **store.create(service).unwrap();
         (store, key)
     }
 
@@ -548,7 +520,7 @@ mod tests {
         let service = "com.company.fork-test";
         let (mut store, parents_key) = store_with_key(service);
         store.forget_if_forked();
-        assert_eq!(*store.load(service).unwrap(), parents_key, "the owning process keeps its keys");
+        assert_eq!(**store.load(service).unwrap(), parents_key, "the owning process keeps its keys");
 
         // What a forked child sees: pages the kernel wiped, under an index
         // that still lists every service.
@@ -557,17 +529,17 @@ mod tests {
         assert!(store.load(service).is_none(), "a child must not have the parent's key, nor a zeroed one");
         assert!(store.index.is_empty() && store.pages.is_empty() && store.used == 0);
 
-        let childs_key = *store.create(service).unwrap();
+        let childs_key = **store.create(service).unwrap();
         assert_ne!(childs_key, parents_key);
         assert_ne!(childs_key, [0u8; KEY_LEN]);
         store.forget_if_forked();
-        assert_eq!(*store.load(service).unwrap(), childs_key, "the child keeps the key it created");
+        assert_eq!(**store.load(service).unwrap(), childs_key, "the child keeps the key it created");
     }
 
     // What MADV_WIPEONFORK does to a forked child's copy of every page.
     fn wipe_as_fork_does(store: &mut KeyStore) {
         for page in &mut store.pages {
-            for i in 0..page.len / KEY_LEN {
+            for i in 0..page.pages.len() / KEY_LEN {
                 page.block(i).fill(0);
             }
         }
@@ -580,7 +552,7 @@ mod tests {
         assert!(page.intact());
         assert_eq!(*page.block(0), PAGE_MARKER);
         assert_eq!(*page.slot(0), key, "the first key is after the marker, not over it");
-        assert_eq!(page.slots(), page.len / KEY_LEN - 1);
+        assert_eq!(page.slots(), page.pages.len() / KEY_LEN - 1);
         // Filling every slot leaves the marker alone.
         for i in 0..page.slots() {
             page.slot(i).fill(0xff);
@@ -598,7 +570,7 @@ mod tests {
         let (mut store, key) = store_with_key(service);
         store.owner += 1;
         store.forget_if_forked();
-        assert_eq!(*store.load(service).unwrap(), key);
+        assert_eq!(**store.load(service).unwrap(), key);
 
         // The same id with the pages wiped: a forked descendant given the
         // id its ancestor had. It has no keys.

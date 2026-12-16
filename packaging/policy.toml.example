@@ -207,3 +207,70 @@ mode = "prefer"
 # key is refused and a missing one is an error, not "no key here". Quote
 # the service names.
 #"com.company.orders" = "<64 hex chars>"
+
+[session]
+# hkdfguard_encrypt and hkdfguard_decrypt keep each key file's DEK in
+# locked memory between calls (a session). These settings govern them;
+# each is read when a session opens and again by every refresh. A value
+# out of range makes the whole policy invalid.
+#
+# Seconds between refreshes, which re-read the key file and reveal the DEK
+# again through the provider: how long a revoked KEK can go unnoticed.
+# 1 to 300.
+#refresh_seconds = 60
+# Refreshes that may fail in a row before the keys are wiped and calls
+# return HKDFGUARD_ERR_SESSION_SUSPENDED. 0 to 100; 0 keeps the keys
+# however many fail (fail-open), and needs allow_fail_open = true too.
+#max_refresh_failures = 3
+#allow_fail_open = false
+# Seconds a session may go unused before it is wiped. 1 to 86400.
+#idle_seconds = 900
+# Most key files with a session in one process. 1 to 64.
+#max_sessions = 8
+# Refuse to open a session whose keys can't be locked in RAM
+# (RLIMIT_MEMLOCK: give the service LimitMEMLOCK= of at least 1M).
+#require_locked_memory = true
+# Keep session keys in memfd_secret(2) memory, out of the kernel's direct
+# map, or refuse to open a session. Prevents hibernation while mapped;
+# kernels before 6.5 need the secretmem.enable boot parameter.
+#use_secretmem = false
+
+[delivery]
+# Envelope delivery: a DEK delivered to `hkdfguard wrap` encrypted to an
+# ML-KEM-1024 delivery key this host holds for the service, and signed
+# with an ML-DSA-87 key pinned below (--dek-envelope-stdin,
+# --dek-envelope-file). With nothing set here, plaintext delivery
+# (--dek-stdin, --dek-file) works as it always has, and no envelope is
+# accepted for any service. A library older than 0.9.4 refuses a policy
+# that has this table: upgrade the library before the policy.
+#
+# Directory of delivery keys (<service>.dk, and <service>.dk-prev after a
+# rotation) and of replay state (state/<service>.state). The packages
+# create the default as root:hkdfguard-deployers 0750, with state/ 2770;
+# a key_dir of your own needs
+#   install -d -m 0750 -o root -g hkdfguard-deployers <dir>
+#   install -d -m 2770 -o root -g hkdfguard-deployers <dir>/state
+# It must be on persistent storage: a host that loses it has new delivery
+# keys to hand to its pipeline, and no memory of the envelopes it accepted.
+#key_dir = "/var/lib/hkdfguard/delivery"
+# Longest lifetime (expires_at - created_at) an envelope may have, in
+# seconds. One setting for the host. 60 to 86400.
+#max_envelope_lifetime_seconds = 3600
+# How far in the future an envelope's created_at may be, in seconds: the
+# pipeline's clock against this host's. 0 to 3600.
+#clock_skew_seconds = 300
+# The services for which `hkdfguard wrap` refuses a plaintext DEK: a list
+# of service names, or true for every service. Each service listed must
+# have a signer pinned below, and true needs at least one pinned signer,
+# or the policy is invalid. It binds the CLI's wrap only, not an
+# application calling hkdfguard_wrap_dek.
+#require_signed_delivery = ["com.company.orders"]
+
+[delivery.pinned_signers]
+# Who may sign envelopes for each service: the SHA-256 fingerprints of
+# their ML-DSA-87 public keys, 1 to 16 per service.
+# `hkdfguard delivery-signer fingerprint --public-key <file> -sn <service>`
+# prints the line to add. Pin only a key that signs delivery envelopes and
+# nothing else. A service with no entry accepts no envelope. Quote the
+# service names.
+#"com.company.orders" = ["<64 hex chars>"]

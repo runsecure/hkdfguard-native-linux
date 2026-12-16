@@ -2,9 +2,10 @@
 """Black-box fuzzer for the `hkdfguard` CLI: runs the real binary, as a
 separate process, under randomly generated and mutated command lines,
 stdin contents, --dek-file / --secret-file contents and key-file paths --
-`wrap` and `protect` both -- and records every run that crashes (a
-signal), panics, reports an internal error, hangs, or (for `protect`)
-echoes the secret it was given.
+`wrap`, `protect` and `decrypt` -- and records every run that crashes (a
+signal), panics, reports an internal error, hangs, (for `protect`)
+echoes the secret it was given, or (for `decrypt`) fails yet writes to
+stdout.
 An ordinary refusal (exit 1 or 2 with a message) is the expected outcome
 of most runs and is not a finding.
 
@@ -41,8 +42,19 @@ FLAGS = [
     "--group", "-g", "--fingerprint", "-fp", "--help", "-h", "help", "--", "-", "---", "--Service-Name",
     "--service-name=x", "-sn=x", "--dek-stdin=1",
     "--secret-name", "-sid", "--secret-stdin", "--secret-file", "--base64", "--stdout", "--secret-name=x",
+    "--algorithm", "-alg", "--value", "-v", "--value-stdin", "--value-file", "--purpose", "--aad-hex", "--raw",
+    "aesgcm256", "chachapoly", "configuration", "cache", "none",
+    # Envelope delivery (docs/specs/dek-delivery-v1.md §8).
+    "--dek-envelope-stdin", "--dek-envelope-file", "--public-key-out", "--private-key-out", "--public-key", "--to",
+    "--to-fingerprint", "--expires-in", "--out", "--sign-key", "--unsigned", "--signer-public-key", "--message-out",
+    "--mu-out", "--envelope", "--signature", "create", "rotate", "show", "--previous", "fingerprint", "15m", "1h", "59", "86401", "--expires-in=1h",
 ]
-SUBCOMMANDS = ["provision", "wrap", "protect", "retire", "Wrap", "Protect", "unwrap", "", "--help", "help", "-h"]
+SUBCOMMANDS = [
+    "provision", "wrap", "protect", "retire", "decrypt", "Wrap", "Protect", "Decrypt", "unwrap", "", "--help", "help", "-h",
+    "delivery-key", "delivery-signer", "signer-key", "seal-dek", "attach-signature", "Seal-Dek", "delivery",
+]
+ALGORITHMS = ["aesgcm256", "chachapoly", "aesgcm256", "chachapoly", "aes-256-gcm", "AESGCM256", "", "1", "chacha"]
+PURPOSES = ["configuration", "cache", "none", "Configuration", "", "secrets"]
 SECRET_NAMES = ["vault.password", "ssl.certificate", "a", "0", "db_admin-2", "x" * 64]
 SECRET_NAME_POOL = SECRET_NAMES + [
     "", "Vault.password", "VAULT", "x" * 65, "x" * 4096, "a b", "a/b", "a\tb", "pässword", "🔑", "-", ".", "..",
@@ -203,21 +215,52 @@ class Worker:
             return b""
         return bytes(r.randrange(256) for _ in range(r.randrange(1, 70)))
 
+    def value(self):
+        """What `decrypt` might be given: base64 of every length around the
+        28-byte minimum, a port's prefix, line endings, the URL-safe
+        alphabet, or junk."""
+        r = self.rng
+        kind = r.randrange(8)
+        raw = os.urandom(r.choice([0, 1, 27, 28, 29, 40, 75, 200, 4000]))
+        text = base64.b64encode(raw)
+        if kind == 1:
+            return b"enc::v3::" + text
+        if kind == 2:
+            return text + r.choice([b"\n", b"\r\n", b"\n\n", b" "])
+        if kind == 3:
+            return base64.urlsafe_b64encode(raw)
+        if kind == 4:
+            return text.rstrip(b"=")
+        if kind == 5:
+            return bytes(r.randrange(256) for _ in range(r.randrange(1, 70)))
+        if kind == 6:
+            return b"A" * r.choice([(1 << 20) - 1, 1 << 20, (1 << 20) + 1])
+        return text
+
     def structured(self):
         """A mostly valid command line, then mutated."""
         r = self.rng
-        sub = r.choice(["wrap", "wrap", "wrap", "protect", "protect", "protect", "provision", "retire"])
+        sub = r.choice(["wrap", "wrap", "wrap", "protect", "protect", "protect", "provision", "retire", "decrypt", "decrypt"])
         svc = r.choice(SERVICES + SERVICE_POOL[:4]) if r.random() < 0.8 else r.choice(SERVICE_POOL)
         argv = [sub]
         stdin = None
         if sub == "wrap":
             argv += [r.choice(["--key-file-path", "-kf"]), self.key_path()]
             argv += [r.choice(["--service-name", "-sn"]), svc]
-            if r.random() < 0.6:
+            source = r.random()
+            if source < 0.5:
                 argv.append("--dek-stdin")
                 stdin = self.stdin_content()
-            else:
+            elif source < 0.8:
                 argv += ["--dek-file", self.dek_file()]
+            elif source < 0.9:
+                # An envelope: whatever the DEK inputs are, as raw bytes.
+                # Never accepted (no delivery key, no pinned signer here),
+                # so the key file must never be written.
+                argv.append("--dek-envelope-stdin")
+                stdin = self.stdin_content()
+            else:
+                argv += ["--dek-envelope-file", self.dek_file()]
             if r.random() < 0.3:
                 argv.append(r.choice(["--force", "-f"]))
             if r.random() < 0.3:
@@ -245,6 +288,37 @@ class Worker:
                     argv += [r.choice(["--group", "-g"]), r.choice(GROUP_POOL)]
             if r.random() < 0.3:
                 argv += [r.choice(["--fingerprint", "-fp"]), r.choice(fingerprint_pool())]
+        elif sub == "decrypt":
+            argv += [r.choice(["--key-file-path", "-kf"]), self.key_path()]
+            argv += [r.choice(["--service-name", "-sn"]), svc]
+            argv += [r.choice(["--algorithm", "-alg"]), r.choice(ALGORITHMS)]
+            k = r.randrange(10)
+            if k < 6:
+                argv += [r.choice(["--secret-name", "-sid"]), r.choice(SECRET_NAMES + ["ConnectionStrings:Db", "Café", "x" * 300])]
+                if r.random() < 0.5:
+                    argv += ["--purpose", r.choice(PURPOSES)]
+            elif k < 8:
+                argv += ["--purpose", "none"]
+            else:
+                argv += ["--aad-hex", r.choice(["", "00", "abcd", "0", "zz", "41" * 600])]
+            value = self.value()
+            v = r.randrange(3)
+            if v == 0 and b"\0" not in value and len(value) < 100000:
+                argv += [r.choice(["--value", "-v"]), value]
+            elif v == 1:
+                argv.append("--value-stdin")
+                stdin = value
+            else:
+                if r.randrange(6) == 0:
+                    path = r.choice(["/dev/null", "/dev/zero", "/nonexistent", self.deks, "/proc/self/status", ""])
+                else:
+                    self.n += 1
+                    path = os.path.join(self.deks, f"s{self.n}.value")
+                    with open(path, "wb") as f:
+                        f.write(value)
+                argv += ["--value-file", path]
+            if r.random() < 0.4:
+                argv.append(r.choice(["--raw", "--base64"]))
         elif sub == "provision":
             argv += [r.choice(["--service-name", "-sn"]), svc]
         else:
@@ -303,6 +377,8 @@ class Worker:
             finding = f"exit {rc}"
         elif argv[:1] == [b"protect"] and stdin and len(stdin.strip()) >= 8 and stdin.strip() in out + err:
             finding = "secret echoed"  # the secret (or its base64) must never appear in output
+        elif argv[:1] == [b"decrypt"] and rc != 0 and out:
+            finding = "decrypt failed but wrote to stdout"
         if finding:
             key = finding + ":" + (err.split(b"panicked at")[1][:80].decode("utf-8", "replace") if b"panicked at" in err else "")
             self.record(key, finding, argv, stdin, rc, out, err)

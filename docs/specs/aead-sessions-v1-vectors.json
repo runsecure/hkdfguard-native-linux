@@ -1,0 +1,315 @@
+{
+  "spec": "docs/specs/aead-sessions-v1.md",
+  "generator": "docs/specs/aead-sessions-v1-vectors.mjs (Node crypto / OpenSSL)",
+  "dek": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "chachapoly_key": {
+    "kdf_input": "00000001686b646667756172642d616561642d7631000200000100",
+    "key": "3340163587cce023f05a682ae667ee461d34efc8209df1c33d5aa819d0922bfe"
+  },
+  "valid": [
+    {
+      "id": "aesgcm256-empty",
+      "algorithm": 1,
+      "algorithm_name": "aesgcm256",
+      "nonce": "101112131415161718191a1b",
+      "aad": "",
+      "plaintext": "",
+      "value": "EBESExQVFhcYGRobAY9enWbm++wDiW7ksejQMA=="
+    },
+    {
+      "id": "aesgcm256-short-with-aad",
+      "algorithm": 1,
+      "algorithm_name": "aesgcm256",
+      "nonce": "202122232425262728292a2b",
+      "aad": "6f72646572732f7631",
+      "plaintext": "686b646667756172642073657373696f6e2074657374",
+      "value": "ICEiIyQlJicoKSorulHCFgvte3x+XDGrsmudlr5pmPn09D5fcCOJ7qVS9tWlSwAk2Kc="
+    },
+    {
+      "id": "aesgcm256-1KiB-no-aad",
+      "algorithm": 1,
+      "algorithm_name": "aesgcm256",
+      "nonce": "303132333435363738393a3b",
+      "aad": "",
+      "plaintext": "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bcc3cad1d8dfe6edf4fb020910171e252c333a41484f565d646b727980878e959ca3aab1b8bfc6cdd4dbe2e9f0f7fe050c131a21282f363d444b525960676e757c838a91989fa6adb4bbc2c9d0d7dee5ecf3fa01080f161d242b323940474e555c636a71787f868d949ba2a9b0b7bec5ccd3dae1e8eff6fd040b121920272e353c434a51585f666d747b828990979ea5acb3bac1c8cfd6dde4ebf2f900070e151c232a31383f464d545b626970777e858c939aa1a8afb6bdc4cbd2d9e0e7eef5fc030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bcc3cad1d8dfe6edf4fb020910171e252c333a41484f565d646b727980878e959ca3aab1b8bfc6cdd4dbe2e9f0f7fe050c131a21282f363d444b525960676e757c838a91989fa6adb4bbc2c9d0d7dee5ecf3fa01080f161d242b323940474e555c636a71787f868d949ba2a9b0b7bec5ccd3dae1e8eff6fd040b121920272e353c434a51585f666d747b828990979ea5acb3bac1c8cfd6dde4ebf2f900070e151c232a31383f464d545b626970777e858c939aa1a8afb6bdc4cbd2d9e0e7eef5fc030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bcc3cad1d8dfe6edf4fb020910171e252c333a41484f565d646b727980878e959ca3aab1b8bfc6cdd4dbe2e9f0f7fe050c131a21282f363d444b525960676e757c838a91989fa6adb4bbc2c9d0d7dee5ecf3fa01080f161d242b323940474e555c636a71787f868d949ba2a9b0b7bec5ccd3dae1e8eff6fd040b121920272e353c434a51585f666d747b828990979ea5acb3bac1c8cfd6dde4ebf2f900070e151c232a31383f464d545b626970777e858c939aa1a8afb6bdc4cbd2d9e0e7eef5fc030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bcc3cad1d8dfe6edf4fb020910171e252c333a41484f565d646b727980878e959ca3aab1b8bfc6cdd4dbe2e9f0f7fe050c131a21282f363d444b525960676e757c838a91989fa6adb4bbc2c9d0d7dee5ecf3fa01080f161d242b323940474e555c636a71787f868d949ba2a9b0b7bec5ccd3dae1e8eff6fd040b121920272e353c434a51585f666d747b828990979ea5acb3bac1c8cfd6dde4ebf2f900070e151c232a31383f464d545b626970777e858c939aa1a8afb6bdc4cbd2d9e0e7eef5fc",
+      "value": "MDEyMzQ1Njc4OTo7sD8g2PZJZzcRcce8RcdbBO9dzt9MqNmhjAzojC99q+Kgiv2c08aWs7UGO3lN+JZh/RY8IUTHuKMm0vj05+bkSJOsb1dLT9rLCxmQRnFxWewP43FLzJNPu26UQjLk3op0aB3noe++ytmFS/Kg8wnsHSx+b3F/cF6seQLl1jg9ApBw2EyNPOWLuw98gqkgAjDXqeLsUnhI0PTEqn9GsafiR3+lOSfIySmxPuq+gkc4wRsSMBk3OIndl1g8/Dc+MYvUwmPmfEJvoFFXuettWshev7yi4Fyxhh354jGYpUvhx797TgqladBc4OVlLkqXcDg7WuulPnoSs7xPR1bVt/VE2o2KuWQq89ATY7uQML3smdRZcbTawTFMaDckXw+jTlDZ1zqGatFkdXTAtT+dAgezEI/DaAT7VEshKCcStbgVTmiYB4IOgvUe0QD6iL7PkqUzhnrG7xaWpmiaRzqrlnQBQ9l2ObzFtZhK6EfCCprjtynKKroO0MAL/FTrizZZvuIFX69npF116Il24qH6mSTY0Mz9xxHSQybjAq/KphwsXccbqCniBYxjI6MFwg9pGscVak+dZ5tShzJSbmSniU7yVIWvl9lNzzxZY6a7PdeAtTRvDsLaUifPq/WCMbTFijFUAcxtEsF+hpRXvGOW7kvoUvdVa/B9ZKjVG01pdjbBpwpBstOd8rWzgaRImoLFmQSGHR9rlFhs7KolSJhOeVsaWVKBAyD/sziD6Gz7fAPgz/V0XFuzHoiQt2Q1Gg3JxcnnEuihN3HrunW47VN1FD9q2/EYapevq858PxntitYX3DbPPiOkqS93abo04bf1yc6Jrsj1rYb/XndnJmhPceA+jQxkNXpt4RwETHsgSWOQN5A4SlQzC/vA9xLvT25jXOy5Bf1zMUxZADk65ymezd7eJ4d50Eaex/7h7BD5J6BPmm7ZkAs4XX3hCVg3eRuE5Yw9F4wbTnTeWCZqWkdPwBQRJ1GFPPBYd20ElYe3fYnkQvRoc7BNmXeqVLYDxdAdhbNIOjom+94R6LqAFLKOCtWkk8o5HPrdvc59NfVpszBYewAkV628ypadNozI/0PgCMGNS6Ze9W41VR9u2T24FCkbq/YrRCYPavJ4Y3leprfsjI80MnAYFIfj7qXf+EXJdzKagGJjxTCsSRepRHcPUSqKsmcKfIE+68aVUbXW0HBEsXZFLbCfLqzUrchHhbKkD91uxVBfrJf6zfxys2n1eZFDvkNYaq6U47B9GD6psx8+jVdwUrByFEwWCZ3/7U0sHvLInNX+2imJGd5dM4kmq0O0WJ+6peTzuR0od2KOsSnjmPsGmXDqmoXb7AfqwI9fRg1f0gOIkyRkgoudFCKwAGQwN4zOTM1d8trR/l7Y+z2z9gQ="
+    },
+    {
+      "id": "chachapoly-empty",
+      "algorithm": 2,
+      "algorithm_name": "chachapoly",
+      "nonce": "404142434445464748494a4b",
+      "aad": "",
+      "plaintext": "",
+      "value": "QEFCQ0RFRkdISUpLjJVbkgy/Tg1xqlAKDgL4nQ=="
+    },
+    {
+      "id": "chachapoly-short-with-aad",
+      "algorithm": 2,
+      "algorithm_name": "chachapoly",
+      "nonce": "505152535455565758595a5b",
+      "aad": "6f72646572732f7631",
+      "plaintext": "686b646667756172642073657373696f6e2074657374",
+      "value": "UFFSU1RVVldYWVpbAeUmp8Sx7MTKb8EfozQJIAiWlWiZbdAL/6TDR3YAK31OEtGJpzU="
+    },
+    {
+      "id": "chachapoly-1KiB-no-aad",
+      "algorithm": 2,
+      "algorithm_name": "chachapoly",
+      "nonce": "606162636465666768696a6b",
+      "aad": "",
+      "plaintext": "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bcc3cad1d8dfe6edf4fb020910171e252c333a41484f565d646b727980878e959ca3aab1b8bfc6cdd4dbe2e9f0f7fe050c131a21282f363d444b525960676e757c838a91989fa6adb4bbc2c9d0d7dee5ecf3fa01080f161d242b323940474e555c636a71787f868d949ba2a9b0b7bec5ccd3dae1e8eff6fd040b121920272e353c434a51585f666d747b828990979ea5acb3bac1c8cfd6dde4ebf2f900070e151c232a31383f464d545b626970777e858c939aa1a8afb6bdc4cbd2d9e0e7eef5fc030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bcc3cad1d8dfe6edf4fb020910171e252c333a41484f565d646b727980878e959ca3aab1b8bfc6cdd4dbe2e9f0f7fe050c131a21282f363d444b525960676e757c838a91989fa6adb4bbc2c9d0d7dee5ecf3fa01080f161d242b323940474e555c636a71787f868d949ba2a9b0b7bec5ccd3dae1e8eff6fd040b121920272e353c434a51585f666d747b828990979ea5acb3bac1c8cfd6dde4ebf2f900070e151c232a31383f464d545b626970777e858c939aa1a8afb6bdc4cbd2d9e0e7eef5fc030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bcc3cad1d8dfe6edf4fb020910171e252c333a41484f565d646b727980878e959ca3aab1b8bfc6cdd4dbe2e9f0f7fe050c131a21282f363d444b525960676e757c838a91989fa6adb4bbc2c9d0d7dee5ecf3fa01080f161d242b323940474e555c636a71787f868d949ba2a9b0b7bec5ccd3dae1e8eff6fd040b121920272e353c434a51585f666d747b828990979ea5acb3bac1c8cfd6dde4ebf2f900070e151c232a31383f464d545b626970777e858c939aa1a8afb6bdc4cbd2d9e0e7eef5fc030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bcc3cad1d8dfe6edf4fb020910171e252c333a41484f565d646b727980878e959ca3aab1b8bfc6cdd4dbe2e9f0f7fe050c131a21282f363d444b525960676e757c838a91989fa6adb4bbc2c9d0d7dee5ecf3fa01080f161d242b323940474e555c636a71787f868d949ba2a9b0b7bec5ccd3dae1e8eff6fd040b121920272e353c434a51585f666d747b828990979ea5acb3bac1c8cfd6dde4ebf2f900070e151c232a31383f464d545b626970777e858c939aa1a8afb6bdc4cbd2d9e0e7eef5fc",
+      "value": "YGFiY2RlZmdoaWpre5L9idmeU64cg95k/3qYcxo5p1TgjEXgIXUXkd4YvPvQ4tl+RZBhP6OWM6NKF3Lg8VEWmyHpIZ39w/XZj1IO+CXL2vyMfGA9Ca8EDR7CpqOP6hBjdovYsDiic0S+2Esta1csJEiKCtt1nr8lzT9GVJ9wOxbg+RbRmwq3DYRQXazVtVyBCZC0T2JUc/Q/5O2yET6V9aHzwoA/3f76/KD+m+wPXtyHumc53zk0Em9Jn1YgGqEydqcQyi2W7WiRzBiwtSe8ay8wDCv975j1cmXgxApmjusL8A1UjhlgCVAxnwzptxlnz9+IA2DJfXJd+t6eOHTj4W/FQcbvQ4yuJr8L4+Vxd4W9YbuU0WTEMKzDpMC3h+NnklKJUNNPbekKdjTo/2MbxBMC4pQhTE1HNobpTlVXnP82gSE/XMWYhD/ijdLPIOcF9VNVuL4YZROvFVBUE1Meo60eM2zs5UvcLj+OJu4gdOgcN+SHvdHsHRpudPtB6rp4wimEGilPTLBIrm2oNyTljacWIBKz5HZRVoEm6Z4EXa/Ly2Fs7hM5sqYVHoxQHusRb618797vVEeaujHtd4orscEksmBg3/VyBRDO/7hO2OJ0p8ssHnEqXAw2G4T3VRXod65hQgp7/xaahTB31XOr723hIP/ZC5zN0zh6+yIERMECG1JaJm4gbG2tetaQQRHQeODYQnEyEdzDDT4v4J3cSW1q0M4a1gWg2PgKnsnns5P/POFQdULfHUc0GZLhWF8e3nWFAmQ2LRWM3Dn/RQy0JMcRzbPBOn7KAxOn+bf2cfXh+D7m0k2w1L2tOlF5PtTzIcJe63cwqZhOYLbCx7eKZYW0aGoETFdPLmFamYw1drVi2D6u0NJ905e1haTfrqKdE96c5puJQfJh1OkbnocXagPZ0cGPc5TKsV96oNW/+62kCwkU2gqR9cnHaWTQFcy23CHqjgjdpfbsDTUReYvr3jB+VFFRjCFx0z7PgxOyalRYqIhbSPc2oNPok0EUBqFkzpacXY70gE0qBlOC1ScgOoX/wjh9stTXSToYR3jMnFACjy1Pm0uixEKvw8Vh8owuyNoZIDbXW7msF6G4itF5rPiJEjzfpDQ2PVE+FgRnfEulQcWXs7jotlnGtqgkYIytZPDPZyZdjj5iBMifEIYeqivFFX41VNVw7WE7pIG/8klKy5VvenlStw+AWSb5Y4xrnos6rx+hRf33NqFp0Zn8CkI7y1LawK1yYXuaJSOCpgT0t1N/I7SBXCcYT2ocA2siBbTVC2WSzkw++wly/qnR7VID6UTtsmNHcZQJEmG+GXtboDqutdyi+Z+8KyGhQOEHbKW5h4V3K7L4FHAwsfu/Fs2c1NIqeWBilmf79DanCF7IO35gg3VOm+P22lw="
+    }
+  ],
+  "invalid": [
+    {
+      "id": "tag-bit-flip",
+      "algorithm": 1,
+      "value": "ICEiIyQlJicoKSorulHCFgvte3x+XDGrsmudlr5pmPn09D5fcCOJ7qVS9tWlSwAk2KY=",
+      "aad": "6f72646572732f7631",
+      "expect": "CIPHERTEXT_AUTH_FAILED",
+      "why": "last tag byte flipped"
+    },
+    {
+      "id": "ciphertext-bit-flip",
+      "algorithm": 1,
+      "value": "ICEiIyQlJicoKSorOlHCFgvte3x+XDGrsmudlr5pmPn09D5fcCOJ7qVS9tWlSwAk2Kc=",
+      "aad": "6f72646572732f7631",
+      "expect": "CIPHERTEXT_AUTH_FAILED",
+      "why": "first ciphertext byte flipped"
+    },
+    {
+      "id": "nonce-bit-flip",
+      "algorithm": 1,
+      "value": "ISEiIyQlJicoKSorulHCFgvte3x+XDGrsmudlr5pmPn09D5fcCOJ7qVS9tWlSwAk2Kc=",
+      "aad": "6f72646572732f7631",
+      "expect": "CIPHERTEXT_AUTH_FAILED",
+      "why": "first nonce byte flipped"
+    },
+    {
+      "id": "wrong-aad",
+      "algorithm": 1,
+      "value": "ICEiIyQlJicoKSorulHCFgvte3x+XDGrsmudlr5pmPn09D5fcCOJ7qVS9tWlSwAk2Kc=",
+      "aad": "6f72646572732f7632",
+      "expect": "CIPHERTEXT_AUTH_FAILED",
+      "why": "AAD differs from the one sealed with"
+    },
+    {
+      "id": "missing-aad",
+      "algorithm": 1,
+      "value": "ICEiIyQlJicoKSorulHCFgvte3x+XDGrsmudlr5pmPn09D5fcCOJ7qVS9tWlSwAk2Kc=",
+      "aad": "",
+      "expect": "CIPHERTEXT_AUTH_FAILED",
+      "why": "AAD omitted"
+    },
+    {
+      "id": "wrong-algorithm",
+      "algorithm": 2,
+      "value": "ICEiIyQlJicoKSorulHCFgvte3x+XDGrsmudlr5pmPn09D5fcCOJ7qVS9tWlSwAk2Kc=",
+      "aad": "6f72646572732f7631",
+      "expect": "CIPHERTEXT_AUTH_FAILED",
+      "why": "an aesgcm256 value decrypted as chachapoly: different cipher and key"
+    },
+    {
+      "id": "truncated-by-one",
+      "algorithm": 1,
+      "value": "ICEiIyQlJicoKSorulHCFgvte3x+XDGrsmudlr5pmPn09D5fcCOJ7qVS9tWlSwAk2A==",
+      "aad": "6f72646572732f7631",
+      "expect": "CIPHERTEXT_AUTH_FAILED",
+      "why": "one byte short: still parses, tag no longer verifies"
+    },
+    {
+      "id": "too-short",
+      "algorithm": 1,
+      "value": "ICEiIyQlJicoKSorulHCFgvte3x+XDGrsmud",
+      "aad": "6f72646572732f7631",
+      "expect": "CIPHERTEXT_MALFORMED",
+      "why": "27 bytes decoded: shorter than the 28-byte minimum"
+    },
+    {
+      "id": "empty",
+      "algorithm": 1,
+      "value": "",
+      "aad": "6f72646572732f7631",
+      "expect": "CIPHERTEXT_MALFORMED",
+      "why": "zero-length input"
+    },
+    {
+      "id": "enc-prefix",
+      "algorithm": 1,
+      "value": "enc::v3::ICEiIyQlJicoKSorulHCFgvte3x+XDGrsmudlr5pmPn09D5fcCOJ7qVS9tWlSwAk2Kc=",
+      "aad": "6f72646572732f7631",
+      "expect": "CIPHERTEXT_MALFORMED",
+      "why": "the enc::v<n>:: prefix is the caller's to strip"
+    },
+    {
+      "id": "unpadded",
+      "algorithm": 1,
+      "value": "ICEiIyQlJicoKSorulHCFgvte3x+XDGrsmudlr5pmPn09D5fcCOJ7qVS9tWlSwAk2Kc",
+      "aad": "6f72646572732f7631",
+      "expect": "CIPHERTEXT_MALFORMED",
+      "why": "base64 must be padded"
+    },
+    {
+      "id": "url-safe-alphabet",
+      "algorithm": 1,
+      "value": "-_8iIyQlJicoKSorulHCFgvte3x-XDGrsmudlr5pmPn09D5fcCOJ7qVS9tWlSwAk2Kc=",
+      "aad": "6f72646572732f7631",
+      "expect": "CIPHERTEXT_MALFORMED",
+      "why": "'-' and '_' are not in the standard alphabet"
+    },
+    {
+      "id": "embedded-newline",
+      "algorithm": 1,
+      "value": "ICEiIyQl\nJicoKSorulHCFgvte3x+XDGrsmudlr5pmPn09D5fcCOJ7qVS9tWlSwAk2Kc=",
+      "aad": "6f72646572732f7631",
+      "expect": "CIPHERTEXT_MALFORMED",
+      "why": "no whitespace is accepted"
+    },
+    {
+      "id": "trailing-newline",
+      "algorithm": 1,
+      "value": "ICEiIyQlJicoKSorulHCFgvte3x+XDGrsmudlr5pmPn09D5fcCOJ7qVS9tWlSwAk2Kc=\n",
+      "aad": "6f72646572732f7631",
+      "expect": "CIPHERTEXT_MALFORMED",
+      "why": "the library accepts no whitespace; the CLI strips one line ending from stdin or a file"
+    },
+    {
+      "id": "unknown-algorithm-0",
+      "algorithm": 0,
+      "value": "ICEiIyQlJicoKSorulHCFgvte3x+XDGrsmudlr5pmPn09D5fcCOJ7qVS9tWlSwAk2Kc=",
+      "aad": "6f72646572732f7631",
+      "expect": "ALGORITHM_UNSUPPORTED",
+      "why": "algorithm 0 is not assigned"
+    },
+    {
+      "id": "unknown-algorithm-3",
+      "algorithm": 3,
+      "value": "ICEiIyQlJicoKSorulHCFgvte3x+XDGrsmudlr5pmPn09D5fcCOJ7qVS9tWlSwAk2Kc=",
+      "aad": "6f72646572732f7631",
+      "expect": "ALGORITHM_UNSUPPORTED",
+      "why": "algorithm 3 is not assigned"
+    }
+  ],
+  "cli": {
+    "note": "Each case: wrap `dek` into a key file with `hkdfguard wrap`, then run `decrypt` with these values. Expected output is `plaintext`.",
+    "valid": [
+      {
+        "id": "aesgcm256-configuration",
+        "algorithm": "aesgcm256",
+        "purpose": "configuration",
+        "secret_name": "ConnectionStrings:Db",
+        "aad": "486b646647756172642e456e63727970746564436f6e66696775726174696f6e3a434f4e4e454354494f4e535452494e47533a4442",
+        "value": "cHFyc3R1dnd4eXp7ROLIUda7oVAmBF+8pSXDucxb/t1l6D/NyvxdeSfYZEwKdQ7xo7dETfTBER5G9o2bgd3DP59sa9I+wmG+SdqDDbZ6PcDkDcVa",
+        "plaintext": "5365727665723d64622e696e7465726e616c3b50617373776f72643d636f727265637420686f727365206261747465727920737461706c65",
+        "plaintext_is_text": true
+      },
+      {
+        "id": "aesgcm256-short",
+        "algorithm": "aesgcm256",
+        "purpose": "configuration",
+        "secret_name": "Api:Key",
+        "aad": "486b646647756172642e456e63727970746564436f6e66696775726174696f6e3a4150493a4b4559",
+        "value": "gIGCg4SFhoeIiYqLC4hfKXKjWwpwe8oRAVIoMnuYtQUo",
+        "plaintext": "6b2d313233",
+        "plaintext_is_text": true
+      },
+      {
+        "id": "aesgcm256-cache",
+        "algorithm": "aesgcm256",
+        "purpose": "cache",
+        "secret_name": "session-token",
+        "aad": "486b646647756172642e43616368653a53455353494f4e2d544f4b454e",
+        "value": "kJGSk5SVlpeYmZqbgqWeYFn7nQFWOvyUIZZnrGgE6QgVmok=",
+        "plaintext": "746f6b5f616263",
+        "plaintext_is_text": true
+      },
+      {
+        "id": "chachapoly-configuration",
+        "algorithm": "chachapoly",
+        "purpose": "configuration",
+        "secret_name": "ConnectionStrings:Db",
+        "aad": "486b646647756172642e456e63727970746564436f6e66696775726174696f6e3a434f4e4e454354494f4e535452494e47533a4442",
+        "value": "oKGio6SlpqeoqaqriZrIPSLNsso830rJyf1nPPjlNRJob7oVBS6AH3Bb0zoc1Row+GSwGgUd2Se9hAc+xqLCEYPGCMHwn31P0O6x7ImW2pXPnYHz",
+        "plaintext": "5365727665723d64622e696e7465726e616c3b50617373776f72643d636f727265637420686f727365206261747465727920737461706c65",
+        "plaintext_is_text": true
+      },
+      {
+        "id": "aesgcm256-non-ascii-name",
+        "algorithm": "aesgcm256",
+        "purpose": "configuration",
+        "secret_name": "Café",
+        "aad": "486b646647756172642e456e63727970746564436f6e66696775726174696f6e3a434146c3a9",
+        "value": "sLGys7S1tre4ubq7+ieZA4GoGI9idCja3T+Esolg2vE7rg==",
+        "plaintext": "6372c3a86d65",
+        "plaintext_is_text": true
+      },
+      {
+        "id": "aesgcm256-binary-plaintext",
+        "algorithm": "aesgcm256",
+        "purpose": "configuration",
+        "secret_name": "Blob",
+        "aad": "486b646647756172642e456e63727970746564436f6e66696775726174696f6e3a424c4f42",
+        "value": "wMHCw8TFxsfIycrLALc8PEUyFo9pLaqRM4pLoqcqd3sPXqI=",
+        "plaintext": "00ff1b5b324a80",
+        "plaintext_is_text": false
+      }
+    ],
+    "equivalent_names": [
+      {
+        "id": "ascii-case-folds",
+        "of": "aesgcm256-configuration",
+        "secret_name": "connectionstrings:db",
+        "why": "only ASCII a-z is upper-cased, so this is the same AAD"
+      }
+    ],
+    "invalid": [
+      {
+        "id": "wrong-secret-name",
+        "of": "aesgcm256-configuration",
+        "secret_name": "ConnectionStrings:Other",
+        "expect": "CIPHERTEXT_AUTH_FAILED"
+      },
+      {
+        "id": "non-ascii-case-differs",
+        "of": "aesgcm256-non-ascii-name",
+        "secret_name": "CAFÉ",
+        "expect": "CIPHERTEXT_AUTH_FAILED",
+        "why": "É is not ASCII, so it is not folded: different AAD"
+      },
+      {
+        "id": "wrong-purpose",
+        "of": "aesgcm256-cache",
+        "purpose": "configuration",
+        "expect": "CIPHERTEXT_AUTH_FAILED"
+      },
+      {
+        "id": "wrong-algorithm",
+        "of": "chachapoly-configuration",
+        "algorithm": "aesgcm256",
+        "expect": "CIPHERTEXT_AUTH_FAILED",
+        "why": "nothing in the value names its algorithm, so a wrong one fails authentication"
+      },
+      {
+        "id": "binary-as-text",
+        "of": "aesgcm256-binary-plaintext",
+        "output": "text",
+        "expect": "PLAINTEXT_NOT_TEXT",
+        "why": "not valid UTF-8: text mode refuses and prints nothing; --raw or --base64 succeed"
+      },
+      {
+        "id": "enc-prefix",
+        "of": "aesgcm256-configuration",
+        "value_prefix": "enc::v3::",
+        "expect": "VALUE_MALFORMED",
+        "why": "the value is bare base64; strip the enc::v<n>:: prefix first"
+      },
+      {
+        "id": "bad-base64",
+        "value": "not*base64",
+        "expect": "VALUE_MALFORMED"
+      }
+    ]
+  }
+}

@@ -1,0 +1,11 @@
+NIST ACVP known-answer vectors for ML-KEM-1024 (FIPS 203) and ML-DSA-87 (FIPS 204).
+
+Source:   https://github.com/usnistgov/ACVP-Server, gen-val/json-files/<name>/internalProjection.json
+Revision: c719d09ba78c58c8a2083f0967c23fafb2e088bc
+
+Cut down by filter.py in this directory, which copies values and computes none;
+see its header for what is kept. To refresh: python3 tests/data/acvp/filter.py <revision>
+
+Run by the `delivery::acvp` unit tests (docs/specs/dek-delivery-v1.md §12.1) against the
+exact ml-kem and ml-dsa versions Cargo.toml pins: a crate bump that changes any output
+fails the build.
