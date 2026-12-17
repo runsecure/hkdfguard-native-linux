@@ -46,6 +46,7 @@ pub(crate) enum Op {
     Wrap,
     GenerateAndWrap,
     Unwrap,
+    RewrapDek,
     WrapSecret,
     UnwrapSecret,
     OpenFile,
@@ -56,6 +57,8 @@ pub(crate) enum Op {
     RetireKek,
     Encrypt,
     Decrypt,
+    EncryptWrapped,
+    DecryptWrapped,
     SessionRefresh,
     // Envelope delivery. The first four are written only by a build with
     // the `delivery` feature.
@@ -71,13 +74,14 @@ pub(crate) enum Op {
 }
 
 impl Op {
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Op::CreateKek => "hkdfguard_create_kek",
             Op::KekExists => "hkdfguard_kek_exists",
             Op::Wrap => "hkdfguard_wrap_dek",
             Op::GenerateAndWrap => "hkdfguard_generate_and_wrap_dek",
             Op::Unwrap => "hkdfguard_unwrap_dek",
+            Op::RewrapDek => "hkdfguard_rewrap_dek",
             Op::WrapSecret => "hkdfguard_wrap_secret",
             Op::UnwrapSecret => "hkdfguard_unwrap_secret",
             Op::OpenFile => "hkdfguard_open_file",
@@ -90,6 +94,8 @@ impl Op {
             Op::RetireKek => "retire_kek",
             Op::Encrypt => "hkdfguard_encrypt",
             Op::Decrypt => "hkdfguard_decrypt",
+            Op::EncryptWrapped => "hkdfguard_encrypt_wrapped",
+            Op::DecryptWrapped => "hkdfguard_decrypt_wrapped",
             // Not a C function: a session's refresher re-reading its key
             // file and revealing its DEK again, on a thread of its own.
             Op::SessionRefresh => "session_refresh",
@@ -136,6 +142,8 @@ pub(crate) const DELIVERY_KEY_CREATED: u32 = 1013;
 pub(crate) const DELIVERY_KEY_CHANGED: u32 = 1014;
 #[cfg_attr(not(feature = "delivery"), allow(dead_code))]
 pub(crate) const DEK_WRAPPED_FROM_ENVELOPE: u32 = 1015;
+// Re-wrapping (docs/specs/aead-sessions-v1.md §17.7).
+pub(crate) const DEK_REWRAPPED: u32 = 1016;
 pub(crate) const ACCESS_DENIED: u32 = 2000;
 pub(crate) const KEK_INVALID: u32 = 2002;
 pub(crate) const INTEGRITY_FAILURE: u32 = 2003;
@@ -149,6 +157,8 @@ pub(crate) const DECRYPT_AUTH_FAILURES: u32 = 2011;
 #[cfg_attr(not(feature = "delivery"), allow(dead_code))]
 pub(crate) const ENVELOPE_REFUSED: u32 = 2012;
 pub(crate) const PLAINTEXT_DELIVERY_REFUSED: u32 = 2013;
+// DEK age limits (docs/specs/aead-sessions-v1.md §17.7).
+pub(crate) const DEK_AGE_LIMIT: u32 = 2014;
 
 /// syslog severities (RFC 5424), mirroring the Windows events' levels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -284,15 +294,25 @@ pub(crate) fn kek_retired(service: &str, provider: ProviderType, fingerprint: &[
     );
 }
 
+/// A payload's public fields for its audit record: the provider, the KEK
+/// fingerprint, and ` dek_created_at=<seconds>` (empty if it doesn't parse).
+fn payload_fields(payload: &[u8]) -> (&'static str, String, String) {
+    match Payload::from_bytes(payload) {
+        Ok(p) => (p.provider_type.as_str(), hex(&p.fingerprint), format!(" dek_created_at={}", p.dek_created_at)),
+        Err(_) => ("(unknown)", "(unavailable)".to_string(), String::new()),
+    }
+}
+
 /// A DEK was wrapped (`op` is Wrap or GenerateAndWrap) or unwrapped
 /// (`Unwrap`). `payload` is the wrapped payload produced or consumed:
 /// public bytes, from which the provider and KEK fingerprint are read.
 pub(crate) fn dek_operation(op: Op, service: &str, payload: &[u8]) {
-    let (provider, fingerprint) = match Payload::from_bytes(payload) {
-        Ok(p) => (p.provider_type.as_str(), hex(&p.fingerprint)),
-        Err(_) => ("(unknown)", "(unavailable)".to_string()),
-    };
+    let (provider, fingerprint, created) = payload_fields(payload);
     let unwrap = op == Op::Unwrap;
+    // A wrap records when the key it made was created (ADR-0005 decision
+    // 11): the payload is this library's own output, so the value is the
+    // one it wrote.
+    let created = if unwrap { String::new() } else { created };
     // A DEK the caller supplied, through hkdfguard_wrap_dek, arrived in
     // plaintext -- whoever the caller is: `exe=` tells the CLI from an
     // application. A DEK from an envelope is event 1015 instead, and a
@@ -302,12 +322,34 @@ pub(crate) fn dek_operation(op: Op, service: &str, payload: &[u8]) {
         Severity::Info,
         if unwrap { DEK_UNWRAPPED } else { DEK_WRAPPED },
         &format!(
-            "op={} result=OK service={} provider={provider} kek_fingerprint={fingerprint} payload_sha256={}{delivery}",
+            "op={} result=OK service={} provider={provider} kek_fingerprint={fingerprint} payload_sha256={}{created}{delivery}",
             op.name(),
             quote(service.as_bytes()),
             hex(&Sha256::digest(payload))
         ),
         if unwrap { "DEK unwrapped" } else { "DEK wrapped" },
+    );
+}
+
+/// A DEK was re-wrapped under `service`'s current KEK (§17.5): event 1016.
+/// `old` and `new` are the payloads before and after (public bytes);
+/// `key_file` is the file the CLI's `rewrap` replaced, if it was one.
+pub(crate) fn dek_rewrapped(service: &str, old: &[u8], new: &[u8], key_file: Option<&Path>) {
+    let old_fingerprint = Payload::from_bytes(old).map(|p| hex(&p.fingerprint)).unwrap_or_else(|_| "(unavailable)".to_string());
+    let (provider, fingerprint, created) = payload_fields(new);
+    emit_labelled(
+        Severity::Info,
+        DEK_REWRAPPED,
+        &format!(
+            "op={} result=OK service={} old_payload_sha256={} payload_sha256={} old_kek_fingerprint={old_fingerprint} \
+             kek_fingerprint={fingerprint} provider={provider}{created}",
+            Op::RewrapDek.name(),
+            quote(service.as_bytes()),
+            hex(&Sha256::digest(old)),
+            hex(&Sha256::digest(new)),
+        ),
+        key_file.map(|p| ("key_file", p)),
+        "DEK re-wrapped under the service's current KEK: the same DEK, with the same creation time, in a new payload",
     );
 }
 
@@ -387,15 +429,12 @@ impl EnvelopeFields<'_> {
 /// envelope's public fields, and the payload's as event 1002 has them.
 #[cfg(feature = "delivery")]
 pub(crate) fn envelope_wrapped(service: &str, envelope: &EnvelopeFields<'_>, payload: &[u8]) {
-    let (provider, fingerprint) = match Payload::from_bytes(payload) {
-        Ok(p) => (p.provider_type.as_str(), hex(&p.fingerprint)),
-        Err(_) => ("(unknown)", "(unavailable)".to_string()),
-    };
+    let (provider, fingerprint, created) = payload_fields(payload);
     emit(
         Severity::Info,
         DEK_WRAPPED_FROM_ENVELOPE,
         &format!(
-            "op={} result=OK service={} delivery=envelope {} provider={provider} kek_fingerprint={fingerprint} payload_sha256={}",
+            "op={} result=OK service={} delivery=envelope {} provider={provider} kek_fingerprint={fingerprint} payload_sha256={}{created}",
             Op::WrapEnvelope.name(),
             quote(service.as_bytes()),
             envelope.render(),
@@ -465,16 +504,14 @@ pub(crate) fn plaintext_delivery_refused(service: &str) {
 /// DEK events' IDs and fields, plus the secret's name, which is public.
 /// Never the secret.
 pub(crate) fn secret_operation(op: Op, service: &str, name: &str, payload: &[u8]) {
-    let (provider, fingerprint) = match Payload::from_bytes(payload) {
-        Ok(p) => (p.provider_type.as_str(), hex(&p.fingerprint)),
-        Err(_) => ("(unknown)", "(unavailable)".to_string()),
-    };
+    let (provider, fingerprint, created) = payload_fields(payload);
     let unwrap = op == Op::UnwrapSecret;
+    let created = if unwrap { String::new() } else { created };
     emit(
         Severity::Info,
         if unwrap { DEK_UNWRAPPED } else { DEK_WRAPPED },
         &format!(
-            "op={} result=OK service={} secret={} provider={provider} kek_fingerprint={fingerprint} payload_sha256={}",
+            "op={} result=OK service={} secret={} provider={provider} kek_fingerprint={fingerprint} payload_sha256={}{created}",
             op.name(),
             quote(service.as_bytes()),
             quote(name.as_bytes()),
@@ -514,7 +551,15 @@ pub(crate) fn operation_failed(op: Op, service: &str, code: i32) {
             // its key file's payload as hkdfguard_unwrap_dek would.
             // ...and an envelope delivery, which unwraps the delivery
             // key's seed the same way.
-            if !matches!(op, Op::Unwrap | Op::UnwrapSecret | Op::Encrypt | Op::Decrypt | Op::SessionRefresh | Op::WrapEnvelope) {
+            if !matches!(op, Op::Unwrap
+                    | Op::RewrapDek
+                    | Op::UnwrapSecret
+                    | Op::Encrypt
+                    | Op::Decrypt
+                    | Op::EncryptWrapped
+                    | Op::DecryptWrapped
+                    | Op::SessionRefresh
+                    | Op::WrapEnvelope) {
                 return;
             }
             let meaning = match code {
@@ -658,12 +703,47 @@ pub(crate) fn developer_model_key_file(op: Op, path: &Path) {
 // plaintext, caller AAD or a value.
 // ---------------------------------------------------------------------
 
+/// Where a session's DEK comes from, as its records name it: a key file
+/// (`key_file=`, after who called), or a payload the caller passes
+/// (ADR-0005: `key_source=payload` and `payload_sha256=` among the event's
+/// fields, and no `key_file`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum KeySource<'a> {
+    KeyFile(&'a Path),
+    /// A wrapped-key session: the SHA-256 of its payload.
+    Payload(&'a [u8; 32]),
+}
+
+impl KeySource<'_> {
+    /// What the record's sentence calls the key.
+    fn noun(self) -> &'static str {
+        match self {
+            KeySource::KeyFile(_) => "key file",
+            KeySource::Payload(_) => "wrapped key",
+        }
+    }
+
+    fn encrypt_op(self) -> Op {
+        match self {
+            KeySource::KeyFile(_) => Op::Encrypt,
+            KeySource::Payload(_) => Op::EncryptWrapped,
+        }
+    }
+
+    fn decrypt_op(self) -> Op {
+        match self {
+            KeySource::KeyFile(_) => Op::Decrypt,
+            KeySource::Payload(_) => Op::DecryptWrapped,
+        }
+    }
+}
+
 /// What a session runs under, for its opening record.
 pub(crate) struct SessionOpened<'a> {
     pub op: Op,
     pub service: &'a str,
-    pub key_file: &'a Path,
-    /// The key file's payload: public bytes, from which the provider and
+    pub source: KeySource<'a>,
+    /// The session's payload: public bytes, from which the provider and
     /// KEK fingerprint are read, and whose hash ties the session to the
     /// wrap that made it.
     pub payload: &'a [u8],
@@ -677,12 +757,9 @@ pub(crate) struct SessionOpened<'a> {
 /// A session was opened: event 1008, and with fail-open (F = 0) event
 /// 1010 as well.
 pub(crate) fn session_opened(s: &SessionOpened<'_>) {
-    let (provider, fingerprint) = match Payload::from_bytes(s.payload) {
-        Ok(p) => (p.provider_type.as_str(), hex(&p.fingerprint)),
-        Err(_) => ("(unknown)", "(unavailable)".to_string()),
-    };
+    let (provider, fingerprint, created) = payload_fields(s.payload);
     let fields = format!(
-        "op={} result=OK service={} provider={provider} kek_fingerprint={fingerprint} payload_sha256={} \
+        "op={} result=OK service={} provider={provider} kek_fingerprint={fingerprint} payload_sha256={}{created} \
          refresh_seconds={} max_refresh_failures={} idle_seconds={} memory_protection=0x{:02x}",
         s.op.name(),
         quote(s.service.as_bytes()),
@@ -692,13 +769,28 @@ pub(crate) fn session_opened(s: &SessionOpened<'_>) {
         s.idle_seconds,
         s.memory_protection,
     );
-    emit_for_key_file(Severity::Info, SESSION_OPENED, &fields, s.key_file, "session opened: the key file's DEK is cached in protected memory");
+    // 1008 and 1010 carry payload_sha256 for every session.
+    let fields = match s.source {
+        KeySource::KeyFile(_) => fields,
+        KeySource::Payload(_) => format!("{fields} key_source=payload"),
+    };
+    let key_file = match s.source {
+        KeySource::KeyFile(p) => Some(("key_file", p)),
+        KeySource::Payload(_) => None,
+    };
+    emit_labelled(
+        Severity::Info,
+        SESSION_OPENED,
+        &fields,
+        key_file,
+        &format!("session opened: the {}'s DEK is cached in protected memory", s.source.noun()),
+    );
     if s.max_refresh_failures == 0 {
-        emit_for_key_file(
+        emit_labelled(
             Severity::Warning,
             SESSION_FAIL_OPEN,
             &fields,
-            s.key_file,
+            key_file,
             "session opened fail-open (session.max_refresh_failures = 0): its keys are kept however many refreshes \
              fail, so revoking the KEK does not stop this process encrypting and decrypting with them",
         );
@@ -707,7 +799,7 @@ pub(crate) fn session_opened(s: &SessionOpened<'_>) {
 
 /// A suspended session's refresh succeeded: event 1009. `failures` is how
 /// many had failed in a row before it.
-pub(crate) fn session_resumed(service: &str, key_file: &Path, failures: u32) {
+pub(crate) fn session_resumed(service: &str, key_file: KeySource<'_>, failures: u32) {
     emit_for_key_file(
         Severity::Info,
         SESSION_RESUMED,
@@ -720,7 +812,7 @@ pub(crate) fn session_resumed(service: &str, key_file: &Path, failures: u32) {
 /// A refresh read a policy that makes an open session fail-open
 /// (`max_refresh_failures` went from `was` to 0): event 1010, as opening
 /// it under that policy would have written.
-pub(crate) fn session_became_fail_open(service: &str, key_file: &Path, was: u32) {
+pub(crate) fn session_became_fail_open(service: &str, key_file: KeySource<'_>, was: u32) {
     emit_for_key_file(
         Severity::Warning,
         SESSION_FAIL_OPEN,
@@ -747,7 +839,14 @@ pub(crate) enum SuspendReason {
 /// A session's keys were wiped and its calls now fail with
 /// SESSION_SUSPENDED: event 2009. `last_result` is the last failure's code
 /// name, or `TIMEOUT`.
-pub(crate) fn session_suspended(op: Op, service: &str, key_file: &Path, reason: SuspendReason, failures: u32, last_result: &str) {
+pub(crate) fn session_suspended(
+    op: Op,
+    service: &str,
+    key_file: KeySource<'_>,
+    reason: SuspendReason,
+    failures: u32,
+    last_result: &str,
+) {
     let reason = match reason {
         SuspendReason::RefreshFailures => "refresh_failures",
         SuspendReason::Expired => "expired",
@@ -762,8 +861,11 @@ pub(crate) fn session_suspended(op: Op, service: &str, key_file: &Path, reason: 
             quote(service.as_bytes())
         ),
         key_file,
-        "session suspended: its DEK could not be revealed again from the key file and KEK, so its keys were wiped; \
-         encrypt and decrypt with this key file fail until a refresh succeeds",
+        &format!(
+            "session suspended: its DEK could not be revealed again from the {noun} and KEK, so its keys were wiped; \
+             encrypt and decrypt with this {noun} fail until a refresh succeeds",
+            noun = key_file.noun()
+        ),
     );
 }
 
@@ -773,13 +875,13 @@ pub(crate) fn result_name(code: i32) -> &'static str {
 }
 
 /// A key reached its encryption warning threshold: event 1011.
-pub(crate) fn encryption_warning(service: &str, key_file: &Path, algorithm: &str, count: u64, limit: u64) {
+pub(crate) fn encryption_warning(service: &str, key_file: KeySource<'_>, algorithm: &str, count: u64, limit: u64) {
     emit_for_key_file(
         Severity::Warning,
         ENCRYPTION_WARNING,
         &format!(
             "op={} result=OK service={} algorithm={algorithm} count={count} limit={limit}",
-            Op::Encrypt.name(),
+            key_file.encrypt_op().name(),
             quote(service.as_bytes())
         ),
         key_file,
@@ -788,13 +890,13 @@ pub(crate) fn encryption_warning(service: &str, key_file: &Path, algorithm: &str
 }
 
 /// A key reached its encryption limit: event 2010, once per key per process.
-pub(crate) fn encryption_limit(service: &str, key_file: &Path, algorithm: &str, limit: u64) {
+pub(crate) fn encryption_limit(service: &str, key_file: KeySource<'_>, algorithm: &str, limit: u64) {
     emit_for_key_file(
         Severity::Error,
         ENCRYPTION_LIMIT,
         &format!(
             "op={} result=ENCRYPTION_LIMIT_REACHED({}) service={} algorithm={algorithm} limit={limit}",
-            Op::Encrypt.name(),
+            key_file.encrypt_op().name(),
             status::ENCRYPTION_LIMIT_REACHED,
             quote(service.as_bytes())
         ),
@@ -806,24 +908,27 @@ pub(crate) fn encryption_limit(service: &str, key_file: &Path, algorithm: &str, 
 
 /// Decrypt authentication failures on one session: event 2011, written by
 /// the caller at a limited rate. `failures` counts them since the last.
-pub(crate) fn decrypt_auth_failures(service: &str, key_file: &Path, algorithm: &str, failures: u64) {
+pub(crate) fn decrypt_auth_failures(service: &str, key_file: KeySource<'_>, algorithm: &str, failures: u64) {
     emit_for_key_file(
         Severity::Warning,
         DECRYPT_AUTH_FAILURES,
         &format!(
             "op={} result=CIPHERTEXT_AUTH_FAILED({}) service={} algorithm={algorithm} failures={failures}",
-            Op::Decrypt.name(),
+            key_file.decrypt_op().name(),
             status::CIPHERTEXT_AUTH_FAILED,
             quote(service.as_bytes())
         ),
         key_file,
-        "values failed authentication: tampered with, truncated, or decrypted with the wrong AAD, algorithm or key file",
+        &format!(
+            "values failed authentication: tampered with, truncated, or decrypted with the wrong AAD, algorithm or {}",
+            key_file.noun()
+        ),
     );
 }
 
 /// Session key memory could not be locked into RAM and the policy allowed
 /// that: event 1012, once per process. `reason` is the errno's name.
-pub(crate) fn session_memory_unlocked(op: Op, service: &str, key_file: &Path, reason: &str) {
+pub(crate) fn session_memory_unlocked(op: Op, service: &str, key_file: KeySource<'_>, reason: &str) {
     static WRITTEN: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     if WRITTEN.set(()).is_err() {
         return;
@@ -841,15 +946,56 @@ pub(crate) fn session_memory_unlocked(op: Op, service: &str, key_file: &Path, re
 /// A refresh revealed a different DEK from an unchanged key file: event
 /// 2003. The KEK, or the provider answering for it, is not the one that
 /// wrapped the file.
-pub(crate) fn session_dek_mismatch(service: &str, key_file: &Path) {
+pub(crate) fn session_dek_mismatch(service: &str, key_file: KeySource<'_>) {
     emit_for_key_file(
         Severity::Warning,
         INTEGRITY_FAILURE,
         &format!("op={} result=DEK_MISMATCH service={}", Op::SessionRefresh.name(), quote(service.as_bytes())),
         key_file,
-        "a refresh of an unchanged key file revealed a different DEK: the KEK or the provider answering for it is not \
-         the one that wrapped it; the new keys were discarded",
+        &format!(
+            "a refresh of an unchanged {} revealed a different DEK: the KEK or the provider answering for it is not \
+             the one that wrapped it; the new keys were discarded",
+            key_file.noun()
+        ),
     );
+}
+
+/// A DEK refused, or an open session ended, by a `[payloads]` age limit:
+/// event 2014, once per payload and limit per process (the list of those
+/// written is bounded as [`provider_fallback`]'s is). `meaning` is the
+/// refusal's own description.
+pub(crate) fn dek_age_refused(r: &crate::dek_age::Refused<'_>, refusal: crate::dek_age::Refusal, meaning: &str) {
+    static WRITTEN: std::sync::Mutex<Vec<([u8; 32], crate::dek_age::Refusal)>> = std::sync::Mutex::new(Vec::new());
+    let sha256: [u8; 32] = Sha256::digest(r.payload).into();
+    {
+        let mut written = WRITTEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if written.contains(&(sha256, refusal)) {
+            return;
+        }
+        if written.len() >= ONCE_LIST_LIMIT {
+            written.clear();
+        }
+        written.push((sha256, refusal));
+    }
+    let code = refusal.status();
+    let future = if refusal == crate::dek_age::Refusal::Future { " future=true" } else { "" };
+    let fields = format!(
+        "op={} result={}({code}) service={} dek_created_at={} limit={}{future}",
+        r.op.name(),
+        code_name(code),
+        quote(r.service.as_bytes()),
+        r.dek_created_at,
+        refusal.limit()
+    );
+    let message = if r.session_ended {
+        format!("DEK age limit: {meaning}; its session was ended and its keys wiped (logged once per payload and limit)")
+    } else {
+        format!("DEK age limit: {meaning} (logged once per payload and limit)")
+    };
+    match r.source {
+        Some(source) => emit_for_key_file(Severity::Warning, DEK_AGE_LIMIT, &fields, source, &message),
+        None => emit(Severity::Warning, DEK_AGE_LIMIT, &format!("{fields} payload_sha256={}", hex(&sha256)), &message),
+    }
 }
 
 /// This process has made more than `calls` setup calls, each held to at
@@ -873,8 +1019,19 @@ fn emit(severity: Severity, event: u32, fields: &str, message: &str) {
 }
 
 // A session record: `key_file=` is placed as `path=` is, after who called.
-fn emit_for_key_file(severity: Severity, event: u32, fields: &str, key_file: &Path, message: &str) {
-    emit_labelled(severity, event, fields, Some(("key_file", key_file)), message);
+// A wrapped-key session's has `key_source=payload payload_sha256=` at the
+// end of its fields instead.
+fn emit_for_key_file(severity: Severity, event: u32, fields: &str, key_file: KeySource<'_>, message: &str) {
+    match key_file {
+        KeySource::KeyFile(path) => emit_labelled(severity, event, fields, Some(("key_file", path)), message),
+        KeySource::Payload(sha256) => emit_labelled(
+            severity,
+            event,
+            &format!("{fields} key_source=payload payload_sha256={}", hex(sha256)),
+            None,
+            message,
+        ),
+    }
 }
 
 // A record that names a file: `path=` comes after who called, not among the
@@ -1054,6 +1211,8 @@ pub(crate) fn code_name(code: i32) -> &'static str {
         status::CIPHERTEXT_MALFORMED => "CIPHERTEXT_MALFORMED",
         status::CIPHERTEXT_AUTH_FAILED => "CIPHERTEXT_AUTH_FAILED",
         status::MEMORY_PROTECTION_FAILED => "MEMORY_PROTECTION_FAILED",
+        status::KEY_ROTATION_REQUIRED => "KEY_ROTATION_REQUIRED",
+        status::PAYLOAD_EXPIRED => "PAYLOAD_EXPIRED",
         status::DELIVERY_UNSUPPORTED => "DELIVERY_UNSUPPORTED",
         status::DELIVERY_KEY_NOT_FOUND => "DELIVERY_KEY_NOT_FOUND",
         status::ENVELOPE_MALFORMED => "ENVELOPE_MALFORMED",
@@ -1220,7 +1379,7 @@ mod tests {
         }
         // The session ops: payload codes as for unwrap, memory protection
         // as an operation failure, caller mistakes not at all.
-        for op in [Op::Encrypt, Op::Decrypt, Op::SessionRefresh] {
+        for op in [Op::Encrypt, Op::Decrypt, Op::EncryptWrapped, Op::DecryptWrapped, Op::SessionRefresh] {
             for (code, event) in [
                 (status::PAYLOAD_AUTH_FAILED, 2003),
                 (status::KEK_FINGERPRINT_MISMATCH, 2003),

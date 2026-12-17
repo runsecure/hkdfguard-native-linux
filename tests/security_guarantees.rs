@@ -84,7 +84,7 @@ fn buffer_checks_come_before_any_provider_work() {
     with_policy("preferred_order = [\"ephemeral\"]\n[selection]\nmode = \"prefer\"\n[startup_behavior]\nsetup_min_delay_ms = 0\n", || {
         let service = CString::new("com.securitytest.probe").unwrap();
         let dek = [0x42u8; 32];
-        const MAX: c_int = 276; // HKDFGUARD_WRAPPED_MAX_LEN
+        const MAX: c_int = 284; // HKDFGUARD_WRAPPED_MAX_LEN
 
         // No KEK: a pure size probe never reaches the chain.
         assert_eq!(wrap(&service, &dek, &mut [], 0), (status::BUFFER_TOO_SMALL, MAX));

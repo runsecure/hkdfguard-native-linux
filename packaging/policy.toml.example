@@ -227,6 +227,10 @@ mode = "prefer"
 #idle_seconds = 900
 # Most key files with a session in one process. 1 to 64.
 #max_sessions = 8
+# Most wrapped-key sessions (hkdfguard_encrypt_wrapped: a payload the
+# application holds, in place of a key file) in one process, counted apart
+# from max_sessions. 1 to 256.
+#max_wrapped_sessions = 16
 # Refuse to open a session whose keys can't be locked in RAM
 # (RLIMIT_MEMLOCK: give the service LimitMEMLOCK= of at least 1M).
 #require_locked_memory = true
@@ -234,6 +238,23 @@ mode = "prefer"
 # map, or refuse to open a session. Prevents hibernation while mapped;
 # kernels before 6.5 need the secretmem.enable boot parameter.
 #use_secretmem = false
+
+[payloads]
+# DEK age limits, from the creation time the library records in every DEK
+# payload on its first wrap (re-wrapping keeps it), measured on this host's
+# wall clock. Absent (the default) means no limit. 60 to 315360000 (ten
+# years); encrypt_max_age_seconds may not exceed max_age_seconds. While
+# either is set, a payload dated more than 300 seconds ahead is refused.
+# Secret payloads are never limited. A library older than 0.9.4 refuses a
+# policy that has this table, or max_wrapped_sessions: upgrade the library
+# before the policy.
+#
+# Older than this, a DEK no longer encrypts
+# (HKDFGUARD_ERR_KEY_ROTATION_REQUIRED); it still decrypts.
+#encrypt_max_age_seconds = 7776000     # 90 days
+# Older than this, a DEK can't be used at all
+# (HKDFGUARD_ERR_PAYLOAD_EXPIRED): unwrap, encrypt and decrypt all refuse it.
+#max_age_seconds = 63072000            # 2 years
 
 [delivery]
 # Envelope delivery: a DEK delivered to `hkdfguard wrap` encrypted to an

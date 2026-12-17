@@ -20,7 +20,7 @@ and the host is configured ([configuration.md](configuration.md)).
 | **DEK** (data encryption key) | Exactly 32 bytes that your application uses to encrypt its own data. HKDFGuard protects it; it doesn't use it. |
 | **KEK** (key encryption key) | A per-service 256-bit HMAC-SHA-256 key held by the provider (TPM, HSM or secret file). It never leaves the provider. Each payload is encrypted with its own AES-256-GCM key, which the provider derives from the KEK. |
 | **Service name** | Names the KEK, e.g. `com.company.orders`. |
-| **Wrapped DEK** | The DEK encrypted under the service's KEK: up to 276 bytes, safe to store on disk. |
+| **Wrapped DEK** | The DEK encrypted under the service's KEK: up to 284 bytes, safe to store on disk. |
 
 **Service names** are 1 to 128 bytes of ASCII letters, digits and dots, must
 not start with a dot or contain `..`, and are case-insensitive
@@ -89,6 +89,7 @@ hkdfguard provision --service-name|-sn <name>
 hkdfguard wrap --key-file-path|-kf <path> --service-name|-sn <name> \
                (--dek-stdin | --dek-file <path> | --dek-envelope-stdin | --dek-envelope-file <path>) \
                [--group|-g <name>] [--fingerprint|-fp <64 hex chars>] [--force|-f]
+hkdfguard rewrap --key-file-path|-kf <path> --service-name|-sn <name>
 hkdfguard retire --service-name|-sn <name> --fingerprint|-fp <64 hex chars>
 hkdfguard decrypt --key-file-path|-kf <path> --service-name|-sn <name> \
                   --algorithm|-alg <aesgcm256|chachapoly> \
@@ -169,6 +170,28 @@ instead:
 ```sh
 printf '%s' "${VALUE#enc::v*::}" | hkdfguard decrypt -kf /var/lib/orders/key.bin \
     -sn com.company.orders -alg aesgcm256 -sid ConnectionStrings:Db --value-stdin --raw | consumer
+```
+
+`rewrap` re-wraps a key file in place under the KEK the service resolves
+to now: the same DEK, with the same `dek_created_at`, in a new payload
+(new salt, nonce and ciphertext). It is for KEK rotation and provider
+migration, and it is not DEK rotation. The DEK never leaves the library,
+which unwraps and re-wraps it in protected memory
+(`hkdfguard_rewrap_dek`). The file is replaced atomically: the new payload
+is written to a temporary file beside it, flushed, given the old file's
+owner, group and mode, renamed over it, and the folder flushed. The old
+file is then overwritten. A failure at any step leaves the original
+untouched and no temporary file behind. Who may run it, and which folders
+it writes in, follow `wrap --force`'s rules. It prints one line: the file,
+the old and new KEK fingerprints, and `dek_created_at` in RFC 3339 UTC.
+Audit event 1016 records it, with the key file. A process with a session
+on the file picks up the new payload at its next refresh, to the same DEK,
+and its encryption budget carries on. To move every key file off a KEK,
+re-wrap each one, then `retire` the old KEK: the old payloads stop
+opening.
+
+```sh
+hkdfguard rewrap -kf /etc/orders/key.bin -sn com.company.orders
 ```
 
 `retire` permanently deletes the service's KEK, and with it every DEK
@@ -562,6 +585,10 @@ wrote, or is not the key given to `seal-dek` as `--signer-public-key`.
 | `int hkdfguard_open_file(const char* path, uint8_t* out, int* out_len)` | Read a wrapped-key file, checking its length and form; `*out_len` is the number of bytes read. Doesn't unwrap |
 | `int hkdfguard_encrypt(const char* service, const char* key_file_path, int algorithm, const uint8_t* aad, int aad_len, const uint8_t* plaintext, int plaintext_len, char* out, int* out_len)` | Encrypt with the key file's DEK, which never leaves the library; writes NUL-terminated base64 (`HKDFGUARD_AEAD_VALUE_LEN(n)` characters). See "Encrypt and decrypt" below |
 | `int hkdfguard_decrypt(const char* service, const char* key_file_path, int algorithm, const uint8_t* aad, int aad_len, const char* value, int value_len, uint8_t* out, int* out_len)` | Decrypt a value `hkdfguard_encrypt` or a port wrote (without its `enc::v<n>::` prefix) |
+| `int hkdfguard_encrypt_wrapped(const char* service, const uint8_t* payload, int payload_len, int algorithm, const uint8_t* aad, int aad_len, const uint8_t* plaintext, int plaintext_len, char* out, int* out_len)` | `hkdfguard_encrypt` with the key passed as a wrapped payload the application holds, in place of a key file (0.9.4) |
+| `int hkdfguard_decrypt_wrapped(const char* service, const uint8_t* payload, int payload_len, int algorithm, const uint8_t* aad, int aad_len, const char* value, int value_len, uint8_t* out, int* out_len)` | `hkdfguard_decrypt` with the key passed as a wrapped payload (0.9.4) |
+| `int hkdfguard_wrapped_key_release(const char* service, const uint8_t* payload, int payload_len)` | Wipe the cached keys of the caller's session for that payload now; the key isn't destroyed (0.9.4) |
+| `int hkdfguard_rewrap_dek(const char* service, const uint8_t* payload, int payload_len, uint8_t* out, int* out_len)` | Wrap a payload's DEK again under the service's current KEK, keeping its creation time; the DEK never leaves the library. For KEK rotation (0.9.4) |
 | `int hkdfguard_security_model(int* out_model, int* out_may_write_key_files)` | The security model in force (`HKDFGUARD_SECURITY_MODEL_PRODUCTION` 0, `HKDFGUARD_SECURITY_MODEL_DEVELOPER` 1), and whether a key file this process writes would be trusted |
 | `int hkdfguard_key_file_principal_trusted(const char* principal, int* out_trusted)` | Whether `"uid:<n>"` may own, or `"gid:<n>"` write through its group, a key file or a folder above one, under the model in force: for tools that prepare key folders |
 | `int hkdfguard_harden_process(void)` | Opt in to process hardening: no core dumps, no same-user debugging |
@@ -575,7 +602,7 @@ wrote, or is not the key given to `seal-dek` as `--signer-public-key`.
   aren't rate-limited.
 - **Wrap never creates a KEK.** Before `hkdfguard_create_kek` has
   succeeded for a service, wrap returns `HKDFGUARD_ERR_KEK_NOT_FOUND`.
-- **Buffer sizes:** a buffer of `HKDFGUARD_WRAPPED_MAX_LEN` (276) bytes
+- **Buffer sizes:** a buffer of `HKDFGUARD_WRAPPED_MAX_LEN` (284) bytes
   always fits a wrapped DEK, and `HKDFGUARD_DEK_LEN` (32) always fits an
   unwrapped one. On `HKDFGUARD_ERR_BUFFER_TOO_SMALL`, `*out_len` holds a
   size to retry with.
@@ -625,6 +652,8 @@ Encrypt and decrypt add a band shared by every platform:
 | -116 | `HKDFGUARD_ERR_CIPHERTEXT_MALFORMED` | The value is not strict, padded, standard base64 (no whitespace, no prefix), or decodes to fewer than 28 bytes. Reported before the key file is read |
 | -117 | `HKDFGUARD_ERR_CIPHERTEXT_AUTH_FAILED` | The value failed authentication: altered, or encrypted under another DEK, AAD or algorithm. `out` is zeroed |
 | -118 | `HKDFGUARD_ERR_MEMORY_PROTECTION_FAILED` | The session's keys couldn't be locked in RAM (`RLIMIT_MEMLOCK`) while `require_locked_memory` is on, or `use_secretmem` is on and `memfd_secret` isn't available |
+| -119 | `HKDFGUARD_ERR_KEY_ROTATION_REQUIRED` | Encrypt only: the DEK is older than the policy's `[payloads] encrypt_max_age_seconds`. Encrypt with a new DEK; decryption still works |
+| -120 | `HKDFGUARD_ERR_PAYLOAD_EXPIRED` | The DEK is older than the policy's `[payloads] max_age_seconds`, or dated more than 300 seconds ahead while an age limit is set, and can't be used. Also returned by `hkdfguard_unwrap_dek` and `hkdfguard_rewrap_dek`. An open session is ended (event 2014) |
 
 The first call for a key file can also return anything
 `hkdfguard_open_file` and `hkdfguard_unwrap_dek` return, with the same
@@ -759,6 +788,16 @@ settings). Rules:
 
 [`examples/encrypt_decrypt.c`](../examples/encrypt_decrypt.c) is a
 complete program.
+
+`hkdfguard_encrypt_wrapped` and `hkdfguard_decrypt_wrapped` take a wrapped
+payload (from `hkdfguard_generate_and_wrap_dek`) in place of the path, for
+keys the application makes and holds itself; the same rules apply, and
+`hkdfguard_wrapped_key_release` wipes a payload's cached keys when the
+application is done with it. Rotation is the application's: make a new
+payload, encrypt with it, keep the old one while its values must decrypt.
+The README's "Encrypt and decrypt with a wrapped key" has the rest;
+[`examples/wrapped_key.c`](../examples/wrapped_key.c) is a complete
+program.
 
 ## Building and linking
 

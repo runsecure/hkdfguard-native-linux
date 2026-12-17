@@ -653,7 +653,7 @@ fn cli_accepts_the_dek_from_a_file_and_refuses_a_loose_one() {
 // application would at startup.
 fn open_via_library(path: &Path) -> (c_int, Vec<u8>) {
     let path = CString::new(path.to_str().unwrap()).unwrap();
-    let mut out = vec![0u8; 276]; // HKDFGUARD_WRAPPED_MAX_LEN
+    let mut out = vec![0u8; 284]; // HKDFGUARD_WRAPPED_MAX_LEN
     let mut out_len = out.len() as c_int;
     let rc = hkdfguard_open_file(path.as_ptr(), out.as_mut_ptr(), &mut out_len);
     out.truncate(out_len.max(0) as usize);
@@ -848,7 +848,7 @@ fn cli_protect_to_a_key_file_opens_and_unwraps_under_its_secret_name_only() {
         assert_eq!(fs::metadata(&key_path).unwrap().permissions().mode() & 0o777, 0o600);
 
         let path = CString::new(key_path.to_str().unwrap()).unwrap();
-        let mut wrapped = [0u8; 502];
+        let mut wrapped = [0u8; 510];
         let mut wrapped_len = wrapped.len() as c_int;
         assert_eq!(hkdfguard_open_secret_file(path.as_ptr(), wrapped.as_mut_ptr(), &mut wrapped_len), status::OK);
         let wrapped = &wrapped[..wrapped_len as usize];
@@ -2340,5 +2340,166 @@ fn cli_reports_what_the_host_could_not_do_for_a_delivery() {
         assert_refused(&no_kek, "PROVIDER_ERROR");
         assert!(stderr_of(&no_kek).contains("no secret file provisioned for this service"), "{}", stderr_of(&no_kek));
         assert!(!host.key("third.key").exists());
+    });
+}
+
+// ---------------------------------------------------------------------
+// `rewrap` (docs/specs/aead-sessions-v1.md §17.6, §17.8 "CLI rewrap").
+// ---------------------------------------------------------------------
+
+fn run_rewrap(args: &[&str]) -> Output {
+    cli().arg("rewrap").args(args).output().expect("failed to run hkdfguard rewrap")
+}
+
+// The payload's dek_created_at (offset 48 + key_id_len, little-endian u64).
+fn dek_created_at(payload: &[u8]) -> u64 {
+    let n = u16::from_le_bytes([payload[2], payload[3]]) as usize;
+    u64::from_le_bytes(payload[48 + n..56 + n].try_into().unwrap())
+}
+
+// Names in `dir` other than `expected`: a temporary file left behind.
+fn leftovers(dir: &Path, expected: &[&str]) -> Vec<String> {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| !expected.contains(&n.as_str()))
+        .collect()
+}
+
+#[test]
+fn cli_rewrap_usage_errors_exit_2() {
+    for args in [
+        &[][..],
+        &["-sn", "com.example.rewrap"][..],
+        &["-kf", "x.key"][..],
+        &["-kf", "x.key", "-sn", "com.example.rewrap", "-kf", "y.key"][..],
+        &["-kf", "x.key", "-sn", "com.example.rewrap", "--force"][..],
+        &["-kf", "x.key", "-sn", "com.example.rewrap", "--dek-stdin"][..],
+        &["-kf", "x.key", "-sn", "com.example.rewrap", "--group", "g"][..],
+        &["-kf", "x.key", "-sn", "com.example.rewrap", "--unknown"][..],
+        &["-kf", "-sn", "com.example.rewrap"][..],
+    ] {
+        let out = run_rewrap(args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {}", stderr_of(&out));
+        assert!(stderr_of(&out).contains("rewrap --key-file-path|-kf <path> --service-name|-sn <name>"), "usage printed");
+    }
+    let help = run_rewrap(&["--help"]);
+    assert!(help.status.success());
+}
+
+#[test]
+#[serial]
+#[cfg_attr(not(hkdfguard_test_paths), ignore = "needs a library that reads its own policy: RUSTFLAGS=\"--cfg hkdfguard_test_paths\" (the test scripts set it)")]
+fn cli_rewrap_replaces_the_key_file_atomically_keeping_its_dek_age_owner_group_and_mode() {
+    use std::os::unix::fs::MetadataExt;
+    let service = "com.example.rewrap";
+    with_provisioned_external_secret(service, || {
+        let dir = tempdir().unwrap();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        // SAFETY: no arguments, cannot fail.
+        let gid = unsafe { libc::getegid() };
+        let grouped = gid != 0; // root's own group is refused by --group
+        let key_path = base.join("wrapped.key");
+        let extra: Vec<String> = if grouped { vec!["--group".into(), gid.to_string()] } else { vec![] };
+        let extra: Vec<&str> = extra.iter().map(String::as_str).collect();
+        let wrapped = run_wrap_stdin(&key_path, service, &[0x5Au8; 32], &extra);
+        assert!(wrapped.status.success(), "{}", stderr_of(&wrapped));
+        let (old, before) = (fs::read(&key_path).unwrap(), fs::metadata(&key_path).unwrap());
+
+        let out = run_rewrap(&["-kf", key_path.to_str().unwrap(), "-sn", "COM.Example.Rewrap"]);
+        assert!(out.status.success(), "{}", stderr_of(&out));
+        let new = fs::read(&key_path).unwrap();
+        let after = fs::metadata(&key_path).unwrap();
+        assert_ne!(new, old, "a new payload");
+        assert_eq!(unwrap_via_library(service, &new), (status::OK, [0x5Au8; 32]), "the same DEK");
+        assert_eq!(dek_created_at(&new), dek_created_at(&old), "the same age");
+        assert_eq!((after.uid(), after.gid(), after.mode() & 0o777), (before.uid(), before.gid(), before.mode() & 0o777));
+        if grouped {
+            assert_eq!(after.mode() & 0o777, 0o640);
+        }
+        assert_ne!(after.ino(), before.ino(), "replaced by rename, not rewritten in place");
+        assert_eq!(open_via_library(&key_path).0, status::OK);
+        assert!(leftovers(&base, &["wrapped.key"]).is_empty(), "no temporary file");
+
+        // One line: the file, both fingerprints, the creation time.
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(stdout.lines().count(), 1, "{stdout}");
+        let fp: String = new[new.len() - 32..].iter().map(|b| format!("{b:02x}")).collect();
+        assert!(stdout.contains(key_path.to_str().unwrap()) && stdout.contains(&format!("old KEK {fp}, new KEK {fp}")), "{stdout}");
+        assert!(stdout.contains("dek_created_at 20") && stdout.trim_end().ends_with('Z'), "RFC 3339 UTC: {stdout}");
+    });
+}
+
+#[test]
+#[serial]
+#[cfg_attr(not(hkdfguard_test_paths), ignore = "needs a library that reads its own policy: RUSTFLAGS=\"--cfg hkdfguard_test_paths\" (the test scripts set it)")]
+fn cli_rewrap_failures_leave_the_key_file_byte_identical() {
+    let service = "com.example.rewrap.fails";
+    with_provisioned_external_secret(service, || {
+        let dir = tempdir().unwrap();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        let key_path = base.join("wrapped.key");
+        assert!(run_wrap_stdin(&key_path, service, &[0x5Bu8; 32], &[]).status.success());
+        let original = fs::read(&key_path).unwrap();
+        let path = key_path.to_str().unwrap();
+
+        // The library refuses: the wrong service (another KEK, or none).
+        let out = run_rewrap(&["-kf", path, "-sn", "com.example.other"]);
+        assert_eq!(out.status.code(), Some(1));
+        let last = stderr_of(&out).lines().last().unwrap_or("").to_string();
+        assert!(last.starts_with("error: ") && last.contains(": HKDFGUARD_ERR_"), "{}", stderr_of(&out));
+        // No key file there, and a file that isn't one.
+        let missing = run_rewrap(&["-kf", base.join("missing.key").to_str().unwrap(), "-sn", service]);
+        assert!(stderr_of(&missing).contains("HKDFGUARD_ERR_FILE_NOT_FOUND"), "{}", stderr_of(&missing));
+        let junk = base.join("junk.key");
+        fs::write(&junk, [7u8; 300]).unwrap();
+        fs::set_permissions(&junk, fs::Permissions::from_mode(0o600)).unwrap();
+        let out = run_rewrap(&["-kf", junk.to_str().unwrap(), "-sn", service]);
+        assert_eq!(out.status.code(), Some(1), "{}", stderr_of(&out));
+        assert_eq!(fs::read(&junk).unwrap(), [7u8; 300]);
+
+        // Staging fails: the folder can't be written. As root, modes don't stop it.
+        // SAFETY: no arguments, cannot fail.
+        if unsafe { libc::geteuid() } != 0 {
+            fs::set_permissions(&base, fs::Permissions::from_mode(0o500)).unwrap();
+            let out = run_rewrap(&["-kf", path, "-sn", service]);
+            fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(out.status.code(), Some(1));
+            assert!(stderr_of(&out).contains("temporary file"), "{}", stderr_of(&out));
+        }
+        assert_eq!(fs::read(&key_path).unwrap(), original, "untouched");
+        assert!(leftovers(&base, &["wrapped.key", "junk.key"]).is_empty(), "no temporary file");
+    });
+}
+
+#[test]
+#[serial]
+#[cfg_attr(not(hkdfguard_test_paths), ignore = "needs a library that reads its own policy: RUSTFLAGS=\"--cfg hkdfguard_test_paths\" (the test scripts set it)")]
+fn cli_rewrap_is_refused_to_a_non_deployer_under_production() {
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skipping: root holds every role, so there is nothing to refuse");
+        return;
+    }
+    let service = "com.example.rewrap.production";
+    with_provisioned_external_secret(service, || {
+        let dir = tempdir().unwrap();
+        let key_path = dir.path().join("wrapped.key");
+        assert!(run_wrap_stdin(&key_path, service, &[0x5Cu8; 32], &[]).status.success());
+        let original = fs::read(&key_path).unwrap();
+        let mut policy = fs::read_to_string(std::env::var_os("HKDFGUARD_POLICY_FILE").unwrap()).unwrap();
+        policy = policy.replace("security_model = \"developer\"", "security_model = \"production\"");
+        with_policy(&policy, || {
+            let (mut model, mut may_write) = (-1, -1);
+            assert_eq!(hkdfguard::hkdfguard_security_model(&mut model, &mut may_write), status::OK);
+            if may_write == 1 {
+                eprintln!("skipping: this account is a deployer on this host");
+                return;
+            }
+            let out = run_rewrap(&["-kf", key_path.to_str().unwrap(), "-sn", service]);
+            assert_eq!(out.status.code(), Some(1));
+            assert!(stderr_of(&out).contains("may not persist key files"), "{}", stderr_of(&out));
+        });
+        assert_eq!(fs::read(&key_path).unwrap(), original);
     });
 }

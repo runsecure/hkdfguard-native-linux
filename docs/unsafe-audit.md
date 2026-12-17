@@ -1,6 +1,6 @@
 # Audit of `unsafe` code
 
-**Date:** 2026-12-15 · **Version:** 0.9.4 · **Scope:** every `unsafe` block in `src/` and `src/bin/`
+**Date:** 2026-12-16 · **Version:** 0.9.4 · **Scope:** every `unsafe` block in `src/` and `src/bin/`
 
 First done for 0.9.1 (2026-10-29). Re-reviewed for 0.9.2: the secret ABI
 functions, the ephemeral provider's fork handling, the TPM key directory
@@ -17,6 +17,10 @@ secrets out in a protected mapping, and the thread that runs its key
 operations on a stack of the library's own -- the CLI reads an envelope from descriptor 0 as
 it reads a DEK; and the key directory's lock moved, unchanged, from the
 TPM provider to `src/key_dir.rs`. See "Envelope delivery (0.9.4)".
+Also in 0.9.4: wrapped-key sessions (ADR-0005) add three blocks
+and one `unsafe fn` -- the payload argument's slice, and the wrapped-key
+slab's chunks, abandoned in a forked child as the key-file slab is. See
+"Wrapped-key sessions (0.9.4)".
 
 This records what each kind of `unsafe` code relies on, how that was
 checked, and what the checks could not reach. Re-run it after any change
@@ -39,9 +43,10 @@ comments and its own accommodations.
 ## Method
 
 1. **Inventory.** Every `unsafe` block, `unsafe impl` and `unsafe fn` in
-   the crate. At 0.9.4: 212 blocks (188 at 0.9.3, 176 before the December
-   review, 129 at 0.9.2), six `unsafe fn`s and three `unsafe impl`s: two in
-   the 0.9.3 code and one, the fork gate's, in 0.9.4, all listed below.
+   the crate. At 0.9.4: 220 blocks (212 with envelope delivery alone, 188 at 0.9.3, 176 before
+   the December review, 129 at 0.9.2), seven `unsafe fn`s and three
+   `unsafe impl`s: two in the 0.9.3 code and one, the fork gate's, in
+   0.9.4, all listed below.
 2. **Documentation.** `cargo clippy -- -W clippy::undocumented_unsafe_blocks`
    reports no block without a safety comment.
 3. **Review.** Each comment's claim checked against the surrounding code:
@@ -325,6 +330,61 @@ to the `hkdfguard_encrypt` signature the header declares, and calls it
 only with live local buffers. After `dlclose` it calls the function
 again only through a fresh `dlopen(RTLD_NOLOAD)` handle, never through
 the old pointer.
+
+### Wrapped-key sessions (0.9.4)
+
+`hkdfguard_encrypt_wrapped`, `hkdfguard_decrypt_wrapped` and
+`hkdfguard_wrapped_key_release` (`src/lib.rs`, their bodies in
+`src/aead/mod.rs`) are the 0.9.3 entry points with a payload in place of
+the key file path, and keep every invariant listed there. In addition:
+
+| Invariant | Where it is established |
+|---|---|
+| The payload is read only through a slice of its declared length | `KeyArg::argument_ok` refuses a NULL payload and a length below 1 in step 1, before anything is read; `check_key` refuses a length above `HKDFGUARD_WRAPPED_MAX_LEN` before forming the slice, so the one `slice::from_raw_parts` in it covers 1..=284 bytes the caller declared readable |
+| `out` never overlaps the payload | `overlaps(out, cap, payload, payload_len)` joins the other two checks, before any slice of `out` exists; an overlap returns with nothing written |
+| The caller's payload is read once | `LookupKey::wrapped` copies it into the lookup key; the session's stored copy, its SHA-256 and the reveal all read that copy, never the caller's buffer, which is never written |
+
+**The wrapped-key slab** (`slab::Chunks`) is up to 26 `Slab`s of 20 slots
+each, mapped one at a time as sessions open. Each chunk is a `Slab` like
+the key-file one, with the same slot layout and rules; its header's
+keys are never used. A chunk is published once, in a `OnceLock` inside
+the cache, which is never freed, so `Chunks::alloc` hands out slots of a
+`&'static Slab` as `Cache::slab` does (`Cache::this` is the same
+`'static` extension, moved into a function both use). **`unsafe fn
+Chunks::abandon_in_forked_child`** has `Slab::abandon_in_forked_child`'s
+contract and forwards it to each published chunk; it reads only the
+`OnceLock`s, taking no lock, and is called only from
+`Cache::abandon_in_forked_child`, after the key-file slabs. A forked
+child's fresh cache maps chunks of its own.
+
+**Tests only.** `tests/aead_fork_wrapped.rs` forks as
+`tests/aead_fork.rs` does, and in the child reads every inherited
+`MADV_WIPEONFORK` range (key-file slab and chunks) through a slice of the
+range `/proc/self/smaps` gave for it, before `_exit`.
+
+### Re-wrapping (0.9.4)
+
+**`hkdfguard_rewrap_dek`** (`src/lib.rs`, `rewrap_impl`) adds three
+blocks to the C ABI entry points' kind:
+
+| Invariant | Where it is established |
+|---|---|
+| `*out_len` is written only through a non-NULL pointer | step 1 refuses a NULL `out_len` before either write (the `BUFFER_TOO_SMALL` answer and the success length) |
+| The payload is read once, through a slice of its declared length | step 1 refuses NULL and lengths below 1; step 4 refuses lengths above `HKDFGUARD_WRAPPED_MAX_LEN` before the one `slice::from_raw_parts`, which is copied at once; everything after reads the copy |
+| `out` is written only within its capacity, and never over the payload | the copy happens only once capacity is at least `HKDFGUARD_WRAPPED_MAX_LEN`, and no payload is longer; `overlaps(out, cap, payload, payload_len)` refuses an overlap in step 1 with nothing written, and the panic handler zeroes `out` only when they don't overlap |
+
+**The re-wrap's protected mapping** (`src/rewrap.rs`, `Protected`): one
+`SecurePages` mapping per call, with guard pages, locked unless the policy
+allows otherwise. Its one block forms `&mut Scratch` over the start of the
+mapping: `Scratch` is `repr(C)` byte arrays (alignment 1, every bit pattern
+valid, 96 bytes), the mapping is whole pages, zeroed when made and mapped
+while the `Protected` lives, and the `&mut self` borrow is the only path to
+it. `Drop` wipes the scratch, and `SecurePages` wipes the whole range again
+before unmapping it.
+
+**The CLI** (`src/bin/hkdfguard.rs`, `stage_key_file_owned`): one
+`fchown` on the descriptor the function itself just opened, with gid -1,
+as the existing group `fchown` beside it.
 
 ### Envelope delivery (0.9.4)
 

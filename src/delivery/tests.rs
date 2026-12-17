@@ -375,9 +375,16 @@ fn the_same_dek_delivered_both_ways_unwraps_to_the_same_dek() {
 fn an_accepted_envelope_is_audited_as_1015_and_never_as_1002() {
     let _host = Host::with_vector_key(&[ORDERS]);
     let _now = test_seams::set_now(vector_now());
+    // The wall clock dek_created_at comes from, set apart from both the
+    // delivery clock and the envelope's created_at: the payload records
+    // when this host first wrapped the DEK, never what the pipeline says.
+    let wrapped_at = vector_now() + 7_777;
+    let _wall = crate::wall_clock::seam::freeze(wrapped_at);
     let sealed = Sealed { envelope_id: *b"audit-1015-id..!", ..Sealed::new(ORDERS, 3) };
     let id = hexs(&sealed.envelope_id);
     let wrapped = accept(ORDERS, &sealed.bytes());
+    assert_ne!(sealed.created_at, wrapped_at);
+    assert_eq!(crate::payload::Payload::from_bytes(&wrapped).unwrap().dek_created_at, wrapped_at);
     let records = audit::captured_containing(&id);
     assert_eq!(records.len(), 1, "{records:?}");
     let record = &records[0];
@@ -392,6 +399,7 @@ fn an_accepted_envelope_is_audited_as_1015_and_never_as_1002() {
         "provider=EPHEMERAL ",
         "kek_fingerprint=",
         "payload_sha256=",
+        &format!(" dek_created_at={wrapped_at}"),
     ] {
         assert!(record.contains(field), "missing {field:?} in {record}");
     }
@@ -411,6 +419,7 @@ fn an_accepted_envelope_is_audited_as_1015_and_never_as_1002() {
     }));
     assert_eq!(plain.len(), 1);
     assert!(plain[0].contains("event=1002 ") && plain[0].contains(" delivery=plaintext uid="), "{}", plain[0]);
+    assert!(plain[0].contains(&format!(" dek_created_at={wrapped_at} delivery=plaintext")), "{}", plain[0]);
     assert!(!audit::captured_containing(&format!("payload_sha256={}", hexs(&{
         use sha2::Digest;
         sha2::Sha256::digest(&wrapped)
