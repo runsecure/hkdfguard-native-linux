@@ -22,8 +22,7 @@ hkdfguard (0.9.4-1) trixie; urgency=medium
   * Audit events 1013-1015, 2012 and 2013. Event 1002 gains the field
     delivery=plaintext for a DEK the caller supplied.
   * New reason codes -128 to -138, for the CLI's messages and audit
-    records. No C function returns them: the C ABI and the symbols file
-    are unchanged.
+    records. No C function returns them.
   * Key operations of envelope delivery (ML-KEM, ML-DSA, the key
     derivation and the DEK's encryption) run on a stack of the library's
     own, wiped and unmapped when they return, so that no seed, shared
@@ -31,8 +30,37 @@ hkdfguard (0.9.4-1) trixie; urgency=medium
   * New dependencies, each pinned to an exact version: RustCrypto ml-kem
     0.3.8 and ml-dsa 0.1.3, held to NIST's ACVP known-answer vectors by the
     test suite.
+  * The DEK payload records when the DEK was first wrapped
+    (dek_created_at, seconds since the epoch on the host's clock),
+    authenticated with the rest of the payload. Only the library sets it,
+    on the first wrap; re-wrapping keeps it. The payload's layout changes
+    in place (it is still version 1): every key file and stored payload
+    written by an earlier version fails as HKDFGUARD_ERR_PAYLOAD_MALFORMED
+    and must be wrapped again.
+  * Wrapped-key sessions (ADR-0005; docs/specs/aead-sessions-v1.md
+    section 16): hkdfguard_encrypt_wrapped, hkdfguard_decrypt_wrapped and
+    hkdfguard_wrapped_key_release encrypt and decrypt with a payload the
+    caller holds in memory, in place of a key file, with the same value
+    format, sessions, refresh and encryption budget. New [session] setting
+    max_wrapped_sessions (default 16, at most 256), counted apart from
+    max_sessions. A wrapped-key session's audit events carry
+    key_source=payload and the payload's SHA-256 in place of a key file.
+  * DEK age limits (section 17): the new [payloads] policy table's
+    encrypt_max_age_seconds (past it, encrypt returns
+    HKDFGUARD_ERR_KEY_ROTATION_REQUIRED, -119; decrypt still works) and
+    max_age_seconds (past it, unwrap, encrypt and decrypt return
+    HKDFGUARD_ERR_PAYLOAD_EXPIRED, -120). Refusals are audited as event
+    2014. A library older than this refuses a policy that has the table or
+    max_wrapped_sessions: upgrade the library before the policy.
+  * Re-wrapping: hkdfguard_rewrap_dek moves a DEK to the service's
+    current KEK without it leaving the library, keeping dek_created_at;
+    the CLI's new `rewrap` command does it to a key file in place. For KEK
+    rotation and provider migration; it is not DEK rotation. Audit event
+    1016.
+  * New symbols: hkdfguard_encrypt_wrapped, hkdfguard_decrypt_wrapped,
+    hkdfguard_wrapped_key_release and hkdfguard_rewrap_dek.
 
- -- runsecure <torin@torinblair.com>  Tue, 15 Dec 2026 12:00:00 +0000
+ -- runsecure <torin@torinblair.com>  Wed, 16 Dec 2026 12:00:00 +0000
 
 hkdfguard (0.9.3-1) trixie; urgency=medium
 

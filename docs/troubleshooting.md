@@ -216,7 +216,7 @@ HKDFGuard can't tell these apart, by design.
 
 `HKDFGUARD_ERR_PAYLOAD_MALFORMED` means the bytes passed to unwrap aren't a
 wrapped DEK at all: most often a **truncated** or **extended** copy (compare
-its size with what `wrap` reported, at most 276 bytes), or the wrong file.
+its size with what `wrap` reported, at most 284 bytes), or the wrong file.
 `HKDFGUARD_ERR_PAYLOAD_UNSUPPORTED` means the payload's version byte isn't
 one this library knows (it accepts version 1 only): a payload from a newer
 HKDFGuard, or not a payload. A payload from a pre-release build (the ECDH
@@ -225,9 +225,52 @@ format, which also carried version 1) fails instead with
 Read key files with `hkdfguard_open_file`, which reports these problems
 before unwrap is called.
 
+**After upgrading to 0.9.4, every key file is malformed.** 0.9.4 added
+`dek_created_at` to the payload's header, changing its layout without
+changing its version number. A key file or stored payload wrapped by an
+earlier version is the old layout, and fails as
+`HKDFGUARD_ERR_PAYLOAD_MALFORMED` (`HKDFGUARD_ERR_FILE_MALFORMED` from
+`hkdfguard_open_file`). Wrap the DEK again with this version's `hkdfguard
+wrap` (or `protect`, for a secret); `rewrap` can't read the old layout
+either.
+
 `HKDFGUARD_ERR_CRYPTO_ERROR` (-5) is for a cryptographic step
 failing for another reason, such as the OS random number generator; it never
 means the payload itself is bad.
+
+## The DEK is too old (-119, -120)
+
+Both come from the policy's `[payloads]` age limits
+([configuration.md](configuration.md#dek-age-limits)), measured from the
+`dek_created_at` the library recorded when the DEK was first wrapped. Audit
+event 2014 gives the payload's `dek_created_at` and which limit refused
+it.
+
+- `HKDFGUARD_ERR_KEY_ROTATION_REQUIRED` (-119): encrypt only. The DEK is
+  older than `encrypt_max_age_seconds`. Decryption still works. Wrap a new
+  DEK, encrypt with it, and keep the old one for as long as its values must
+  be readable.
+- `HKDFGUARD_ERR_PAYLOAD_EXPIRED` (-120): the DEK is older than
+  `max_age_seconds`, and nothing (unwrap, encrypt, decrypt) uses it. Values
+  still encrypted under it can't be read until the limit is raised.
+  `future=true` in event 2014 means something else: the payload is dated
+  more than 300 seconds ahead of this host's clock. The clock is wrong, on
+  this host or on the one that wrapped the DEK.
+
+A clock that jumped forward ages every DEK at once: check
+`timedatectl` before raising a limit.
+
+## Wrap fails: "the host's clock is not set" (-6)
+
+A first wrap -- `hkdfguard_wrap_dek`, `hkdfguard_generate_and_wrap_dek`,
+`hkdfguard_wrap_secret`, or the CLI's `wrap` and `protect` -- records the
+time in the payload, and refuses to when the wall clock reads before
+2026-01-01. It returns `HKDFGUARD_ERR_INTERNAL_ERROR` with the message
+"the host's clock is not set", and nothing is wrapped. It is common early
+in boot on machines without a battery-backed clock, and in containers or
+VMs started from an old snapshot. Set the clock (`timedatectl`, or wait
+for NTP: `timedatectl show -p NTPSynchronized`) and wrap again. Unwrap and
+re-wrap don't read the clock this way, so existing payloads keep working.
 
 ## The key file is refused as untrusted (-39)
 

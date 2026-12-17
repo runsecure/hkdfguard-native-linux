@@ -134,6 +134,20 @@ doc = false
 bench = false
 
 [[bin]]
+name = "decrypt_wrapped"
+path = "fuzz_targets/decrypt_wrapped.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wrapped_threads"
+path = "fuzz_targets/wrapped_threads.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "envelope"
 path = "fuzz_targets/envelope.rs"
 test = false

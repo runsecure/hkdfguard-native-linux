@@ -256,18 +256,35 @@ fi
 %{_libdir}/libhkdfguard.a
 
 %changelog
-* Tue Dec 15 2026 runsecure <torin@torinblair.com> - 0.9.4-1
+* Wed Dec 16 2026 runsecure <torin@torinblair.com> - 0.9.4-1
 - Envelope delivery (ADR-0004): a DEK can be delivered to `hkdfguard wrap`
   encrypted to an ML-KEM-1024 delivery key the host holds and signed with an
   ML-DSA-87 key the policy pins (--dek-envelope-stdin, --dek-envelope-file),
   beside plaintext delivery, which is unchanged. New commands delivery-key,
   delivery-signer, signer-key, seal-dek and attach-signature; the new
   [delivery] policy table; audit events 1013-1015, 2012 and 2013; the CLI's
-  reason codes -128 to -138 (no C function returns them: the C ABI is
-  unchanged). The packages create /var/lib/hkdfguard/delivery and its
-  state directory, for hkdfguard-deployers.
+  reason codes -128 to -138 (no C function returns them). The packages
+  create /var/lib/hkdfguard/delivery and its state directory, for
+  hkdfguard-deployers.
 - Audit event 1002 gains the field delivery=plaintext for a DEK the caller
   supplied.
+- The DEK payload records when the DEK was first wrapped (dek_created_at),
+  authenticated with the rest of the payload; re-wrapping keeps it. The
+  payload's layout changes in place: every key file and stored payload
+  written by an earlier version fails as HKDFGUARD_ERR_PAYLOAD_MALFORMED
+  and must be wrapped again.
+- Wrapped-key sessions (ADR-0005): hkdfguard_encrypt_wrapped,
+  hkdfguard_decrypt_wrapped and hkdfguard_wrapped_key_release encrypt and
+  decrypt with a payload the caller holds in memory instead of a key file.
+  New [session] setting max_wrapped_sessions (default 16, at most 256).
+- DEK age limits: the new [payloads] policy table's encrypt_max_age_seconds
+  and max_age_seconds; status codes -119 (KEY_ROTATION_REQUIRED) and -120
+  (PAYLOAD_EXPIRED); audit event 2014. A library older than this refuses a
+  policy that uses them.
+- Re-wrapping: hkdfguard_rewrap_dek and the CLI's new `rewrap` command move
+  a DEK to the service's current KEK without it leaving the library, for
+  KEK rotation and provider migration. Audit event 1016.
+- Four new symbols: the wrapped-key functions and hkdfguard_rewrap_dek.
 
 * Mon Dec 14 2026 runsecure <torin@torinblair.com> - 0.9.3-1
 - Encrypt and decrypt: hkdfguard_encrypt and hkdfguard_decrypt encrypt

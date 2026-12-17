@@ -25,6 +25,9 @@ mod secure_pages; // locked, dump- and fork-excluded pages for keys that outlive
 mod security_model; // production/developer: who may create and retire KEKs, and whose key files are trusted
 #[cfg(test)]
 mod test_tmp; // where tests make temp dirs: a private root, not the sticky /tmp nothing this crate reads may live under
+mod wall_clock; // the wall clock a payload's dek_created_at comes from (ADR-0005 decision 11)
+mod dek_age; // the [payloads] age limits on a DEK, from its dek_created_at (spec §17.3-17.4)
+mod rewrap; // hkdfguard_rewrap_dek: a DEK moved to its service's current KEK, in protected memory (spec §17.5)
 
 pub use error::status; // re-export the status-code constants as part of this crate's public (Rust-side) surface
 
@@ -123,6 +126,36 @@ pub mod admin {
     /// library's private layout. `None` if `payload` isn't a well-formed one.
     pub fn payload_fingerprint(payload: &[u8]) -> Option<[u8; payload::FINGERPRINT_LEN]> {
         payload::Payload::from_bytes(payload).ok().map(|p| p.fingerprint)
+    }
+
+    /// When a payload says its DEK was first wrapped (`dek_created_at`,
+    /// seconds since the epoch), parsed but NOT authenticated: for display
+    /// only, of a payload the library has just produced or opened.
+    pub fn payload_dek_created_at(payload: &[u8]) -> Option<u64> {
+        payload::Payload::from_bytes(payload).ok().map(|p| p.dek_created_at)
+    }
+
+    /// `hkdfguard_rewrap_dek` for the CLI's `rewrap` (spec §17.6): the
+    /// same checks and steps after the arguments, with `key_file` -- the
+    /// file the payload was read from, and that the CLI replaces --
+    /// named in event 1016.
+    pub fn rewrap_key_file_payload(service: &str, payload: &[u8], key_file: &std::path::Path) -> Result<Vec<u8>, AdminError> {
+        let service = match service_name_problem(service) {
+            None => normalize_service(service),
+            Some(problem) => {
+                return Err(AdminError { status: status::INVALID_SERVICE_NAME, message: format!("invalid service name: {problem}") })
+            }
+        };
+        if payload.len() > crypto::MAX_WRAPPED_LEN {
+            return Err(AdminError {
+                status: status::PAYLOAD_MALFORMED,
+                message: "the payload is longer than any wrap produces".to_string(),
+            });
+        }
+        rewrap::rewrap(&service, payload, Some(key_file)).map_err(|code| AdminError {
+            status: code,
+            message: format!("hkdfguard_rewrap_dek failed ({})", audit::code_name(code)),
+        })
     }
 
     /// Permanently deletes the KEK `service` currently resolves to -- the
@@ -394,6 +427,98 @@ pub extern "C" fn hkdfguard_unwrap_dek(
             report_caught_panic("hkdfguard_unwrap_dek", Some((audit::Op::Unwrap, service)));
             status::INTERNAL_ERROR
         }
+    }
+}
+
+/// Re-wraps a DEK payload under `service`'s current KEK, without the DEK
+/// leaving the library and with its `dek_created_at` unchanged
+/// (docs/specs/aead-sessions-v1.md §17.5). See `include/hkdfguard.h` for
+/// the full contract.
+///
+/// # Parameters
+/// - `service`: as for [`hkdfguard_unwrap_dek`].
+/// - `payload` / `payload_len`: the payload to re-wrap, 1 ..=
+///   `HKDFGUARD_WRAPPED_MAX_LEN` bytes.
+/// - `out` / `out_len`: at least `HKDFGUARD_WRAPPED_MAX_LEN` bytes of
+///   capacity, not overlapping `payload`. On success the new payload and
+///   its exact length. On any failure after the capacity check, `out` is
+///   zeroed across its whole capacity.
+///
+/// # Safety
+/// `payload` readable for `payload_len` bytes; `out` writable for
+/// `*out_len` bytes; `service` a NUL-terminated C string.
+#[no_mangle]
+pub extern "C" fn hkdfguard_rewrap_dek(
+    service: *const c_char,
+    payload: *const u8,
+    payload_len: c_int,
+    out: *mut u8,
+    out_len: *mut c_int,
+) -> c_int {
+    let capacity = declared_capacity(out_len);
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rewrap_impl(service, payload, payload_len, out, out_len, capacity))) {
+        Ok(code) => code,
+        Err(_) => {
+            // Never over the caller's payload: an overlapping `out` was
+            // refused before anything could panic, and is left alone.
+            let overlapping = aead::overlaps(out, usize::try_from(capacity).unwrap_or(0), payload, usize::try_from(payload_len).unwrap_or(0));
+            if !overlapping {
+                zero_caller_buffer(out, capacity);
+            }
+            report_caught_panic("hkdfguard_rewrap_dek", Some((audit::Op::RewrapDek, service)));
+            status::INTERNAL_ERROR
+        }
+    }
+}
+
+// The logic behind `hkdfguard_rewrap_dek`: the argument checks of §17.5
+// steps 1-4, in order, then `rewrap::rewrap`.
+fn rewrap_impl(service: *const c_char, payload: *const u8, payload_len: c_int, out: *mut u8, out_len: *mut c_int, capacity: c_int) -> c_int {
+    // 1. Arguments. Nothing is written: `out` may be the caller's payload.
+    if payload.is_null() || payload_len < 1 || out_len.is_null() || capacity < 0 || (out.is_null() && capacity > 0) {
+        return status::INVALID_ARGUMENT;
+    }
+    let cap = capacity as usize;
+    if aead::overlaps(out, cap, payload, payload_len as usize) {
+        return status::INVALID_ARGUMENT;
+    }
+    // 2. Service.
+    let service_str = match cstr_to_service(service) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    // 3. Capacity: enough for any payload, known before anything is parsed
+    // or any provider reached.
+    if cap < crypto::MAX_WRAPPED_LEN {
+        // SAFETY: out_len is non-NULL (checked above).
+        unsafe { *out_len = crypto::MAX_WRAPPED_LEN as c_int };
+        return status::BUFFER_TOO_SMALL;
+    }
+    // From here on every failure zeroes `out` (non-NULL: cap > 0).
+    let fail = |code: c_int| {
+        zero_caller_buffer(out, capacity);
+        code
+    };
+    // 4. Length, before any of it is read; the structural checks follow
+    // in `rewrap` on this call's own copy.
+    if payload_len as usize > crypto::MAX_WRAPPED_LEN {
+        audit::operation_failed(audit::Op::RewrapDek, &service_str, status::PAYLOAD_MALFORMED);
+        return fail(status::PAYLOAD_MALFORMED);
+    }
+    // SAFETY: payload is non-NULL and readable for payload_len bytes
+    // (caller contract); copied once, so what is checked is what is used.
+    let old = unsafe { std::slice::from_raw_parts(payload, payload_len as usize) }.to_vec();
+    match rewrap::rewrap(&service_str, &old, None) {
+        Ok(new) => {
+            // SAFETY: out is writable for cap >= MAX_WRAPPED_LEN >= new.len()
+            // bytes, and does not overlap `old` (this call's own copy).
+            unsafe {
+                ptr::copy_nonoverlapping(new.as_ptr(), out, new.len());
+                *out_len = new.len() as c_int;
+            }
+            status::OK
+        }
+        Err(code) => fail(code),
     }
 }
 
@@ -1246,12 +1371,44 @@ fn unwrap_impl(
     // copied from left in a dead stack frame that nothing wipes.
     let mut prf_out = zeroize::Zeroizing::new([[0u8; 32]; 2]); // the KEK fingerprint and the wrapping key
     let mut dek = zeroize::Zeroizing::new([0u8; crypto::DEK_LEN]);
-    if let Err(e) = crypto::unwrap_into(&service_str, wrapped_slice, &mut prf_out, &mut dek) {
-        log::error!("hkdfguard: unwrap failed for service \"{service_str}\": {e}"); // log the reason, never the key material
+    let dek_created_at = match crypto::unwrap_into(&service_str, wrapped_slice, &mut prf_out, &mut dek) {
+        Ok(t) => t,
+        Err(e) => {
+            log::error!("hkdfguard: unwrap failed for service \"{service_str}\": {e}"); // log the reason, never the key material
+            zero_out_buffer();
+            let code = e.status_code();
+            audit::operation_failed(audit::Op::Unwrap, &service_str, code);
+            return code;
+        }
+    };
+
+    // The age limits (spec §17.4), from the payload's authenticated
+    // creation time, before anything is written to `out`. Only
+    // max_age_seconds and the future-date rule: what the caller does with
+    // the DEK is unknown here, so the encrypt limit can't apply.
+    let limits = match policy::age_limits() {
+        Ok(l) => l,
+        Err(e) => {
+            log::error!("hkdfguard: unwrap for service \"{service_str}\" can't use the policy: {e}");
+            zero_out_buffer();
+            audit::operation_failed(audit::Op::Unwrap, &service_str, status::POLICY_INVALID);
+            return status::POLICY_INVALID;
+        }
+    };
+    if let Err(refusal) = dek_age::check(&limits, dek_created_at, wall_clock::now_secs(), false) {
         zero_out_buffer();
-        let code = e.status_code();
-        audit::operation_failed(audit::Op::Unwrap, &service_str, code);
-        return code;
+        return dek_age::refuse(
+            &dek_age::Refused {
+                op: audit::Op::Unwrap,
+                service: &service_str,
+                source: None,
+                payload: wrapped_slice,
+                dek_created_at,
+                session_ended: false,
+            },
+            &limits,
+            refusal,
+        );
     }
 
     // Unless policy turns it off (audit.unwrap_success = false): who
@@ -1691,7 +1848,7 @@ pub extern "C" fn hkdfguard_encrypt(
 ) -> c_int {
     let capacity = declared_capacity(out_len);
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        aead::encrypt_impl(service, key_file_path, algorithm, aad, aad_len, plaintext, plaintext_len, out, out_len, capacity)
+        aead::encrypt_impl(service, aead::KeyArg::File(key_file_path), algorithm, aad, aad_len, plaintext, plaintext_len, out, out_len, capacity)
     })) {
         Ok(code) => code,
         Err(_) => {
@@ -1724,12 +1881,121 @@ pub extern "C" fn hkdfguard_decrypt(
 ) -> c_int {
     let capacity = declared_capacity(out_len);
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        aead::decrypt_impl(service, key_file_path, algorithm, aad, aad_len, value, value_len, out, out_len, capacity)
+        aead::decrypt_impl(service, aead::KeyArg::File(key_file_path), algorithm, aad, aad_len, value, value_len, out, out_len, capacity)
     })) {
         Ok(code) => code,
         Err(_) => {
             zero_caller_buffer(out, capacity); // first: the reporting below runs host code
             report_caught_panic("hkdfguard_decrypt", Some((audit::Op::Decrypt, service)));
+            status::INTERNAL_ERROR
+        }
+    }
+}
+
+/// Encrypts `plaintext` as `hkdfguard_encrypt` does, with the DEK in
+/// `payload` -- a wrapped DEK the caller holds, as
+/// `hkdfguard_generate_and_wrap_dek` returned it -- in place of a key file
+/// (ADR-0005). The first call for a payload reveals its DEK into protected
+/// memory as that payload's session; later calls reuse it. See
+/// `include/hkdfguard.h` and docs/specs/aead-sessions-v1.md §16.
+///
+/// # Safety
+/// As for [`hkdfguard_encrypt`], with `payload` readable for `payload_len`
+/// bytes in place of `key_file_path`.
+#[no_mangle]
+pub extern "C" fn hkdfguard_encrypt_wrapped(
+    service: *const c_char,
+    payload: *const u8,
+    payload_len: c_int,
+    algorithm: c_int,
+    aad: *const u8,
+    aad_len: c_int,
+    plaintext: *const u8,
+    plaintext_len: c_int,
+    out: *mut c_char,
+    out_len: *mut c_int,
+) -> c_int {
+    let capacity = declared_capacity(out_len);
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        aead::encrypt_impl(
+            service,
+            aead::KeyArg::Payload(payload, payload_len),
+            algorithm,
+            aad,
+            aad_len,
+            plaintext,
+            plaintext_len,
+            out,
+            out_len,
+            capacity,
+        )
+    })) {
+        Ok(code) => code,
+        Err(_) => {
+            zero_caller_buffer(out.cast(), capacity); // first: the reporting below runs host code
+            report_caught_panic("hkdfguard_encrypt_wrapped", Some((audit::Op::EncryptWrapped, service)));
+            status::INTERNAL_ERROR
+        }
+    }
+}
+
+/// Decrypts a value as `hkdfguard_decrypt` does, with the DEK in `payload`
+/// in place of a key file (ADR-0005). See `include/hkdfguard.h`.
+///
+/// # Safety
+/// As for [`hkdfguard_decrypt`], with `payload` readable for `payload_len`
+/// bytes in place of `key_file_path`.
+#[no_mangle]
+pub extern "C" fn hkdfguard_decrypt_wrapped(
+    service: *const c_char,
+    payload: *const u8,
+    payload_len: c_int,
+    algorithm: c_int,
+    aad: *const u8,
+    aad_len: c_int,
+    value: *const c_char,
+    value_len: c_int,
+    out: *mut u8,
+    out_len: *mut c_int,
+) -> c_int {
+    let capacity = declared_capacity(out_len);
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        aead::decrypt_impl(
+            service,
+            aead::KeyArg::Payload(payload, payload_len),
+            algorithm,
+            aad,
+            aad_len,
+            value,
+            value_len,
+            out,
+            out_len,
+            capacity,
+        )
+    })) {
+        Ok(code) => code,
+        Err(_) => {
+            zero_caller_buffer(out, capacity); // first: the reporting below runs host code
+            report_caught_panic("hkdfguard_decrypt_wrapped", Some((audit::Op::DecryptWrapped, service)));
+            status::INTERNAL_ERROR
+        }
+    }
+}
+
+/// Ends the calling identity's session for `payload`, if it has one: its
+/// keys are wiped now rather than at its idle timeout. Idempotent; never
+/// destroys the key, which opens again from the payload. See
+/// `include/hkdfguard.h`.
+///
+/// # Safety
+/// `service` must be a readable C string, `payload` readable for
+/// `payload_len` bytes.
+#[no_mangle]
+pub extern "C" fn hkdfguard_wrapped_key_release(service: *const c_char, payload: *const u8, payload_len: c_int) -> c_int {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| aead::wrapped_key_release_impl(service, payload, payload_len))) {
+        Ok(code) => code,
+        Err(_) => {
+            report_caught_panic("hkdfguard_wrapped_key_release", None);
             status::INTERNAL_ERROR
         }
     }
@@ -2257,6 +2523,48 @@ mod ffi_tests {
             assert_eq!(rc, status::OK);
             assert_eq!(out_len, 32);
             assert_eq!(out, dek); // must recover exactly the original DEK
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn every_abi_wrap_stamps_the_wall_clock_and_an_unset_clock_wraps_nothing() {
+        with_isolated_ephemeral_provider(|| {
+            let service = CString::new("com.company.orders").unwrap();
+            let name = CString::new("db.password").unwrap();
+            create_kek_for_test(&service);
+            let dek = [0xABu8; 32];
+            let secret = b"hunter2";
+            // Each wrap through the C ABI, into a buffer of 0xEE.
+            let wraps = |clock: u64| -> Vec<(&'static str, c_int, Vec<u8>)> {
+                let _clock = crate::wall_clock::seam::freeze(clock);
+                let mut results = Vec::new();
+                let mut call = |what: &'static str, f: &dyn Fn(*mut u8, &mut c_int) -> c_int| {
+                    let mut buf = vec![0xEEu8; 512];
+                    let mut len = buf.len() as c_int;
+                    let rc = f(buf.as_mut_ptr(), &mut len);
+                    buf.truncate(if rc == status::OK { len as usize } else { buf.len() });
+                    results.push((what, rc, buf));
+                };
+                call("wrap_dek", &|out, len| hkdfguard_wrap_dek(service.as_ptr(), dek.as_ptr(), 32, out, len));
+                call("generate_and_wrap_dek", &|out, len| hkdfguard_generate_and_wrap_dek(service.as_ptr(), out, len));
+                call("wrap_secret", &|out, len| {
+                    hkdfguard_wrap_secret(service.as_ptr(), name.as_ptr(), secret.as_ptr(), secret.len() as c_int, out, len)
+                });
+                results
+            };
+
+            let t = crate::wall_clock::CLOCK_FLOOR + 31_536_000;
+            for (what, rc, payload) in wraps(t) {
+                assert_eq!(rc, status::OK, "{what}");
+                assert_eq!(payload::Payload::from_bytes(&payload).unwrap().dek_created_at, t, "{what}");
+            }
+            for unset in [0, crate::wall_clock::CLOCK_FLOOR - 1] {
+                for (what, rc, buf) in wraps(unset) {
+                    assert_eq!(rc, status::INTERNAL_ERROR, "{what} with the clock at {unset}");
+                    assert!(buf.iter().all(|&b| b == 0xEE), "{what} wrote into its buffer");
+                }
+            }
         });
     }
 
@@ -3311,6 +3619,7 @@ mod ffi_tests {
             key_id: b"ephemeral:com.company.orders".to_vec(),
             salt: [1; payload::SALT_LEN],
             nonce: [2; payload::NONCE_LEN],
+            dek_created_at: 1_767_225_600,
             ciphertext: vec![3; crypto::DEK_LEN + crypto::TAG_LEN],
             fingerprint: [4; payload::FINGERPRINT_LEN],
         }
@@ -3393,7 +3702,7 @@ mod ffi_tests {
         }
         .to_bytes();
         let mut wrong_ct_len = secret_payload.clone();
-        let ct_len_at = 4 + b"ephemeral:com.company.orders".len() + payload::SALT_LEN + payload::NONCE_LEN;
+        let ct_len_at = 4 + b"ephemeral:com.company.orders".len() + payload::SALT_LEN + payload::NONCE_LEN + payload::DEK_CREATED_AT_LEN;
         wrong_ct_len[ct_len_at] ^= 1;
         let cases: [(&str, Vec<u8>, c_int); 6] = [
             ("a plaintext password", b"hunter2\n".to_vec(), status::FILE_TOO_SHORT),

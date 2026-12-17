@@ -1,6 +1,7 @@
 # ADR-0003: Native encrypt and decrypt with a key file's DEK cached in protected memory
 
-**Status:** Proposed
+**Status:** Proposed; decisions 1 and 2 amended by
+[ADR-0005](0005-wrapped-key-sessions.md) (wrapped-key sessions)
 **Date:** 2026-12-13, revised 2026-12-14 (decisions 9 and 10)
 **Deciders:** HKDFGuard maintainers
 **Specification:** [docs/specs/aead-sessions-v1.md](../specs/aead-sessions-v1.md)

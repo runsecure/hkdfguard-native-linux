@@ -23,8 +23,8 @@ Context = len(service)_16le || service || header
 ```
 
 where `header` is every payload field before the ciphertext (version,
-provider tag, key ID, the random 32-byte salt, the nonce and the
-ciphertext length). `K_wrap` is the AES-256-GCM key directly. There is no
+provider tag, key ID, the random 32-byte salt, the nonce,
+`dek_created_at` and the ciphertext length). `K_wrap` is the AES-256-GCM key directly. There is no
 public key anywhere in wrapping, so producing a valid payload requires the
 KEK itself. Because the salt is in the KDF context, every payload has its
 own wrapping key: capturing one `K_wrap` (core dump, swap, a discrete TPM's
@@ -54,6 +54,12 @@ fingerprint are authenticated rather than merely present. The fingerprint,
 is public, the same for every payload a KEK wraps, and reveals nothing
 about the KEK; unwrap checks it before decrypting. The provider computes
 the fingerprint and the wrapping key in one call.
+
+`dek_created_at` (u64 little-endian, Unix seconds) records when the DEK or
+secret was first wrapped on this host. The library sets it from the wall
+clock on the first wrap and refuses to wrap if the clock reads before
+2026-01-01; no caller can supply it. Because it is in the header, changing
+it fails authentication.
 
 Treat a wrapped payload as opaque bytes: size buffers with
 `HKDFGUARD_WRAPPED_MAX_LEN` or a size probe, and never parse one.
@@ -312,6 +318,128 @@ idle evictions; decryption never uses it. It is not counted across
 processes or hosts: rotate the DEK well before the total gets near the
 limit.
 
+### Encrypt and decrypt with a wrapped key
+
+`hkdfguard_encrypt_wrapped` and `hkdfguard_decrypt_wrapped` are
+`hkdfguard_encrypt` and `hkdfguard_decrypt` with the key passed as a
+*payload* -- a wrapped DEK, as `hkdfguard_generate_and_wrap_dek` returns it
+-- in place of a key file path
+([ADR-0005](docs/adr/0005-wrapped-key-sessions.md); the spec's section 16).
+Use them for keys an application makes and keeps itself: per-tenant or
+per-job keys, keys stored beside the data in a database row, or keys that
+need never touch disk. A key a deployment provisions for the application
+belongs in a key file.
+
+```c
+uint8_t payload[HKDFGUARD_WRAPPED_MAX_LEN];
+int payload_len = sizeof payload;
+int rc = hkdfguard_generate_and_wrap_dek("com.company.orders", payload, &payload_len);
+
+char value[HKDFGUARD_AEAD_VALUE_LEN(sizeof secret - 1) + 1];
+int value_len = sizeof value;
+rc = hkdfguard_encrypt_wrapped("com.company.orders", payload, payload_len,
+                               HKDFGUARD_AEAD_AES_256_GCM,
+                               (const uint8_t*)aad, (int)strlen(aad),
+                               secret, (int)(sizeof secret - 1),
+                               value, &value_len);
+
+uint8_t plain[256];
+int plain_len = sizeof plain;
+rc = hkdfguard_decrypt_wrapped("com.company.orders", payload, payload_len,
+                               HKDFGUARD_AEAD_AES_256_GCM,
+                               (const uint8_t*)aad, (int)strlen(aad),
+                               value, value_len, plain, &plain_len);
+
+/* Done with the key for now: wipe its cached copy. */
+hkdfguard_wrapped_key_release("com.company.orders", payload, payload_len);
+```
+
+[examples/wrapped_key.c](examples/wrapped_key.c) is a complete program,
+rotation included. Everything above holds -- the value format, the two
+algorithms, refresh, suspension, idle eviction, fork, the encryption budget
+-- with these differences:
+
+- **The payload is the session.** A session is identified by the caller's
+  identity, the service and the payload's bytes, so a copy of the payload
+  in another buffer finds the same session. The library keeps its own copy;
+  the caller's buffer may be freed as soon as a call returns, and is never
+  written. Two payloads of one DEK (re-wrapped, or wrapped under a rotated
+  KEK) are two sessions that share the DEK's encryption budget.
+- **Refresh re-reveals the stored payload**, re-checking the KEK and the
+  policy, and reads no file: a revoked KEK suspends the session within
+  `refresh_seconds × (max_refresh_failures + 1)`.
+- **A separate limit.** At most `max_wrapped_sessions` (16, at most 256)
+  per process, counted apart from `max_sessions`.
+- **Release is not destruction.** `hkdfguard_wrapped_key_release` wipes the
+  cached DEK now instead of at the idle timeout; the next call with the
+  payload reveals it again.
+- **Rotation is the caller's.** Make a new payload, encrypt with it, keep
+  the old one for as long as its values must decrypt, then release it and
+  drop every copy. `HKDFGUARD_ERR_ENCRYPTION_LIMIT_REACHED` and
+  `HKDFGUARD_ERR_KEY_ROTATION_REQUIRED` both mean: make a new payload.
+- **The payload's codes replace the key file's.** A payload that fails
+  opens no session and returns what `hkdfguard_unwrap_dek` would:
+  `PAYLOAD_MALFORMED`, `PAYLOAD_UNSUPPORTED`, `PAYLOAD_AUTH_FAILED`, or
+  `KEK_FINGERPRINT_MISMATCH` for the wrong service or a KEK since rotated.
+
+A value encrypted with a payload decrypts with `hkdfguard_decrypt` given a
+key file holding the same DEK, and the reverse.
+
+**How long the data lives.** The payload is not secret -- it opens only
+through the service's KEK, on this host -- but it is the key: anyone on the
+host who can call the library as you and has a copy can decrypt what it
+encrypted, for as long as the KEK exists. Data encrypted under a payload
+kept only in memory is unrecoverable once every copy is gone; a payload
+written anywhere keeps it recoverable until the KEK is retired. For keys
+that must end with the process, use a service whose KEK is the ephemeral
+provider's.
+
+Status codes are those of encrypt and decrypt ([docs/usage.md](docs/usage.md#the-c-api));
+audit records are events 1008 to 1012 and 2009 to 2011 as for a key file,
+with `key_source=payload payload_sha256=<hex>` in place of `key_file`,
+and 2014 for the age limits below. The policy settings are the
+[`[session]`](#policy-file-reference) table's, `max_wrapped_sessions`
+included.
+
+### DEK age and re-wrapping
+
+Every DEK payload carries `dek_created_at`: when the DEK was first wrapped
+on this host, set by the library from the wall clock and authenticated with
+the rest of the payload. No caller can set it, and changing it fails
+authentication. It is an authenticated claim from this host's clock, not a
+trusted timestamp: a host whose clock is wrong records a wrong time, and
+nothing outside the host vouches for it.
+
+The policy's `[payloads]` table can limit a DEK's age
+([docs/configuration.md](docs/configuration.md#dek-age-limits)):
+
+- past `encrypt_max_age_seconds`, encrypt returns
+  `HKDFGUARD_ERR_KEY_ROTATION_REQUIRED` (-119) and decrypt still works:
+  encrypt with a new DEK;
+- past `max_age_seconds`, unwrap, encrypt and decrypt all return
+  `HKDFGUARD_ERR_PAYLOAD_EXPIRED` (-120), and an open session is ended.
+
+While either is set, a payload dated more than 300 seconds ahead is refused
+as expired. Refusals are audited as event 2014. Secret payloads are never
+limited.
+
+**Rotating or moving a KEK.** `hkdfguard_rewrap_dek`, and the CLI's
+`hkdfguard rewrap` for a key file, unwrap a payload and wrap the same DEK
+under the KEK the service resolves to now, without the DEK leaving the
+library and keeping its `dek_created_at`. To rotate a KEK, or move a
+service to another provider: provision the new KEK, re-wrap every key file
+and stored payload, then [retire](#retiring-a-kek) the old KEK. Event 1016
+records each re-wrap with both fingerprints.
+
+```sh
+sudo hkdfguard rewrap -kf /var/lib/orders/key.bin -sn com.company.orders
+```
+
+**Re-wrapping is not DEK rotation.** The DEK is the same: values encrypted
+before still decrypt, the encryption budget carries on, and the age limits
+still count from the DEK's first wrap. To rotate the DEK, wrap a new one
+and encrypt with it.
+
 ### Memory protection
 
 Each session's keys live in one slab of dedicated pages, mapped once per
@@ -550,7 +678,7 @@ same IDs, meanings and severities (1004, 1006 and 1007 aside), so one set of ale
 | 2005 | error | `PROVIDER_UNAVAILABLE`, `PROVIDER_ERROR`, `CRYPTO_ERROR` or `INTERNAL_ERROR`. |
 | 2006 | error | `hkdfguard_open_file` refused a file that looks like an unwrapped DEK; names the file. |
 | 2007 | warning | A process made more than 10 setup calls (see above). Logged once per process. |
-| 1008 | info | An encrypt/decrypt session was opened (see "Encrypt and decrypt"): `key_file`, `provider`, `kek_fingerprint`, `payload_sha256`, the session settings, and `memory_protection` (locked 0x01, no-dump 0x02, no-fork 0x04, isolated 0x08, guard pages 0x10). |
+| 1008 | info | An encrypt/decrypt session was opened (see "Encrypt and decrypt"): `key_file`, `provider`, `kek_fingerprint`, `payload_sha256`, `dek_created_at`, the session settings, and `memory_protection` (locked 0x01, no-dump 0x02, no-fork 0x04, isolated 0x08, guard pages 0x10). |
 | 1009 | info | A suspended session was resumed by a successful refresh; `failures` before it. |
 | 1010 | warning | A session was opened fail-open (`max_refresh_failures = 0`). Fields as 1008. Also written, with `op=session_refresh` and `was=<the old limit>`, when a policy change makes an open session fail-open at its next refresh. |
 | 1011 | warning | A key reached 2^28 encryptions in this process: rotate the DEK. `algorithm`, `count`, `limit`. |
@@ -563,6 +691,8 @@ same IDs, meanings and severities (1004, 1006 and 1007 aside), so one set of ale
 | 1015 | info | A DEK was wrapped from an envelope, written once the key file is written and the envelope recorded: `delivery=envelope`, `envelope_id`, `signer` (the signer's fingerprint), `delivery_key_id`, `created_at`, `expires_at`, then `provider`, `kek_fingerprint` and `payload_sha256` as 1002 has them. An envelope delivery writes this and not 1002. |
 | 2012 | warning or error | An envelope was refused: `reason` (the reason code's name) and every public field that parsed: `envelope_service`, `envelope_id`, `signer`, `delivery_key_id`, `created_at`, `expires_at`. Error for `ENVELOPE_SIGNER_UNTRUSTED`, `ENVELOPE_SIGNATURE_INVALID`, `ENVELOPE_REPLAYED` and `ENVELOPE_AUTH_FAILED`; warning for the other reasons. It carries the signer's fingerprint even when that signer is not pinned, so an attempt by an unknown signer is visible. Until the signature has verified, these fields are whatever the sender wrote. |
 | 2013 | warning | `hkdfguard wrap` refused a plaintext DEK because the policy's `require_signed_delivery` covers the service (`SIGNED_DELIVERY_REQUIRED`). The DEK was not read. |
+| 1016 | info | A DEK was re-wrapped under its service's current KEK (`hkdfguard_rewrap_dek`, or `hkdfguard rewrap`): `old_payload_sha256`, `payload_sha256`, `old_kek_fingerprint`, `kek_fingerprint`, `provider`, `dek_created_at` (unchanged), and `key_file` when the CLI re-wrapped one. |
+| 2014 | warning | A DEK refused, or an open session ended, by a `[payloads]` age limit (docs/configuration.md "DEK age limits"): `result` (`PAYLOAD_EXPIRED` or `KEY_ROTATION_REQUIRED`), `dek_created_at`, `limit=max` or `limit=encrypt`, `future=true` for a payload dated ahead, and the key file or `payload_sha256`. Once per payload and limit per process. |
 
 Each record is `key=value` fields followed by a sentence:
 
@@ -1987,8 +2117,13 @@ max_refresh_failures = 3            # 0..100: failures in a row before the keys 
 allow_fail_open = false             # must be true for max_refresh_failures = 0
 idle_seconds = 900                  # 1..86400: wipe a session unused this long
 max_sessions = 8                    # 1..64: most key files with a session in one process
+max_wrapped_sessions = 16           # 1..256: most wrapped-key sessions (hkdfguard_encrypt_wrapped), counted apart
 require_locked_memory = true        # false: open unlocked (event 1012) when RLIMIT_MEMLOCK won't allow mlock
 use_secretmem = false               # true: keep session keys in memfd_secret(2) memory, or fail; blocks hibernation
+
+[payloads]                          # DEK age limits from dek_created_at; see "DEK age and re-wrapping". None by default
+encrypt_max_age_seconds = 7776000   # 60..315360000, at most max_age_seconds: older DEKs no longer encrypt (-119)
+max_age_seconds = 63072000          # 60..315360000: older DEKs can't be used at all (-120)
 
 [pkcs11]
 module = "/usr/lib/vendor/libhsm-pkcs11.so"   # PKCS#11 is used only when this is set (no default search); root-owned
@@ -2263,7 +2398,7 @@ src/
     external_secret.rs      Provider 3 (feature `external-secret`, default)
     ephemeral.rs             Provider 4 (feature `ephemeral`, default)
   bin/
-    hkdfguard.rs            CLI: `provision`, `wrap`, `protect`, `retire` and `decrypt`;
+    hkdfguard.rs            CLI: `provision`, `wrap`, `rewrap`, `protect`, `retire` and `decrypt`;
                              envelope delivery: `delivery-key`, `delivery-signer`,
                              `signer-key`, `seal-dek` and `attach-signature`
 include/hkdfguard.h          C header
@@ -2271,6 +2406,7 @@ examples/
   wrap_unwrap.c              Minimal C consumer (create_kek -> wrap -> unwrap)
   cli_unwrap_check.c         Unwraps a CLI-written key file through the .so
   encrypt_decrypt.c          hkdfguard_encrypt / hkdfguard_decrypt with a key file
+  wrapped_key.c              hkdfguard_encrypt_wrapped / _decrypt_wrapped, with rotation
   bench_aead.rs              Encrypt/decrypt benchmark against the ciphers called directly
 tests/
   cli_round_trip.rs          Drives the CLI as a real subprocess (decrypt's vectors included)

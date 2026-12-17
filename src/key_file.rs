@@ -67,7 +67,7 @@ use crate::crypto::{
     SECRET_BLOCK_LEN, TAG_LEN,
 };
 use crate::error::status;
-use crate::payload::{Payload, NONCE_LEN, SALT_LEN, VERSION};
+use crate::payload::{Payload, DEK_CREATED_AT_LEN, NONCE_LEN, SALT_LEN, VERSION};
 use crate::provider::ProviderType;
 use crate::secure_file::{self, FileRequirements, PrincipalTrust, SecretBuffer};
 use std::io;
@@ -359,7 +359,7 @@ pub fn check_kind(bytes: &[u8], kind: Kind) -> Result<(), KeyFileError> {
         return Err(KeyFileError::TooLong);
     }
     // `len == declared`, so the ciphertext length field is in bounds.
-    let ct_len_at = 4 + key_id_len + SALT_LEN + NONCE_LEN;
+    let ct_len_at = 4 + key_id_len + SALT_LEN + NONCE_LEN + DEK_CREATED_AT_LEN;
     let ct_len = u32::from_le_bytes(bytes[ct_len_at..ct_len_at + 4].try_into().unwrap()) as usize;
     if ct_len != kind.ciphertext_len() {
         return Err(KeyFileError::Malformed);
@@ -552,6 +552,7 @@ mod tests {
             key_id: vec![b'k'; key_id_len],
             salt: [0x11; SALT_LEN],
             nonce: [0x22; NONCE_LEN],
+            dek_created_at: 1_767_225_600,
             ciphertext: vec![0x33; DEK_LEN + TAG_LEN],
             fingerprint: [0x44; FINGERPRINT_LEN],
         }
@@ -665,7 +666,7 @@ mod tests {
     #[test]
     fn ciphertext_length_other_than_a_wrapped_dek_is_malformed() {
         let key_id_len = b"external:com.company.orders".len();
-        let ct_len_at = 4 + key_id_len + SALT_LEN + NONCE_LEN;
+        let ct_len_at = 4 + key_id_len + SALT_LEN + NONCE_LEN + DEK_CREATED_AT_LEN;
         for ct_len in [0u32, 47, 49, u32::MAX] {
             let mut bytes = valid();
             bytes[ct_len_at..ct_len_at + 4].copy_from_slice(&ct_len.to_le_bytes());

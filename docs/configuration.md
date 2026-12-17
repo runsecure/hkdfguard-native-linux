@@ -951,11 +951,16 @@ interval.
 | `allow_fail_open` | false | bool | Must be `true` for `max_refresh_failures = 0`: fail-open has to be asked for twice. Every session then opened writes event 1010. |
 | `idle_seconds` | 900 | 1–86400 | A session unused this long is wiped; the next call reveals it again (one provider round trip). |
 | `max_sessions` | 8 | 1–64 | Most key files with a session in one process, counted per caller identity: a process that changes its credentials holds one session per identity for each key file. A process normally uses a few. Lowering it ends no open session; new ones are refused (`HKDFGUARD_ERR_SESSION_LIMIT_REACHED`) until enough end. |
+| `max_wrapped_sessions` | 16 | 1–256 | Most wrapped-key sessions in one process (`hkdfguard_encrypt_wrapped` / `hkdfguard_decrypt_wrapped`: a payload the application holds in memory, in place of a key file), counted per caller identity and apart from `max_sessions`, so neither kind takes the other's places. Two payloads of one DEK are two sessions. Lowering it ends no open session; new ones are refused (`HKDFGUARD_ERR_SESSION_LIMIT_REACHED`) until enough end, including by `hkdfguard_wrapped_key_release`. |
 | `require_locked_memory` | true | bool | Refuse to open a session whose keys can't be locked in RAM (`HKDFGUARD_ERR_MEMORY_PROTECTION_FAILED`). `false` opens it unlocked and writes event 1012 once per process. |
 | `use_secretmem` | false | bool | Keep the keys in `memfd_secret(2)` memory, unmapped from the kernel's direct map; refuse to open a session if it isn't available. It prevents hibernation while mapped, and kernels before 6.5 need the `secretmem.enable` boot parameter. |
 
 The keys need 24 KiB of locked memory plus two guard pages, once per
-process. Under systemd, give the service enough, for example:
+process. Wrapped-key sessions add their own, only once one is opened: one
+4 KiB page (plus two guard pages) for each 20 sessions open at once, and
+at most twice that while sessions that ended still have a refresh in
+flight -- 104 KiB at the ceiling of 256. Under systemd, give the service
+enough, for example:
 
 ```ini
 [Service]
@@ -993,6 +998,61 @@ not honoured until the process exits):
 max_refresh_failures = 0
 allow_fail_open = true
 ```
+
+## DEK age limits
+
+Every DEK payload records when its DEK was first wrapped
+(`dek_created_at`, seconds since the epoch, UTC). The library sets it from
+the host's clock on the first wrap, from any DEK source; nothing a caller
+or an administrator passes sets or changes it, and it is authenticated
+with the rest of the payload, so altering it makes the payload fail to
+unwrap. The `[payloads]` table limits how old a DEK may be:
+
+| Setting | Default | Range | What it does |
+|---|---|---|---|
+| `encrypt_max_age_seconds` | none | 60–315360000 | A DEK older than this no longer encrypts: `hkdfguard_encrypt` and `hkdfguard_encrypt_wrapped` return `HKDFGUARD_ERR_KEY_ROTATION_REQUIRED`. Decrypt, and unwrap, still work, so values already written stay readable while the application moves to a new DEK. |
+| `max_age_seconds` | none | 60–315360000 | A DEK older than this can't be used at all: `hkdfguard_unwrap_dek`, opening a session, and every encrypt and decrypt return `HKDFGUARD_ERR_PAYLOAD_EXPIRED`. An open session is ended, its keys wiped, by the first call past the limit, not at its next refresh. |
+
+`encrypt_max_age_seconds` greater than `max_age_seconds`, a value out of
+range, a value of the wrong type, or an unknown key makes the whole policy
+invalid (`HKDFGUARD_ERR_POLICY_INVALID`).
+
+- **Wall clock.** Age is the host's wall clock (`CLOCK_REALTIME`) minus
+  `dek_created_at`. Setting the clock forward ages every DEK with it, and
+  setting it back makes them younger. `dek_created_at` is the claim of the
+  host that wrapped the DEK, made with that host's clock. It is not a
+  trusted timestamp.
+- **Future dates.** While either limit is set, a payload dated more than
+  300 seconds after the host's clock is refused with
+  `HKDFGUARD_ERR_PAYLOAD_EXPIRED`, so that a payload dated ahead can't
+  escape the limits. With no limit set, the date is recorded and never
+  checked.
+- **What they apply to.** DEK payloads only: key files, wrapped-key
+  sessions and `hkdfguard_unwrap_dek`. Secret payloads
+  (`hkdfguard_unwrap_secret`) are never limited. `hkdfguard_unwrap_dek`
+  applies only `max_age_seconds`: the library doesn't know what the
+  caller will do with the DEK, so an application that encrypts with an
+  unwrapped DEK must apply its own encrypt limit.
+- **Policy changes.** These settings are read on every unwrap and every
+  session open. They reach an already open session at its next refresh
+  (within `refresh_seconds`), as every `[session]` setting does.
+- **Audit.** Each refusal, and each session ended by a limit, writes event
+  2014 (warning) with the payload's `dek_created_at` and the limit
+  (`limit=encrypt` or `limit=max`, with `future=true` for a future-dated
+  payload). It is written once per payload and limit per process.
+
+**Example.** Encrypt with a DEK for at most 90 days, and keep
+values readable for two years:
+
+```toml
+[payloads]
+encrypt_max_age_seconds = 7776000    # 90 days
+max_age_seconds = 63072000           # 2 years
+```
+
+Choose `max_age_seconds` longer than any value written with the DEK must
+stay readable: past it, those values can't be decrypted until the limit is
+raised.
 
 ## Envelope delivery
 
@@ -1189,8 +1249,13 @@ max_refresh_failures = 3          # 0..100; 0 = fail open, which needs allow_fai
 allow_fail_open = false
 idle_seconds = 900                # 1..86400
 max_sessions = 8                  # 1..64
+max_wrapped_sessions = 16         # 1..256
 require_locked_memory = true
 use_secretmem = false
+
+[payloads]                        # DEK age limits; see "DEK age limits". Default: none
+encrypt_max_age_seconds = 7776000 # 60..315360000; at most max_age_seconds
+max_age_seconds = 63072000        # 60..315360000
 
 [tpm]
 tcti = "device:/dev/tpmrm0"
