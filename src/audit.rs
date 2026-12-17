@@ -73,7 +73,7 @@ pub(crate) enum Op {
 }
 
 impl Op {
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Op::CreateKek => "hkdfguard_create_kek",
             Op::KekExists => "hkdfguard_kek_exists",
@@ -153,6 +153,8 @@ pub(crate) const DECRYPT_AUTH_FAILURES: u32 = 2011;
 #[cfg_attr(not(feature = "delivery"), allow(dead_code))]
 pub(crate) const ENVELOPE_REFUSED: u32 = 2012;
 pub(crate) const PLAINTEXT_DELIVERY_REFUSED: u32 = 2013;
+// DEK age limits (docs/specs/aead-sessions-v1.md §17.7).
+pub(crate) const DEK_AGE_LIMIT: u32 = 2014;
 
 /// syslog severities (RFC 5424), mirroring the Windows events' levels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -728,12 +730,9 @@ pub(crate) struct SessionOpened<'a> {
 /// A session was opened: event 1008, and with fail-open (F = 0) event
 /// 1010 as well.
 pub(crate) fn session_opened(s: &SessionOpened<'_>) {
-    let (provider, fingerprint) = match Payload::from_bytes(s.payload) {
-        Ok(p) => (p.provider_type.as_str(), hex(&p.fingerprint)),
-        Err(_) => ("(unknown)", "(unavailable)".to_string()),
-    };
+    let (provider, fingerprint, created) = payload_fields(s.payload);
     let fields = format!(
-        "op={} result=OK service={} provider={provider} kek_fingerprint={fingerprint} payload_sha256={} \
+        "op={} result=OK service={} provider={provider} kek_fingerprint={fingerprint} payload_sha256={}{created} \
          refresh_seconds={} max_refresh_failures={} idle_seconds={} memory_protection=0x{:02x}",
         s.op.name(),
         quote(s.service.as_bytes()),
@@ -932,6 +931,44 @@ pub(crate) fn session_dek_mismatch(service: &str, key_file: KeySource<'_>) {
             key_file.noun()
         ),
     );
+}
+
+/// A DEK refused, or an open session ended, by a `[payloads]` age limit:
+/// event 2014, once per payload and limit per process (the list of those
+/// written is bounded as [`provider_fallback`]'s is). `meaning` is the
+/// refusal's own description.
+pub(crate) fn dek_age_refused(r: &crate::dek_age::Refused<'_>, refusal: crate::dek_age::Refusal, meaning: &str) {
+    static WRITTEN: std::sync::Mutex<Vec<([u8; 32], crate::dek_age::Refusal)>> = std::sync::Mutex::new(Vec::new());
+    let sha256: [u8; 32] = Sha256::digest(r.payload).into();
+    {
+        let mut written = WRITTEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if written.contains(&(sha256, refusal)) {
+            return;
+        }
+        if written.len() >= ONCE_LIST_LIMIT {
+            written.clear();
+        }
+        written.push((sha256, refusal));
+    }
+    let code = refusal.status();
+    let future = if refusal == crate::dek_age::Refusal::Future { " future=true" } else { "" };
+    let fields = format!(
+        "op={} result={}({code}) service={} dek_created_at={} limit={}{future}",
+        r.op.name(),
+        code_name(code),
+        quote(r.service.as_bytes()),
+        r.dek_created_at,
+        refusal.limit()
+    );
+    let message = if r.session_ended {
+        format!("DEK age limit: {meaning}; its session was ended and its keys wiped (logged once per payload and limit)")
+    } else {
+        format!("DEK age limit: {meaning} (logged once per payload and limit)")
+    };
+    match r.source {
+        Some(source) => emit_for_key_file(Severity::Warning, DEK_AGE_LIMIT, &fields, source, &message),
+        None => emit(Severity::Warning, DEK_AGE_LIMIT, &format!("{fields} payload_sha256={}", hex(&sha256)), &message),
+    }
 }
 
 /// This process has made more than `calls` setup calls, each held to at
@@ -1147,6 +1184,8 @@ pub(crate) fn code_name(code: i32) -> &'static str {
         status::CIPHERTEXT_MALFORMED => "CIPHERTEXT_MALFORMED",
         status::CIPHERTEXT_AUTH_FAILED => "CIPHERTEXT_AUTH_FAILED",
         status::MEMORY_PROTECTION_FAILED => "MEMORY_PROTECTION_FAILED",
+        status::KEY_ROTATION_REQUIRED => "KEY_ROTATION_REQUIRED",
+        status::PAYLOAD_EXPIRED => "PAYLOAD_EXPIRED",
         status::DELIVERY_UNSUPPORTED => "DELIVERY_UNSUPPORTED",
         status::DELIVERY_KEY_NOT_FOUND => "DELIVERY_KEY_NOT_FOUND",
         status::ENVELOPE_MALFORMED => "ENVELOPE_MALFORMED",

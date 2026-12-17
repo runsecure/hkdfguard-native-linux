@@ -239,6 +239,21 @@ mode = "prefer"
 # kernels before 6.5 need the secretmem.enable boot parameter.
 #use_secretmem = false
 
+[payloads]
+# DEK age limits, from the creation time the library records in every DEK
+# payload on its first wrap (re-wrapping keeps it), measured on this host's
+# wall clock. Absent (the default) means no limit. 60 to 315360000 (ten
+# years); encrypt_max_age_seconds may not exceed max_age_seconds. While
+# either is set, a payload dated more than 300 seconds ahead is refused.
+# Secret payloads are never limited.
+#
+# Older than this, a DEK no longer encrypts
+# (HKDFGUARD_ERR_KEY_ROTATION_REQUIRED); it still decrypts.
+#encrypt_max_age_seconds = 7776000     # 90 days
+# Older than this, a DEK can't be used at all
+# (HKDFGUARD_ERR_PAYLOAD_EXPIRED): unwrap, encrypt and decrypt all refuse it.
+#max_age_seconds = 63072000            # 2 years
+
 [delivery]
 # Envelope delivery: a DEK delivered to `hkdfguard wrap` encrypted to an
 # ML-KEM-1024 delivery key this host holds for the service, and signed

@@ -229,6 +229,28 @@ before unwrap is called.
 failing for another reason, such as the OS random number generator; it never
 means the payload itself is bad.
 
+## The DEK is too old (-119, -120)
+
+Both come from the policy's `[payloads]` age limits
+([configuration.md](configuration.md#dek-age-limits)), measured from the
+`dek_created_at` the library recorded when the DEK was first wrapped. Audit
+event 2014 gives the payload's `dek_created_at` and which limit refused
+it.
+
+- `HKDFGUARD_ERR_KEY_ROTATION_REQUIRED` (-119): encrypt only. The DEK is
+  older than `encrypt_max_age_seconds`. Decryption still works. Wrap a new
+  DEK, encrypt with it, and keep the old one for as long as its values must
+  be readable.
+- `HKDFGUARD_ERR_PAYLOAD_EXPIRED` (-120): the DEK is older than
+  `max_age_seconds`, and nothing (unwrap, encrypt, decrypt) uses it. Values
+  still encrypted under it can't be read until the limit is raised.
+  `future=true` in event 2014 means something else: the payload is dated
+  more than 300 seconds ahead of this host's clock. The clock is wrong, on
+  this host or on the one that wrapped the DEK.
+
+A clock that jumped forward ages every DEK at once: check
+`timedatectl` before raising a limit.
+
 ## The key file is refused as untrusted (-39)
 
 `HKDFGUARD_ERR_FILE_UNTRUSTED` from `hkdfguard_open_file` means someone

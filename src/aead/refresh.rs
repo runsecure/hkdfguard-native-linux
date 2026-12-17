@@ -119,6 +119,9 @@ pub(crate) fn tick(cache: &'static Cache) -> u64 {
 enum Outcome {
     Revealed,
     Changed,
+    /// Revealed, but past `max_age_seconds` (or future-dated) under the
+    /// policy just read: the session ends (§17.4).
+    Expired,
     Failed(c_int),
 }
 
@@ -154,7 +157,7 @@ fn attempt_as_session(cache: &'static Cache, s: Arc<Session>, start: u64) {
                 audit::operation_failed(Op::SessionRefresh, &s.service, status::POLICY_INVALID);
                 (None, Outcome::Failed(status::POLICY_INVALID))
             }
-            Ok(settings) => (Some(settings), reveal_again(&s)),
+            Ok(settings) => (Some(settings), reveal_again(&s, &settings)),
         }
     }))
     .unwrap_or((None, Outcome::Failed(status::INTERNAL_ERROR)));
@@ -162,7 +165,7 @@ fn attempt_as_session(cache: &'static Cache, s: Arc<Session>, start: u64) {
     seam::attempt_finished();
 }
 
-fn reveal_again(s: &Session) -> Outcome {
+fn reveal_again(s: &Session, settings: &SessionSettings) -> Outcome {
     if let Some(code) = seam::forced_failure() {
         audit::operation_failed(Op::SessionRefresh, &s.service, code);
         return Outcome::Failed(code);
@@ -182,7 +185,24 @@ fn reveal_again(s: &Session) -> Outcome {
     // Stable while this attempt runs: only its own install changes it.
     let staging = 1 - s.keys.read().unwrap_or_else(std::sync::PoisonError::into_inner).active;
     match cache::reveal_into(&s.slot, staging, &s.service, s.payload.as_slice()) {
-        Ok(()) => Outcome::Revealed,
+        Ok(dek_created_at) => match crate::dek_age::check(&settings.ages, dek_created_at, crate::wall_clock::now_secs(), false) {
+            Ok(()) => Outcome::Revealed,
+            Err(refusal) => {
+                crate::dek_age::refuse(
+                    &crate::dek_age::Refused {
+                        op: Op::SessionRefresh,
+                        service: &s.service,
+                        source: Some(s.source.audit()),
+                        payload: s.payload.as_slice(),
+                        dek_created_at,
+                        session_ended: true,
+                    },
+                    &settings.ages,
+                    refusal,
+                );
+                Outcome::Expired
+            }
+        },
         Err(code) => {
             log::error!("hkdfguard: session refresh for service \"{}\" failed: {}", s.service, cache::result_name(code));
             audit::operation_failed(Op::SessionRefresh, &s.service, code);
@@ -210,6 +230,14 @@ fn finish(cache: &'static Cache, s: &Arc<Session>, start: u64, settings: Option<
             audit::session_became_fail_open(&s.service, s.source.audit(), was);
         }
     }
+    // An expired DEK ends the session however late the attempt finished:
+    // ending is never unsafe, and its keys must not be used again.
+    if matches!(outcome, Outcome::Expired) {
+        s.slot.wipe_region(staging);
+        drop(sc);
+        cache.end(s);
+        return;
+    }
     let late = sc.timed_out || clock::now_ns() > sc.deadline;
     if sc.ended || late {
         s.slot.wipe_region(staging);
@@ -219,7 +247,8 @@ fn finish(cache: &'static Cache, s: &Arc<Session>, start: u64, settings: Option<
         return;
     }
     match outcome {
-        Outcome::Changed => {
+        // (Expired returned above.)
+        Outcome::Changed | Outcome::Expired => {
             s.slot.wipe_region(staging);
             drop(sc);
             cache.end(s);
@@ -249,6 +278,9 @@ fn finish(cache: &'static Cache, s: &Arc<Session>, start: u64, settings: Option<
             k.active = staging;
             s.slot.wipe_region(old);
             k.last_reveal = start;
+            if let Some(st) = settings {
+                k.ages = st.ages; // the limits this successful refresh read (§17.4)
+            }
             let resumed = k.status == Status::Suspended;
             k.status = Status::Active;
             drop(k);

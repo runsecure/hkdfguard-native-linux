@@ -30,9 +30,11 @@ use super::keys::{self, Budget, Budgets};
 use super::refresh::Refresher;
 use super::slab::{Chunks, Slab, Slot};
 use crate::audit::{self, Op};
+use crate::dek_age;
 use crate::error::status;
 use crate::key_file::{self, FileId};
-use crate::policy::{self, SessionSettings};
+use crate::policy::{self, AgeLimits, SessionSettings};
+use crate::wall_clock;
 use std::collections::HashMap;
 use std::os::raw::c_int;
 use std::os::unix::ffi::OsStrExt;
@@ -376,6 +378,9 @@ pub(crate) struct KeyState {
     pub last_reveal: u64,
     pub refresh_ns: u64,
     pub max_failures: u32,
+    /// The `[payloads]` age limits from the policy read at open or by the
+    /// last successful refresh (§17.4).
+    pub ages: AgeLimits,
 }
 
 impl KeyState {
@@ -434,6 +439,10 @@ pub(crate) struct Session {
     /// The payload the session reveals from: a key file's bytes at open,
     /// or the caller's payload. Public; wiped when the session goes.
     pub payload: Zeroizing<Vec<u8>>,
+    /// The payload's authenticated `dek_created_at` (§17.1). Fixed: a
+    /// refresh reveals the same payload, and a changed key file ends the
+    /// session.
+    pub dek_created_at: u64,
     map_key: Box<[u8]>,
     pub slot: Slot,
     #[cfg_attr(not(test), allow(dead_code))] // recorded in event 1008; read by tests
@@ -893,10 +902,30 @@ impl Cache {
             }
         }
 
-        if let Err(code) = reveal_into(&slot, 0, &service, payload.as_slice()) {
-            log::error!("hkdfguard: {} could not reveal the DEK for service \"{service}\": {}", op_name(op), result_name(code));
-            audit::operation_failed(op, &service, code);
-            return Err(code);
+        let dek_created_at = match reveal_into(&slot, 0, &service, payload.as_slice()) {
+            Ok(t) => t,
+            Err(code) => {
+                log::error!("hkdfguard: {} could not reveal the DEK for service \"{service}\": {}", op_name(op), result_name(code));
+                audit::operation_failed(op, &service, code);
+                return Err(code);
+            }
+        };
+        // The age limits (§17.4): an expired DEK is never cached. The
+        // encrypt limit is the call's to apply, once the session is open.
+        if let Err(refusal) = dek_age::check(&settings.ages, dek_created_at, wall_clock::now_secs(), false) {
+            slot.wipe_region(0);
+            return Err(dek_age::refuse(
+                &dek_age::Refused {
+                    op,
+                    service: &service,
+                    source: Some(source.audit()),
+                    payload: payload.as_slice(),
+                    dek_created_at,
+                    session_ended: false,
+                },
+                &settings.ages,
+                refusal,
+            ));
         }
         // SAFETY: region 0 was just written by this thread; the slot is not
         // yet shared.
@@ -924,6 +953,7 @@ impl Cache {
             service,
             source,
             payload,
+            dek_created_at,
             map_key: key.bytes().into(),
             slot,
             memory_protection,
@@ -935,6 +965,7 @@ impl Cache {
                 last_reveal: start,
                 refresh_ns,
                 max_failures: settings.max_refresh_failures,
+                ages: settings.ages,
             }),
             sched: Mutex::new(Schedule {
                 next_due: start.saturating_add(refresh_ns),
@@ -972,6 +1003,30 @@ impl Cache {
         if let Some(s) = removed {
             s.end_removed();
         }
+    }
+
+    /// A call found `s`'s DEK refused by an age limit (§17.4): past
+    /// `max_age_seconds` (or future-dated) ends the session, as idleness
+    /// does, so the next call reopens it and that open is refused; past
+    /// only the encrypt limit refuses the encrypt and keeps the session.
+    /// Returns the call's status code.
+    pub(crate) fn refuse_by_age(&self, op: Op, s: &Arc<Session>, ages: &AgeLimits, refusal: dek_age::Refusal) -> c_int {
+        let ended = refusal != dek_age::Refusal::EncryptAge;
+        if ended {
+            self.end(s);
+        }
+        dek_age::refuse(
+            &dek_age::Refused {
+                op,
+                service: &s.service,
+                source: Some(s.source.audit()),
+                payload: s.payload.as_slice(),
+                dek_created_at: s.dek_created_at,
+                session_ended: ended,
+            },
+            ages,
+            refusal,
+        )
     }
 
     pub(crate) fn commit_of(&self, s: &Session, dek: &[u8; 32]) -> Option<bool> {
@@ -1064,7 +1119,8 @@ pub(crate) fn read_key_file(op: Op, path: &Path) -> Result<(crate::secure_file::
 /// is produced in the slot's PRF scratch, the DEK decrypted in place in
 /// the region, `K_chacha` derived beside it. On failure the region and
 /// scratch are wiped. The caller is the one reveal running for the slot.
-pub(crate) fn reveal_into(slot: &Slot, region: usize, service: &str, payload: &[u8]) -> Result<(), c_int> {
+/// Returns the payload's authenticated `dek_created_at`.
+pub(crate) fn reveal_into(slot: &Slot, region: usize, service: &str, payload: &[u8]) -> Result<u64, c_int> {
     #[cfg(any(test, hkdfguard_test_paths))]
     seam::REVEALS.fetch_add(1, Ordering::SeqCst);
     #[cfg(any(test, hkdfguard_test_paths))]
@@ -1077,16 +1133,19 @@ pub(crate) fn reveal_into(slot: &Slot, region: usize, service: &str, payload: &[
     let (prf, keys) = unsafe { (&mut *slot.prf(), &mut *slot.region(region)) };
     let result = crate::crypto::unwrap_into(service, payload, prf, &mut keys.dek).map_err(|e| e.status_code());
     slot.wipe_prf();
-    if let Err(code) = result {
-        slot.wipe_region(region);
-        return Err(code);
-    }
+    let dek_created_at = match result {
+        Ok(t) => t,
+        Err(code) => {
+            slot.wipe_region(region);
+            return Err(code);
+        }
+    };
     #[cfg(any(test, hkdfguard_test_paths))]
     if seam::SUBSTITUTE_DEK.load(Ordering::SeqCst) {
         keys.dek[0] ^= 0x01;
     }
     super::format::derive_chacha_key(&keys.dek, &mut keys.chacha);
-    Ok(())
+    Ok(dek_created_at)
 }
 
 /// Counters, and DEK substitution (§11.3). Compiled only into test builds.

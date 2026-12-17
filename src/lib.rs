@@ -26,6 +26,7 @@ mod security_model; // production/developer: who may create and retire KEKs, and
 #[cfg(test)]
 mod test_tmp; // where tests make temp dirs: a private root, not the sticky /tmp nothing this crate reads may live under
 mod wall_clock; // the wall clock a payload's dek_created_at comes from (ADR-0005 decision 11)
+mod dek_age; // the [payloads] age limits on a DEK, from its dek_created_at (spec §17.3-17.4)
 
 pub use error::status; // re-export the status-code constants as part of this crate's public (Rust-side) surface
 
@@ -1247,12 +1248,44 @@ fn unwrap_impl(
     // copied from left in a dead stack frame that nothing wipes.
     let mut prf_out = zeroize::Zeroizing::new([[0u8; 32]; 2]); // the KEK fingerprint and the wrapping key
     let mut dek = zeroize::Zeroizing::new([0u8; crypto::DEK_LEN]);
-    if let Err(e) = crypto::unwrap_into(&service_str, wrapped_slice, &mut prf_out, &mut dek) {
-        log::error!("hkdfguard: unwrap failed for service \"{service_str}\": {e}"); // log the reason, never the key material
+    let dek_created_at = match crypto::unwrap_into(&service_str, wrapped_slice, &mut prf_out, &mut dek) {
+        Ok(t) => t,
+        Err(e) => {
+            log::error!("hkdfguard: unwrap failed for service \"{service_str}\": {e}"); // log the reason, never the key material
+            zero_out_buffer();
+            let code = e.status_code();
+            audit::operation_failed(audit::Op::Unwrap, &service_str, code);
+            return code;
+        }
+    };
+
+    // The age limits (spec §17.4), from the payload's authenticated
+    // creation time, before anything is written to `out`. Only
+    // max_age_seconds and the future-date rule: what the caller does with
+    // the DEK is unknown here, so the encrypt limit can't apply.
+    let limits = match policy::age_limits() {
+        Ok(l) => l,
+        Err(e) => {
+            log::error!("hkdfguard: unwrap for service \"{service_str}\" can't use the policy: {e}");
+            zero_out_buffer();
+            audit::operation_failed(audit::Op::Unwrap, &service_str, status::POLICY_INVALID);
+            return status::POLICY_INVALID;
+        }
+    };
+    if let Err(refusal) = dek_age::check(&limits, dek_created_at, wall_clock::now_secs(), false) {
         zero_out_buffer();
-        let code = e.status_code();
-        audit::operation_failed(audit::Op::Unwrap, &service_str, code);
-        return code;
+        return dek_age::refuse(
+            &dek_age::Refused {
+                op: audit::Op::Unwrap,
+                service: &service_str,
+                source: None,
+                payload: wrapped_slice,
+                dek_created_at,
+                session_ended: false,
+            },
+            &limits,
+            refusal,
+        );
     }
 
     // Unless policy turns it off (audit.unwrap_success = false): who

@@ -34,3 +34,8 @@ token_label = "hkdfguard"
 #[session]
 #max_sessions = 8                # 1..64: key files with a session
 #max_wrapped_sessions = 16       # 1..256: wrapped keys with a session
+
+# DEK age limits (docs/configuration.md "DEK age limits"); none by default.
+#[payloads]
+#encrypt_max_age_seconds = 7776000   # 60..315360000: past it, encrypt refuses
+#max_age_seconds = 63072000          # 60..315360000: past it, nothing uses the DEK

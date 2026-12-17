@@ -556,7 +556,7 @@ same IDs, meanings and severities (1004, 1006 and 1007 aside), so one set of ale
 | 2005 | error | `PROVIDER_UNAVAILABLE`, `PROVIDER_ERROR`, `CRYPTO_ERROR` or `INTERNAL_ERROR`. |
 | 2006 | error | `hkdfguard_open_file` refused a file that looks like an unwrapped DEK; names the file. |
 | 2007 | warning | A process made more than 10 setup calls (see above). Logged once per process. |
-| 1008 | info | An encrypt/decrypt session was opened (see "Encrypt and decrypt"): `key_file`, `provider`, `kek_fingerprint`, `payload_sha256`, the session settings, and `memory_protection` (locked 0x01, no-dump 0x02, no-fork 0x04, isolated 0x08, guard pages 0x10). |
+| 1008 | info | An encrypt/decrypt session was opened (see "Encrypt and decrypt"): `key_file`, `provider`, `kek_fingerprint`, `payload_sha256`, `dek_created_at`, the session settings, and `memory_protection` (locked 0x01, no-dump 0x02, no-fork 0x04, isolated 0x08, guard pages 0x10). |
 | 1009 | info | A suspended session was resumed by a successful refresh; `failures` before it. |
 | 1010 | warning | A session was opened fail-open (`max_refresh_failures = 0`). Fields as 1008. Also written, with `op=session_refresh` and `was=<the old limit>`, when a policy change makes an open session fail-open at its next refresh. |
 | 1011 | warning | A key reached 2^28 encryptions in this process: rotate the DEK. `algorithm`, `count`, `limit`. |
@@ -569,6 +569,7 @@ same IDs, meanings and severities (1004, 1006 and 1007 aside), so one set of ale
 | 1015 | info | A DEK was wrapped from an envelope, written once the key file is written and the envelope recorded: `delivery=envelope`, `envelope_id`, `signer` (the signer's fingerprint), `delivery_key_id`, `created_at`, `expires_at`, then `provider`, `kek_fingerprint` and `payload_sha256` as 1002 has them. An envelope delivery writes this and not 1002. |
 | 2012 | warning or error | An envelope was refused: `reason` (the reason code's name) and every public field that parsed: `envelope_service`, `envelope_id`, `signer`, `delivery_key_id`, `created_at`, `expires_at`. Error for `ENVELOPE_SIGNER_UNTRUSTED`, `ENVELOPE_SIGNATURE_INVALID`, `ENVELOPE_REPLAYED` and `ENVELOPE_AUTH_FAILED`; warning for the other reasons. It carries the signer's fingerprint even when that signer is not pinned, so an attempt by an unknown signer is visible. Until the signature has verified, these fields are whatever the sender wrote. |
 | 2013 | warning | `hkdfguard wrap` refused a plaintext DEK because the policy's `require_signed_delivery` covers the service (`SIGNED_DELIVERY_REQUIRED`). The DEK was not read. |
+| 2014 | warning | A DEK refused, or an open session ended, by a `[payloads]` age limit (docs/configuration.md "DEK age limits"): `result` (`PAYLOAD_EXPIRED` or `KEY_ROTATION_REQUIRED`), `dek_created_at`, `limit=max` or `limit=encrypt`, `future=true` for a payload dated ahead, and the key file or `payload_sha256`. Once per payload and limit per process. |
 
 Each record is `key=value` fields followed by a sentence:
 

@@ -209,6 +209,8 @@ struct PolicyFile {
     #[serde(default)]
     session: RawSessionPolicy,
     #[serde(default)]
+    payloads: RawPayloadsPolicy,
+    #[serde(default)]
     delivery: RawDeliveryPolicy,
 }
 
@@ -459,6 +461,9 @@ pub(crate) struct SessionSettings {
     pub require_locked_memory: bool,
     /// Keep session keys in `memfd_secret(2)` memory.
     pub use_secretmem: bool,
+    /// The `[payloads]` age limits, which sessions apply too (spec §17.4).
+    /// Not a `[session]` key: [`Policy::session`] fills it in.
+    pub ages: AgeLimits,
 }
 
 impl Default for SessionSettings {
@@ -471,6 +476,7 @@ impl Default for SessionSettings {
             max_wrapped_sessions: 16,
             require_locked_memory: true,
             use_secretmem: false,
+            ages: AgeLimits::default(),
         }
     }
 }
@@ -507,6 +513,7 @@ impl RawSessionPolicy {
             )?,
             require_locked_memory: self.require_locked_memory.unwrap_or(d.require_locked_memory),
             use_secretmem: self.use_secretmem.unwrap_or(d.use_secretmem),
+            ages: AgeLimits::default(),
         };
         // Fail-open keeps keys after the KEK may have been revoked: it must
         // be asked for twice, never reached by a typo.
@@ -516,6 +523,64 @@ impl RawSessionPolicy {
             ));
         }
         Ok(settings)
+    }
+}
+
+/// DEK age limits (`[payloads]`; docs/specs/aead-sessions-v1.md §17.3),
+/// measured from a payload's authenticated `dek_created_at`. Both optional;
+/// absent means no limit. They apply to DEK payloads only, never to
+/// secret payloads.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPayloadsPolicy {
+    encrypt_max_age_seconds: Option<u32>,
+    max_age_seconds: Option<u32>,
+}
+
+/// The validated `[payloads]` age limits, in seconds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AgeLimits {
+    /// A DEK older than this can't encrypt; it still decrypts.
+    pub encrypt_max_age: Option<u64>,
+    /// A DEK older than this can't be used at all.
+    pub max_age: Option<u64>,
+}
+
+impl AgeLimits {
+    /// Whether either limit is set (and so the future-date rule applies).
+    pub(crate) fn any(&self) -> bool {
+        self.encrypt_max_age.is_some() || self.max_age.is_some()
+    }
+}
+
+/// The range of either `[payloads]` limit: a minute to ten years.
+const AGE_LIMIT_RANGE: std::ops::RangeInclusive<u32> = 60..=315_360_000;
+
+impl RawPayloadsPolicy {
+    fn validate(&self) -> Result<AgeLimits> {
+        let ranged = |name: &str, value: Option<u32>| -> Result<Option<u64>> {
+            match value {
+                Some(v) if !AGE_LIMIT_RANGE.contains(&v) => Err(Error::Policy(format!(
+                    "hkdfguard policy: payloads.{name} is {v}, outside {}..={}",
+                    AGE_LIMIT_RANGE.start(),
+                    AGE_LIMIT_RANGE.end()
+                ))),
+                v => Ok(v.map(u64::from)),
+            }
+        };
+        let limits = AgeLimits {
+            encrypt_max_age: ranged("encrypt_max_age_seconds", self.encrypt_max_age_seconds)?,
+            max_age: ranged("max_age_seconds", self.max_age_seconds)?,
+        };
+        if let (Some(e), Some(m)) = (limits.encrypt_max_age, limits.max_age) {
+            if e > m {
+                return Err(Error::Policy(format!(
+                    "hkdfguard policy: payloads.encrypt_max_age_seconds ({e}) is greater than payloads.max_age_seconds ({m}): \
+                     a key can't stop encrypting after it has stopped being usable"
+                )));
+            }
+        }
+        Ok(limits)
     }
 }
 
@@ -1018,6 +1083,8 @@ pub struct Policy {
     pinned_pkcs11_keys: BTreeMap<String, Vec<[u8; FINGERPRINT_LEN]>>,
     audit_unwrap_success: bool,
     session: SessionSettings,
+    /// `[payloads]`: DEK age limits (spec §17.3).
+    payloads: AgeLimits,
     delivery: DeliverySettings,
 }
 
@@ -1236,6 +1303,7 @@ impl Policy {
             pinned_pkcs11_keys,
             audit_unwrap_success: raw.audit.unwrap_success,
             session: raw.session.validate()?,
+            payloads: raw.payloads.validate()?,
             delivery: raw.delivery.validate()?,
         })
     }
@@ -1350,8 +1418,15 @@ impl Policy {
     }
 
     /// The `[session]` settings, defaults filled in.
+    /// The `[session]` settings, with the `[payloads]` age limits sessions
+    /// enforce as well.
     pub(crate) fn session(&self) -> SessionSettings {
-        self.session
+        SessionSettings { ages: self.payloads, ..self.session }
+    }
+
+    /// The `[payloads]` age limits.
+    pub(crate) fn age_limits(&self) -> AgeLimits {
+        self.payloads
     }
 
     /// Whether the TPM provider treats only pinned services as provisioned
@@ -1635,6 +1710,13 @@ pub(crate) fn audit_unwrap_success() -> bool {
 /// an error: the session code fails closed (`POLICY_INVALID`).
 pub(crate) fn session_settings() -> Result<SessionSettings> {
     load().map(|policy| policy.session())
+}
+
+/// The `[payloads]` age limits, for `hkdfguard_unwrap_dek`. A missing or
+/// invalid policy is an error (`POLICY_INVALID`): limits must never vanish
+/// with a broken policy.
+pub(crate) fn age_limits() -> Result<AgeLimits> {
+    load().map(|policy| policy.age_limits())
 }
 
 /// The `[delivery]` settings, for a delivery-key command, an envelope, or
@@ -2089,6 +2171,55 @@ mod tests {
         assert_eq!(s.max_refresh_failures, 0);
         // Allowing it changes nothing by itself.
         assert_eq!(session_of("[session]\nallow_fail_open = true\n").unwrap().max_refresh_failures, 3);
+    }
+
+    // ---- [payloads] (docs/specs/aead-sessions-v1.md §17.3) ----
+
+    fn ages_of(doc: &str) -> Result<AgeLimits> {
+        Policy::from_toml_str(&format!("[selection]\nmode = \"prefer\"\n{doc}")).map(|p| p.age_limits())
+    }
+
+    #[test]
+    fn age_limits_are_absent_by_default() {
+        assert_eq!(ages_of("").unwrap(), AgeLimits::default());
+        assert_eq!(ages_of("[payloads]\n").unwrap(), AgeLimits::default());
+        assert!(!AgeLimits::default().any());
+    }
+
+    #[test]
+    fn age_limits_are_read_range_checked_and_ordered() {
+        let a = ages_of("[payloads]\nencrypt_max_age_seconds = 3600\nmax_age_seconds = 7200\n").unwrap();
+        assert_eq!((a.encrypt_max_age, a.max_age), (Some(3600), Some(7200)));
+        assert!(a.any());
+        // Each alone, both ends of the range, and equal limits.
+        assert_eq!(ages_of("[payloads]\nmax_age_seconds = 60\n").unwrap(), AgeLimits { encrypt_max_age: None, max_age: Some(60) });
+        assert_eq!(
+            ages_of("[payloads]\nencrypt_max_age_seconds = 315360000\n").unwrap(),
+            AgeLimits { encrypt_max_age: Some(315_360_000), max_age: None }
+        );
+        assert_eq!(
+            ages_of("[payloads]\nencrypt_max_age_seconds = 600\nmax_age_seconds = 600\n").unwrap(),
+            AgeLimits { encrypt_max_age: Some(600), max_age: Some(600) }
+        );
+        for bad in [
+            "max_age_seconds = 59",
+            "max_age_seconds = 315360001",
+            "encrypt_max_age_seconds = 59",
+            "encrypt_max_age_seconds = 315360001",
+            "max_age_seconds = 0",
+            "max_age_seconds = -60",
+            "max_age_seconds = 4294967296",
+            "max_age_seconds = \"3600\"",
+            "max_age_seconds = 3600.0",
+            "encrypt_max_age_seconds = 7201\nmax_age_seconds = 7200",
+            "unknown_key = 1",
+            "maxage_seconds = 3600",
+        ] {
+            assert!(ages_of(&format!("[payloads]\n{bad}\n")).is_err(), "{bad} must make the policy invalid");
+        }
+        // The [session] settings carry the limits for sessions to apply.
+        let s = session_of("[payloads]\nencrypt_max_age_seconds = 3600\nmax_age_seconds = 7200\n").unwrap();
+        assert_eq!(s.ages, a);
     }
 
     // ---- [delivery] (docs/specs/dek-delivery-v1.md §6) ----

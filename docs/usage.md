@@ -625,6 +625,8 @@ Encrypt and decrypt add a band shared by every platform:
 | -116 | `HKDFGUARD_ERR_CIPHERTEXT_MALFORMED` | The value is not strict, padded, standard base64 (no whitespace, no prefix), or decodes to fewer than 28 bytes. Reported before the key file is read |
 | -117 | `HKDFGUARD_ERR_CIPHERTEXT_AUTH_FAILED` | The value failed authentication: altered, or encrypted under another DEK, AAD or algorithm. `out` is zeroed |
 | -118 | `HKDFGUARD_ERR_MEMORY_PROTECTION_FAILED` | The session's keys couldn't be locked in RAM (`RLIMIT_MEMLOCK`) while `require_locked_memory` is on, or `use_secretmem` is on and `memfd_secret` isn't available |
+| -119 | `HKDFGUARD_ERR_KEY_ROTATION_REQUIRED` | Encrypt only: the DEK is older than the policy's `[payloads] encrypt_max_age_seconds`. Encrypt with a new DEK; decryption still works |
+| -120 | `HKDFGUARD_ERR_PAYLOAD_EXPIRED` | The DEK is older than the policy's `[payloads] max_age_seconds`, or dated more than 300 seconds ahead while an age limit is set, and can't be used. Also returned by `hkdfguard_unwrap_dek`. An open session is ended (event 2014) |
 
 The first call for a key file can also return anything
 `hkdfguard_open_file` and `hkdfguard_unwrap_dek` return, with the same

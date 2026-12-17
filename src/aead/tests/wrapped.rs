@@ -5,7 +5,7 @@ use super::*;
 use crate::{hkdfguard_decrypt_wrapped, hkdfguard_encrypt_wrapped, hkdfguard_wrapped_key_release};
 use std::sync::Arc;
 
-fn enc(service: &CString, payload: &[u8], algorithm: c_int, aad: &[u8], plaintext: &[u8]) -> Result<String, c_int> {
+pub(super) fn enc(service: &CString, payload: &[u8], algorithm: c_int, aad: &[u8], plaintext: &[u8]) -> Result<String, c_int> {
     let mut out = vec![0xA5u8; format::value_len(plaintext.len()) + 1];
     let mut len = out.len() as c_int;
     let rc = hkdfguard_encrypt_wrapped(
@@ -29,7 +29,7 @@ fn enc(service: &CString, payload: &[u8], algorithm: c_int, aad: &[u8], plaintex
     Ok(String::from_utf8(out[..len as usize].to_vec()).unwrap())
 }
 
-fn dec(service: &CString, payload: &[u8], algorithm: c_int, aad: &[u8], value: &[u8]) -> Result<Vec<u8>, c_int> {
+pub(super) fn dec(service: &CString, payload: &[u8], algorithm: c_int, aad: &[u8], value: &[u8]) -> Result<Vec<u8>, c_int> {
     let capacity = (value.len() / 4 * 3).max(1);
     let mut out = vec![0xA5u8; capacity];
     let mut len = capacity as c_int;
@@ -53,19 +53,19 @@ fn dec(service: &CString, payload: &[u8], algorithm: c_int, aad: &[u8], value: &
     Ok(out)
 }
 
-fn release(service: &CString, payload: &[u8]) -> c_int {
+pub(super) fn release(service: &CString, payload: &[u8]) -> c_int {
     hkdfguard_wrapped_key_release(service.as_ptr(), payload.as_ptr(), payload.len() as c_int)
 }
 
-fn wsession(service: &CString, payload: &[u8]) -> Arc<cache::Session> {
+pub(super) fn wsession(service: &CString, payload: &[u8]) -> Arc<cache::Session> {
     peek(service, payload).expect("an open wrapped-key session")
 }
 
-fn peek(service: &CString, payload: &[u8]) -> Option<Arc<cache::Session>> {
+pub(super) fn peek(service: &CString, payload: &[u8]) -> Option<Arc<cache::Session>> {
     cache::cache().peek_wrapped_for_tests(service.to_str().unwrap(), payload)
 }
 
-fn sha_hex(payload: &[u8]) -> String {
+pub(super) fn sha_hex(payload: &[u8]) -> String {
     use sha2::Digest;
     sha2::Sha256::digest(payload).iter().map(|b| format!("{b:02x}")).collect()
 }

@@ -20,6 +20,7 @@ use std::os::raw::c_int;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::Ordering;
 
+mod ages;
 mod wrapped;
 
 const AES: c_int = 1;

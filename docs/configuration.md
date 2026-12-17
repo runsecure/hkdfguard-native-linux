@@ -999,6 +999,61 @@ max_refresh_failures = 0
 allow_fail_open = true
 ```
 
+## DEK age limits
+
+Every DEK payload records when its DEK was first wrapped
+(`dek_created_at`, seconds since the epoch, UTC). The library sets it from
+the host's clock on the first wrap, from any DEK source; nothing a caller
+or an administrator passes sets or changes it, and it is authenticated
+with the rest of the payload, so altering it makes the payload fail to
+unwrap. The `[payloads]` table limits how old a DEK may be:
+
+| Setting | Default | Range | What it does |
+|---|---|---|---|
+| `encrypt_max_age_seconds` | none | 60–315360000 | A DEK older than this no longer encrypts: `hkdfguard_encrypt` and `hkdfguard_encrypt_wrapped` return `HKDFGUARD_ERR_KEY_ROTATION_REQUIRED`. Decrypt, and unwrap, still work, so values already written stay readable while the application moves to a new DEK. |
+| `max_age_seconds` | none | 60–315360000 | A DEK older than this can't be used at all: `hkdfguard_unwrap_dek`, opening a session, and every encrypt and decrypt return `HKDFGUARD_ERR_PAYLOAD_EXPIRED`. An open session is ended, its keys wiped, by the first call past the limit, not at its next refresh. |
+
+`encrypt_max_age_seconds` greater than `max_age_seconds`, a value out of
+range, a value of the wrong type, or an unknown key makes the whole policy
+invalid (`HKDFGUARD_ERR_POLICY_INVALID`).
+
+- **Wall clock.** Age is the host's wall clock (`CLOCK_REALTIME`) minus
+  `dek_created_at`. Setting the clock forward ages every DEK with it, and
+  setting it back makes them younger. `dek_created_at` is the claim of the
+  host that wrapped the DEK, made with that host's clock. It is not a
+  trusted timestamp.
+- **Future dates.** While either limit is set, a payload dated more than
+  300 seconds after the host's clock is refused with
+  `HKDFGUARD_ERR_PAYLOAD_EXPIRED`, so that a payload dated ahead can't
+  escape the limits. With no limit set, the date is recorded and never
+  checked.
+- **What they apply to.** DEK payloads only: key files, wrapped-key
+  sessions and `hkdfguard_unwrap_dek`. Secret payloads
+  (`hkdfguard_unwrap_secret`) are never limited. `hkdfguard_unwrap_dek`
+  applies only `max_age_seconds`: the library doesn't know what the
+  caller will do with the DEK, so an application that encrypts with an
+  unwrapped DEK must apply its own encrypt limit.
+- **Policy changes.** These settings are read on every unwrap and every
+  session open. They reach an already open session at its next refresh
+  (within `refresh_seconds`), as every `[session]` setting does.
+- **Audit.** Each refusal, and each session ended by a limit, writes event
+  2014 (warning) with the payload's `dek_created_at` and the limit
+  (`limit=encrypt` or `limit=max`, with `future=true` for a future-dated
+  payload). It is written once per payload and limit per process.
+
+**Example.** Encrypt with a DEK for at most 90 days, and keep
+values readable for two years:
+
+```toml
+[payloads]
+encrypt_max_age_seconds = 7776000    # 90 days
+max_age_seconds = 63072000           # 2 years
+```
+
+Choose `max_age_seconds` longer than any value written with the DEK must
+stay readable: past it, those values can't be decrypted until the limit is
+raised.
+
 ## Envelope delivery
 
 `hkdfguard wrap` can take a DEK in a signed, ML-KEM-encrypted *envelope*
@@ -1197,6 +1252,10 @@ max_sessions = 8                  # 1..64
 max_wrapped_sessions = 16         # 1..256
 require_locked_memory = true
 use_secretmem = false
+
+[payloads]                        # DEK age limits; see "DEK age limits". Default: none
+encrypt_max_age_seconds = 7776000 # 60..315360000; at most max_age_seconds
+max_age_seconds = 63072000        # 60..315360000
 
 [tpm]
 tcti = "device:/dev/tpmrm0"

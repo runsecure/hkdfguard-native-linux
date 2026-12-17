@@ -153,6 +153,16 @@ fn with_key<R>(
             session.expire(op);
             return Err(status::SESSION_SUSPENDED);
         }
+        // The age limits (§17.4), on the wall clock, after the suspended
+        // check and before the budget.
+        if k.ages.any() {
+            let encrypt = matches!(op, Op::Encrypt | Op::EncryptWrapped);
+            if let Err(refusal) = crate::dek_age::check(&k.ages, session.dek_created_at, crate::wall_clock::now_secs(), encrypt) {
+                let ages = k.ages;
+                drop(k);
+                return Err(cache.refuse_by_age(op, &session, &ages, refusal));
+            }
+        }
         // SAFETY: `k` is held, and `k.active` is its active region.
         let key = unsafe { session.key(k.active, algorithm) };
         return f(&session, key);

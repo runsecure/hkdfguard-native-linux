@@ -88,7 +88,7 @@ pub mod status {
     pub const MAC_KEYCHAIN_READ_FAILED: i32 = -100;
 
     // ---- Encrypt and decrypt (-112..-127), common to all platforms ----
-    // (docs/specs/aead-sessions-v1.md §4.2; -119..-127 reserved.)
+    // (docs/specs/aead-sessions-v1.md §4.2, §17.4; -121..-127 reserved.)
     pub const SESSION_SUSPENDED: i32 = -112; // the key file's cached keys are wiped: refreshes have failed; retry later
     pub const SESSION_LIMIT_REACHED: i32 = -113; // the process already holds the policy's maximum number of key files
     pub const ENCRYPTION_LIMIT_REACHED: i32 = -114; // this key has reached its encryption limit in this process; decryption still works
@@ -96,6 +96,8 @@ pub mod status {
     pub const CIPHERTEXT_MALFORMED: i32 = -116; // the value is not strict padded standard base64, or decodes to fewer than 28 bytes
     pub const CIPHERTEXT_AUTH_FAILED: i32 = -117; // tag check failed: tampered, truncated, wrong AAD, wrong algorithm, or another DEK
     pub const MEMORY_PROTECTION_FAILED: i32 = -118; // key memory could not be locked, or put in secretmem, and the policy requires it
+    pub const KEY_ROTATION_REQUIRED: i32 = -119; // the DEK is older than the policy's payloads.encrypt_max_age_seconds: encrypt with a new DEK; decryption still works
+    pub const PAYLOAD_EXPIRED: i32 = -120; // the DEK is older than the policy's payloads.max_age_seconds (or dated in the future while a limit is set) and can't be used
 
     // ---- Envelope delivery (-128..-143), common to all platforms ----
     // (docs/specs/dek-delivery-v1.md §10; -139..-143 reserved.) CLI reason
@@ -330,6 +332,8 @@ mod tests {
         ("CIPHERTEXT_MALFORMED", status::CIPHERTEXT_MALFORMED, -116),
         ("CIPHERTEXT_AUTH_FAILED", status::CIPHERTEXT_AUTH_FAILED, -117),
         ("MEMORY_PROTECTION_FAILED", status::MEMORY_PROTECTION_FAILED, -118),
+        ("KEY_ROTATION_REQUIRED", status::KEY_ROTATION_REQUIRED, -119),
+        ("PAYLOAD_EXPIRED", status::PAYLOAD_EXPIRED, -120),
         ("DELIVERY_UNSUPPORTED", status::DELIVERY_UNSUPPORTED, -128),
         ("DELIVERY_KEY_NOT_FOUND", status::DELIVERY_KEY_NOT_FOUND, -129),
         ("ENVELOPE_MALFORMED", status::ENVELOPE_MALFORMED, -130),

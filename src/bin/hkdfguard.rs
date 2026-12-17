@@ -1368,6 +1368,16 @@ fn describe_status(code: c_int) -> String {
              or see session.require_locked_memory)"
                 .to_string()
         }
+        status::KEY_ROTATION_REQUIRED => {
+            "the key is older than the policy's payloads.encrypt_max_age_seconds: encrypt with a new DEK; decryption \
+             still works"
+                .to_string()
+        }
+        status::PAYLOAD_EXPIRED => {
+            "the key is older than the policy's payloads.max_age_seconds, or dated in the future while an age limit \
+             is set, and can't be used (see the audit log, event 2014)"
+                .to_string()
+        }
         status::DELIVERY_UNSUPPORTED => "this build of hkdfguard has no envelope delivery".to_string(),
         status::DELIVERY_KEY_NOT_FOUND => "the service has no such delivery key on this host".to_string(),
         status::ENVELOPE_MALFORMED => "not a delivery envelope this version understands".to_string(),
@@ -3266,6 +3276,8 @@ fn status_name(code: c_int) -> &'static str {
         status::CIPHERTEXT_MALFORMED => "CIPHERTEXT_MALFORMED",
         status::CIPHERTEXT_AUTH_FAILED => "CIPHERTEXT_AUTH_FAILED",
         status::MEMORY_PROTECTION_FAILED => "MEMORY_PROTECTION_FAILED",
+        status::KEY_ROTATION_REQUIRED => "KEY_ROTATION_REQUIRED",
+        status::PAYLOAD_EXPIRED => "PAYLOAD_EXPIRED",
         status::DELIVERY_UNSUPPORTED => "DELIVERY_UNSUPPORTED",
         status::DELIVERY_KEY_NOT_FOUND => "DELIVERY_KEY_NOT_FOUND",
         status::ENVELOPE_MALFORMED => "ENVELOPE_MALFORMED",
