@@ -89,6 +89,7 @@ hkdfguard provision --service-name|-sn <name>
 hkdfguard wrap --key-file-path|-kf <path> --service-name|-sn <name> \
                (--dek-stdin | --dek-file <path> | --dek-envelope-stdin | --dek-envelope-file <path>) \
                [--group|-g <name>] [--fingerprint|-fp <64 hex chars>] [--force|-f]
+hkdfguard rewrap --key-file-path|-kf <path> --service-name|-sn <name>
 hkdfguard retire --service-name|-sn <name> --fingerprint|-fp <64 hex chars>
 hkdfguard decrypt --key-file-path|-kf <path> --service-name|-sn <name> \
                   --algorithm|-alg <aesgcm256|chachapoly> \
@@ -169,6 +170,28 @@ instead:
 ```sh
 printf '%s' "${VALUE#enc::v*::}" | hkdfguard decrypt -kf /var/lib/orders/key.bin \
     -sn com.company.orders -alg aesgcm256 -sid ConnectionStrings:Db --value-stdin --raw | consumer
+```
+
+`rewrap` re-wraps a key file in place under the KEK the service resolves
+to now: the same DEK, with the same `dek_created_at`, in a new payload
+(new salt, nonce and ciphertext). It is for KEK rotation and provider
+migration, and it is not DEK rotation. The DEK never leaves the library,
+which unwraps and re-wraps it in protected memory
+(`hkdfguard_rewrap_dek`). The file is replaced atomically: the new payload
+is written to a temporary file beside it, flushed, given the old file's
+owner, group and mode, renamed over it, and the folder flushed. The old
+file is then overwritten. A failure at any step leaves the original
+untouched and no temporary file behind. Who may run it, and which folders
+it writes in, follow `wrap --force`'s rules. It prints one line: the file,
+the old and new KEK fingerprints, and `dek_created_at` in RFC 3339 UTC.
+Audit event 1016 records it, with the key file. A process with a session
+on the file picks up the new payload at its next refresh, to the same DEK,
+and its encryption budget carries on. To move every key file off a KEK,
+re-wrap each one, then `retire` the old KEK: the old payloads stop
+opening.
+
+```sh
+hkdfguard rewrap -kf /etc/orders/key.bin -sn com.company.orders
 ```
 
 `retire` permanently deletes the service's KEK, and with it every DEK
@@ -626,7 +649,7 @@ Encrypt and decrypt add a band shared by every platform:
 | -117 | `HKDFGUARD_ERR_CIPHERTEXT_AUTH_FAILED` | The value failed authentication: altered, or encrypted under another DEK, AAD or algorithm. `out` is zeroed |
 | -118 | `HKDFGUARD_ERR_MEMORY_PROTECTION_FAILED` | The session's keys couldn't be locked in RAM (`RLIMIT_MEMLOCK`) while `require_locked_memory` is on, or `use_secretmem` is on and `memfd_secret` isn't available |
 | -119 | `HKDFGUARD_ERR_KEY_ROTATION_REQUIRED` | Encrypt only: the DEK is older than the policy's `[payloads] encrypt_max_age_seconds`. Encrypt with a new DEK; decryption still works |
-| -120 | `HKDFGUARD_ERR_PAYLOAD_EXPIRED` | The DEK is older than the policy's `[payloads] max_age_seconds`, or dated more than 300 seconds ahead while an age limit is set, and can't be used. Also returned by `hkdfguard_unwrap_dek`. An open session is ended (event 2014) |
+| -120 | `HKDFGUARD_ERR_PAYLOAD_EXPIRED` | The DEK is older than the policy's `[payloads] max_age_seconds`, or dated more than 300 seconds ahead while an age limit is set, and can't be used. Also returned by `hkdfguard_unwrap_dek` and `hkdfguard_rewrap_dek`. An open session is ended (event 2014) |
 
 The first call for a key file can also return anything
 `hkdfguard_open_file` and `hkdfguard_unwrap_dek` return, with the same

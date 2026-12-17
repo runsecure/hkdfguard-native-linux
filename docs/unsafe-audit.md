@@ -43,7 +43,7 @@ comments and its own accommodations.
 ## Method
 
 1. **Inventory.** Every `unsafe` block, `unsafe impl` and `unsafe fn` in
-   the crate. At 0.9.5: 215 blocks (212 at 0.9.4, 188 at 0.9.3, 176 before
+   the crate. At 0.9.5: 220 blocks (212 at 0.9.4, 188 at 0.9.3, 176 before
    the December review, 129 at 0.9.2), seven `unsafe fn`s and three
    `unsafe impl`s: two in the 0.9.3 code and one, the fork gate's, in
    0.9.4, all listed below.
@@ -361,6 +361,30 @@ child's fresh cache maps chunks of its own.
 `tests/aead_fork.rs` does, and in the child reads every inherited
 `MADV_WIPEONFORK` range (key-file slab and chunks) through a slice of the
 range `/proc/self/smaps` gave for it, before `_exit`.
+
+### Re-wrapping (0.9.5)
+
+**`hkdfguard_rewrap_dek`** (`src/lib.rs`, `rewrap_impl`) adds three
+blocks to the C ABI entry points' kind:
+
+| Invariant | Where it is established |
+|---|---|
+| `*out_len` is written only through a non-NULL pointer | step 1 refuses a NULL `out_len` before either write (the `BUFFER_TOO_SMALL` answer and the success length) |
+| The payload is read once, through a slice of its declared length | step 1 refuses NULL and lengths below 1; step 4 refuses lengths above `HKDFGUARD_WRAPPED_MAX_LEN` before the one `slice::from_raw_parts`, which is copied at once; everything after reads the copy |
+| `out` is written only within its capacity, and never over the payload | the copy happens only once capacity is at least `HKDFGUARD_WRAPPED_MAX_LEN`, and no payload is longer; `overlaps(out, cap, payload, payload_len)` refuses an overlap in step 1 with nothing written, and the panic handler zeroes `out` only when they don't overlap |
+
+**The re-wrap's protected mapping** (`src/rewrap.rs`, `Protected`): one
+`SecurePages` mapping per call, with guard pages, locked unless the policy
+allows otherwise. Its one block forms `&mut Scratch` over the start of the
+mapping: `Scratch` is `repr(C)` byte arrays (alignment 1, every bit pattern
+valid, 96 bytes), the mapping is whole pages, zeroed when made and mapped
+while the `Protected` lives, and the `&mut self` borrow is the only path to
+it. `Drop` wipes the scratch, and `SecurePages` wipes the whole range again
+before unmapping it.
+
+**The CLI** (`src/bin/hkdfguard.rs`, `stage_key_file_owned`): one
+`fchown` on the descriptor the function itself just opened, with gid -1,
+as the existing group `fchown` beside it.
 
 ### Envelope delivery (0.9.4)
 

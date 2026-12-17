@@ -34,7 +34,7 @@ use std::os::raw::{c_char, c_int};
 use std::sync::Arc;
 
 /// Whether `a..a+a_len` and `b..b+b_len` share a byte.
-fn overlaps(a: *const u8, a_len: usize, b: *const u8, b_len: usize) -> bool {
+pub(crate) fn overlaps(a: *const u8, a_len: usize, b: *const u8, b_len: usize) -> bool {
     if a.is_null() || b.is_null() || a_len == 0 || b_len == 0 {
         return false;
     }

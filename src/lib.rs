@@ -27,6 +27,7 @@ mod security_model; // production/developer: who may create and retire KEKs, and
 mod test_tmp; // where tests make temp dirs: a private root, not the sticky /tmp nothing this crate reads may live under
 mod wall_clock; // the wall clock a payload's dek_created_at comes from (ADR-0005 decision 11)
 mod dek_age; // the [payloads] age limits on a DEK, from its dek_created_at (spec §17.3-17.4)
+mod rewrap; // hkdfguard_rewrap_dek: a DEK moved to its service's current KEK, in protected memory (spec §17.5)
 
 pub use error::status; // re-export the status-code constants as part of this crate's public (Rust-side) surface
 
@@ -125,6 +126,36 @@ pub mod admin {
     /// library's private layout. `None` if `payload` isn't a well-formed one.
     pub fn payload_fingerprint(payload: &[u8]) -> Option<[u8; payload::FINGERPRINT_LEN]> {
         payload::Payload::from_bytes(payload).ok().map(|p| p.fingerprint)
+    }
+
+    /// When a payload says its DEK was first wrapped (`dek_created_at`,
+    /// seconds since the epoch), parsed but NOT authenticated: for display
+    /// only, of a payload the library has just produced or opened.
+    pub fn payload_dek_created_at(payload: &[u8]) -> Option<u64> {
+        payload::Payload::from_bytes(payload).ok().map(|p| p.dek_created_at)
+    }
+
+    /// `hkdfguard_rewrap_dek` for the CLI's `rewrap` (spec §17.6): the
+    /// same checks and steps after the arguments, with `key_file` -- the
+    /// file the payload was read from, and that the CLI replaces --
+    /// named in event 1016.
+    pub fn rewrap_key_file_payload(service: &str, payload: &[u8], key_file: &std::path::Path) -> Result<Vec<u8>, AdminError> {
+        let service = match service_name_problem(service) {
+            None => normalize_service(service),
+            Some(problem) => {
+                return Err(AdminError { status: status::INVALID_SERVICE_NAME, message: format!("invalid service name: {problem}") })
+            }
+        };
+        if payload.len() > crypto::MAX_WRAPPED_LEN {
+            return Err(AdminError {
+                status: status::PAYLOAD_MALFORMED,
+                message: "the payload is longer than any wrap produces".to_string(),
+            });
+        }
+        rewrap::rewrap(&service, payload, Some(key_file)).map_err(|code| AdminError {
+            status: code,
+            message: format!("hkdfguard_rewrap_dek failed ({})", audit::code_name(code)),
+        })
     }
 
     /// Permanently deletes the KEK `service` currently resolves to -- the
@@ -396,6 +427,98 @@ pub extern "C" fn hkdfguard_unwrap_dek(
             report_caught_panic("hkdfguard_unwrap_dek", Some((audit::Op::Unwrap, service)));
             status::INTERNAL_ERROR
         }
+    }
+}
+
+/// Re-wraps a DEK payload under `service`'s current KEK, without the DEK
+/// leaving the library and with its `dek_created_at` unchanged
+/// (docs/specs/aead-sessions-v1.md §17.5). See `include/hkdfguard.h` for
+/// the full contract.
+///
+/// # Parameters
+/// - `service`: as for [`hkdfguard_unwrap_dek`].
+/// - `payload` / `payload_len`: the payload to re-wrap, 1 ..=
+///   `HKDFGUARD_WRAPPED_MAX_LEN` bytes.
+/// - `out` / `out_len`: at least `HKDFGUARD_WRAPPED_MAX_LEN` bytes of
+///   capacity, not overlapping `payload`. On success the new payload and
+///   its exact length. On any failure after the capacity check, `out` is
+///   zeroed across its whole capacity.
+///
+/// # Safety
+/// `payload` readable for `payload_len` bytes; `out` writable for
+/// `*out_len` bytes; `service` a NUL-terminated C string.
+#[no_mangle]
+pub extern "C" fn hkdfguard_rewrap_dek(
+    service: *const c_char,
+    payload: *const u8,
+    payload_len: c_int,
+    out: *mut u8,
+    out_len: *mut c_int,
+) -> c_int {
+    let capacity = declared_capacity(out_len);
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rewrap_impl(service, payload, payload_len, out, out_len, capacity))) {
+        Ok(code) => code,
+        Err(_) => {
+            // Never over the caller's payload: an overlapping `out` was
+            // refused before anything could panic, and is left alone.
+            let overlapping = aead::overlaps(out, usize::try_from(capacity).unwrap_or(0), payload, usize::try_from(payload_len).unwrap_or(0));
+            if !overlapping {
+                zero_caller_buffer(out, capacity);
+            }
+            report_caught_panic("hkdfguard_rewrap_dek", Some((audit::Op::RewrapDek, service)));
+            status::INTERNAL_ERROR
+        }
+    }
+}
+
+// The logic behind `hkdfguard_rewrap_dek`: the argument checks of §17.5
+// steps 1-4, in order, then `rewrap::rewrap`.
+fn rewrap_impl(service: *const c_char, payload: *const u8, payload_len: c_int, out: *mut u8, out_len: *mut c_int, capacity: c_int) -> c_int {
+    // 1. Arguments. Nothing is written: `out` may be the caller's payload.
+    if payload.is_null() || payload_len < 1 || out_len.is_null() || capacity < 0 || (out.is_null() && capacity > 0) {
+        return status::INVALID_ARGUMENT;
+    }
+    let cap = capacity as usize;
+    if aead::overlaps(out, cap, payload, payload_len as usize) {
+        return status::INVALID_ARGUMENT;
+    }
+    // 2. Service.
+    let service_str = match cstr_to_service(service) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    // 3. Capacity: enough for any payload, known before anything is parsed
+    // or any provider reached.
+    if cap < crypto::MAX_WRAPPED_LEN {
+        // SAFETY: out_len is non-NULL (checked above).
+        unsafe { *out_len = crypto::MAX_WRAPPED_LEN as c_int };
+        return status::BUFFER_TOO_SMALL;
+    }
+    // From here on every failure zeroes `out` (non-NULL: cap > 0).
+    let fail = |code: c_int| {
+        zero_caller_buffer(out, capacity);
+        code
+    };
+    // 4. Length, before any of it is read; the structural checks follow
+    // in `rewrap` on this call's own copy.
+    if payload_len as usize > crypto::MAX_WRAPPED_LEN {
+        audit::operation_failed(audit::Op::RewrapDek, &service_str, status::PAYLOAD_MALFORMED);
+        return fail(status::PAYLOAD_MALFORMED);
+    }
+    // SAFETY: payload is non-NULL and readable for payload_len bytes
+    // (caller contract); copied once, so what is checked is what is used.
+    let old = unsafe { std::slice::from_raw_parts(payload, payload_len as usize) }.to_vec();
+    match rewrap::rewrap(&service_str, &old, None) {
+        Ok(new) => {
+            // SAFETY: out is writable for cap >= MAX_WRAPPED_LEN >= new.len()
+            // bytes, and does not overlap `old` (this call's own copy).
+            unsafe {
+                ptr::copy_nonoverlapping(new.as_ptr(), out, new.len());
+                *out_len = new.len() as c_int;
+            }
+            status::OK
+        }
+        Err(code) => fail(code),
     }
 }
 

@@ -50,7 +50,7 @@ FLAGS = [
     "--mu-out", "--envelope", "--signature", "create", "rotate", "show", "--previous", "fingerprint", "15m", "1h", "59", "86401", "--expires-in=1h",
 ]
 SUBCOMMANDS = [
-    "provision", "wrap", "protect", "retire", "decrypt", "Wrap", "Protect", "Decrypt", "unwrap", "", "--help", "help", "-h",
+    "provision", "wrap", "protect", "retire", "rewrap", "decrypt", "Wrap", "Protect", "Decrypt", "unwrap", "", "--help", "help", "-h",
     "delivery-key", "delivery-signer", "signer-key", "seal-dek", "attach-signature", "Seal-Dek", "delivery",
 ]
 ALGORITHMS = ["aesgcm256", "chachapoly", "aesgcm256", "chachapoly", "aes-256-gcm", "AESGCM256", "", "1", "chacha"]

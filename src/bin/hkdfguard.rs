@@ -162,7 +162,7 @@ use zeroize::Zeroize;
 use hkdfguard::admin::{DEPLOYERS_GROUP, OVER_BROAD_GROUPS};
 use hkdfguard::{
     admin, harden_flags, hkdfguard_create_kek, hkdfguard_harden_process_with_flags, hkdfguard_kek_exists,
-    hkdfguard_decrypt, hkdfguard_kek_fingerprint, hkdfguard_security_model, hkdfguard_wrap_dek, hkdfguard_wrap_secret,
+    hkdfguard_decrypt, hkdfguard_kek_fingerprint, hkdfguard_open_file, hkdfguard_security_model, hkdfguard_wrap_dek, hkdfguard_wrap_secret,
     status,
 };
 
@@ -217,6 +217,9 @@ const SECRET_NAME_MAX_LEN: usize = 64;
 // longest secret (344 characters; the raw secret is shorter), and a CRLF.
 const MAX_SECRET_INPUT_LEN: usize = 3 + SECRET_MAX_LEN.div_ceil(3) * 4 + 2;
 const MAX_SECRET_DECODED_LEN: usize = MAX_SECRET_INPUT_LEN / 4 * 3;
+// HKDFGUARD_WRAPPED_MAX_LEN: room for any DEK payload (`rewrap` reads one,
+// and is given the new one, in a buffer this size).
+const MAX_PAYLOAD_LEN: usize = 284;
 // Room for any wrapped secret (HKDFGUARD_SECRET_WRAPPED_MAX_LEN is 510):
 // every secret is padded to the same size, so no retry is ever needed.
 const INITIAL_SECRET_WRAPPED_CAPACITY: usize = 512;
@@ -274,6 +277,12 @@ enum Command {
         // --fingerprint: the KEK the operator means to delete, as printed
         // by `provision`. Nothing is deleted unless the KEK matches it.
         fingerprint: [u8; FINGERPRINT_LEN],
+    },
+    // Re-wraps a key file in place under the service's current KEK
+    // (docs/specs/aead-sessions-v1.md §17.6).
+    Rewrap {
+        key_file_path: String,
+        service_name: String,
     },
     Decrypt(DecryptArgs),
     // Envelope delivery (docs/specs/dek-delivery-v1.md §8).
@@ -427,6 +436,7 @@ fn print_usage() {
          \x20 {PROGRAM_NAME} protect --service-name|-sn <name> --secret-name|-sid <name>\n\
          \x20      (--secret-stdin | --secret-file <path>) [--base64] [--fingerprint|-fp <64 hex chars>]\n\
          \x20      (--key-file-path|-kf <path> [--group|-g <name>] [--force|-f] | --stdout)\n\
+         \x20 {PROGRAM_NAME} rewrap --key-file-path|-kf <path> --service-name|-sn <name>\n\
          \x20 {PROGRAM_NAME} retire --service-name|-sn <name> --fingerprint|-fp <64 hex chars>\n\
          \x20 {PROGRAM_NAME} decrypt --key-file-path|-kf <path> --service-name|-sn <name> --algorithm|-alg <aesgcm256|chachapoly>\n\
          \x20      (--value|-v <base64> | --value-stdin | --value-file <path>)\n\
@@ -451,6 +461,10 @@ fn print_usage() {
          \x20          members (mode 0640). Fails if the KEK has not been provisioned.\n\
          \x20          Prints the fingerprint of the KEK it wrapped under; with --fingerprint,\n\
          \x20          writes nothing unless that is the KEK given.\n\
+         rewrap     re-wraps a key file in place under the service's current KEK: the same\n\
+         \x20          DEK, with the same creation time, in a new payload, for KEK rotation\n\
+         \x20          or provider migration; then retire the old KEK. Not DEK rotation. The\n\
+         \x20          file keeps its owner, group and mode, and is replaced atomically.\n\
          protect    wraps a secret (a password, 1 to 256 bytes) under the service's existing\n\
          \x20          KEK, bound to --secret-name (lowercase letters, digits, '.', '_', '-'),\n\
          \x20          which must be given again to unwrap it. Writes it to --key-file-path as\n\
@@ -495,7 +509,7 @@ fn print_usage() {
          The pipeline commands need no policy, provider or KEK.\n\
          \n\
          Under the production security model (the default), provision and retire need\n\
-         root, and wrap and protect --key-file-path need root or a member of\n\
+         root, and wrap, rewrap and protect --key-file-path need root or a member of\n\
          {DEPLOYERS_GROUP} (or of a group the policy lists in deployer_groups): the\n\
          library trusts only their key files.\n\
          \n\
@@ -510,6 +524,7 @@ fn print_usage() {
          \x20 {PROGRAM_NAME} wrap -kf key.bin -sn svc --dek-envelope-file dek.envelope\n\
          \x20 printf '%s' \"$PASS\" | {PROGRAM_NAME} protect -sn svc -sid ssl.certificate --secret-stdin -kf cert.pass\n\
          \x20 {PROGRAM_NAME} protect -sn svc -sid vault.password --secret-file /run/secrets/vault --stdout\n\
+         \x20 {PROGRAM_NAME} rewrap -kf key.bin -sn svc\n\
          \x20 {PROGRAM_NAME} decrypt -kf key.bin -sn svc -alg aesgcm256 -sid ConnectionStrings:Db -v \"${{VALUE#enc::v*::}}\"\n\
          \x20 printf '%s' \"$VALUE\" | {PROGRAM_NAME} decrypt -kf key.bin -sn svc -alg chachapoly --purpose none --value-stdin --raw"
     );
@@ -576,7 +591,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<ParseOutcome, String
     let subcommand = match args.next() {
         None => {
             return Err(format!(
-                "missing subcommand: expected `provision`, `wrap`, `protect`, `retire` or `decrypt`, or {DELIVERY_COMMANDS}"
+                "missing subcommand: expected `provision`, `wrap`, `rewrap`, `protect`, `retire` or `decrypt`, or {DELIVERY_COMMANDS}"
             ))
         }
         Some(s) if s == "--help" || s == "-h" || s == "help" => return Ok(ParseOutcome::Help),
@@ -587,6 +602,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<ParseOutcome, String
         "provision" => parse_provision(&mut args),
         "wrap" => parse_wrap(&mut args),
         "retire" => parse_retire(&mut args),
+        "rewrap" => parse_rewrap(&mut args),
         "protect" => parse_protect(&mut args),
         "decrypt" => parse_decrypt(&mut args),
         "delivery-key" => parse_delivery_key(&mut args),
@@ -595,7 +611,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<ParseOutcome, String
         "seal-dek" => parse_seal_dek(&mut args),
         "attach-signature" => parse_attach_signature(&mut args),
         other => Err(format!(
-            "unknown subcommand {other:?}: expected `provision`, `wrap`, `protect`, `retire` or `decrypt`, or {DELIVERY_COMMANDS}"
+            "unknown subcommand {other:?}: expected `provision`, `wrap`, `rewrap`, `protect`, `retire` or `decrypt`, or {DELIVERY_COMMANDS}"
         )),
     }
 }
@@ -647,6 +663,34 @@ fn parse_retire(args: &mut impl Iterator<Item = String>) -> Result<ParseOutcome,
     let fingerprint = fingerprint
         .ok_or("retire: missing required --fingerprint|-fp (the 64-hex-character value printed by provision)")?;
     Ok(ParseOutcome::Run(Command::Retire { service_name, fingerprint }))
+}
+
+fn parse_rewrap(args: &mut impl Iterator<Item = String>) -> Result<ParseOutcome, String> {
+    let mut key_file_path: Option<String> = None;
+    let mut service_name: Option<String> = None;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--help" | "-h" => return Ok(ParseOutcome::Help),
+            "--service-name" | "-sn" => set_once(&mut service_name, "--service-name", take_service_name(&arg, args)?)?,
+            "--key-file-path" | "-kf" => {
+                let value = take_value(&arg, "--key-file-path", args)?;
+                set_once(&mut key_file_path, "--key-file-path", value)?;
+            }
+            "--dek-stdin" | "--dek-file" | "--dek-envelope-stdin" | "--dek-envelope-file" | "--force" | "-f" | "--group" | "-g"
+            | "--fingerprint" | "-fp" => {
+                return Err(format!(
+                    "{arg} is not valid for `rewrap`: it re-wraps the key file's own DEK, in place, keeping its owner, \
+                     group and mode"
+                ))
+            }
+            other => return Err(format!("unrecognized argument for `rewrap`: {other}")),
+        }
+    }
+
+    let key_file_path = key_file_path.ok_or("rewrap: missing required --key-file-path|-kf")?;
+    let service_name = service_name.ok_or("rewrap: missing required --service-name|-sn")?;
+    Ok(ParseOutcome::Run(Command::Rewrap { key_file_path, service_name }))
 }
 
 // Exactly 64 hex digits, either case. No separators or prefixes: the value
@@ -2197,6 +2241,71 @@ fn run_wrap(
     )
 }
 
+// `rewrap` (docs/specs/aead-sessions-v1.md §17.6): the key file's DEK,
+// moved by the library to the service's current KEK without leaving it,
+// written back over the file atomically with the file's owner, group and
+// mode. Who may run it, and which folders, are `wrap --force`'s rules.
+fn run_rewrap(key_file_path: String, mut service_name: String) -> Result<(), String> {
+    let target = prepare_key_file_target(key_file_path, true, None)?;
+    prepare_service(&mut service_name)?;
+    let shown = target.shown.clone();
+
+    // 2. The key file, with every check hkdfguard_open_file makes.
+    let path_c = CString::new(target.checked.as_os_str().as_encoded_bytes())
+        .map_err(|_| format!("{shown}: the path contains a NUL byte"))?;
+    let mut old = [0u8; MAX_PAYLOAD_LEN];
+    let mut old_len = old.len() as c_int;
+    let rc = hkdfguard_open_file(path_c.as_ptr(), old.as_mut_ptr(), &mut old_len);
+    if rc != status::OK {
+        return Err(format!("{shown}: HKDFGUARD_ERR_{}: {}", status_name(rc), describe_status(rc)));
+    }
+    let old = &old[..old_len as usize];
+    // Who owns it now, and its mode, for the file that replaces it.
+    let meta = fs::metadata(&target.checked).map_err(|e| format!("{shown}: can't be examined: {e}"))?;
+    let mode = if meta.mode() & 0o040 != 0 { KEY_FILE_GROUP_MODE } else { KEY_FILE_MODE };
+    let group = (meta.gid(), format!("gid {}", meta.gid()));
+
+    // 3. The re-wrap, in the library.
+    let new = admin::rewrap_key_file_payload(&service_name, old, &target.checked)
+        .map_err(|e| format!("{shown}: HKDFGUARD_ERR_{}: {}", status_name(e.status), describe_status(e.status)))?;
+
+    // 4. Replaced atomically: staged beside it, flushed, renamed over it,
+    // the folder flushed. Any failure leaves the original as it was.
+    let staged = stage_key_file_owned(&target.checked, &shown, &new, Some(meta.uid()), Some(&group), mode)?;
+    if let Some(warning) = publish_key_file(staged, &target.checked, &shown, true)? {
+        eprintln!("{PROGRAM_NAME}: warning: {warning}");
+    }
+
+    // 5. One line.
+    let fingerprint = |p: &[u8]| admin::payload_fingerprint(p).map(|f| hex(&f)).unwrap_or_else(|| "(unavailable)".to_string());
+    let created = admin::payload_dek_created_at(&new).map(rfc3339_utc).unwrap_or_else(|| "(unavailable)".to_string());
+    report(
+        "the key file was re-wrapped",
+        &format!(
+            "re-wrapped {shown} (service \"{service_name}\"): old KEK {}, new KEK {}, dek_created_at {created}",
+            fingerprint(old),
+            fingerprint(&new)
+        ),
+    )
+}
+
+// Seconds since the epoch as RFC 3339 UTC, e.g. 2026-12-16T09:30:00Z.
+fn rfc3339_utc(secs: u64) -> String {
+    let days = secs / 86_400;
+    let rem = secs % 86_400;
+    // Howard Hinnant's civil_from_days.
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z", rem / 3_600, rem % 3_600 / 60, rem % 60)
+}
+
 // `protect`: `wrap`, for a secret (a password) bound to a secret name,
 // written to a key file exactly as `wrap` writes one -- or, with --stdout,
 // printed as base64 for the caller to store. No setup calls.
@@ -2387,6 +2496,21 @@ fn stage_key_file(
     group: Option<&(libc::gid_t, String)>,
     mode: u32,
 ) -> Result<StagedKeyFile, String> {
+    stage_key_file_owned(path, shown, wrapped, None, group, mode)
+}
+
+// `stage_key_file`, giving the file to `owner` as well (`rewrap`, which
+// keeps the replaced file's owner and group) on the open descriptor before
+// a byte is written. Only root can give a file to another account: the
+// kernel's rule, reported plainly.
+fn stage_key_file_owned(
+    path: &Path,
+    shown: &str,
+    wrapped: &[u8],
+    owner: Option<libc::uid_t>,
+    group: Option<&(libc::gid_t, String)>,
+    mode: u32,
+) -> Result<StagedKeyFile, String> {
     let spelled = require_real_folder(path)?;
     let name = spelled.file_name().ok_or_else(|| format!("{shown} names no file"))?.to_string_lossy().into_owned();
     let mut suffix = [0u8; 8];
@@ -2416,6 +2540,13 @@ fn stage_key_file(
         // before a byte is written, so only the owner and --group can read
         // it, and its mode, set below, is the whole story.
         admin::strip_acl(&file).map_err(|e| format!("failed to remove the ACL {shown} inherited from its folder: {e}"))?;
+        if let Some(uid) = owner {
+            // SAFETY: a valid open descriptor; gid -1 leaves the group as it is.
+            if unsafe { libc::fchown(file.as_raw_fd(), uid, libc::gid_t::MAX) } != 0 {
+                let e = std::io::Error::last_os_error();
+                return Err(format!("could not give {shown} to uid {uid}: {e} (only root can give a file to another account)"));
+            }
+        }
         if let Some((gid, group_name)) = group {
             // SAFETY: a valid open descriptor; uid -1 leaves the owner as it is.
             if unsafe { libc::fchown(file.as_raw_fd(), libc::uid_t::MAX, *gid) } != 0 {
@@ -2563,6 +2694,7 @@ fn run(command: Command) -> Result<(), String> {
             expected_fingerprint,
         } => run_wrap(key_file_path, service_name, dek_source, force, group, expected_fingerprint),
         Command::Retire { service_name, fingerprint } => run_retire(service_name, fingerprint),
+        Command::Rewrap { key_file_path, service_name } => run_rewrap(key_file_path, service_name),
         Command::Protect {
             service_name,
             secret_name,
@@ -3618,6 +3750,8 @@ mod tests {
             status::FILE_PLAINTEXT_KEY,
             status::FILE_MALFORMED,
             status::FILE_UNTRUSTED,
+            status::KEY_ROTATION_REQUIRED,
+            status::PAYLOAD_EXPIRED,
         ] {
             assert!(!describe_status(code).starts_with("unknown"), "status {code} has no description");
         }
@@ -4591,11 +4725,21 @@ mod tests {
     }
 
     #[test]
-    fn the_secret_limits_mirror_the_header() {
+    fn rfc3339_utc_formats_known_instants() {
+        assert_eq!(rfc3339_utc(0), "1970-01-01T00:00:00Z");
+        assert_eq!(rfc3339_utc(1_767_225_600), "2026-01-01T00:00:00Z");
+        assert_eq!(rfc3339_utc(951_782_400), "2000-02-29T00:00:00Z");
+        assert_eq!(rfc3339_utc(4_107_542_399), "2100-02-28T23:59:59Z");
+        assert_eq!(rfc3339_utc(1_798_761_599), "2026-12-31T23:59:59Z");
+    }
+
+    #[test]
+    fn the_secret_and_payload_limits_mirror_the_header() {
         let header = include_str!("../../include/hkdfguard.h");
         for expected in [
             format!("#define HKDFGUARD_SECRET_MAX_LEN {SECRET_MAX_LEN}"),
             format!("#define HKDFGUARD_SECRET_NAME_MAX_LEN {SECRET_NAME_MAX_LEN}"),
+            format!("#define HKDFGUARD_WRAPPED_MAX_LEN {MAX_PAYLOAD_LEN}"),
         ] {
             assert!(header.contains(&expected), "include/hkdfguard.h must contain `{expected}`");
         }
@@ -4654,7 +4798,7 @@ mod tests {
         }
         let bad = format!("{}zz", "ab".repeat(31));
         assert!(expect_parse_err(argv(&["prog", "retire", "-sn", "svc", "-fp", &bad])).contains("only hex characters"));
-        assert!(expect_parse_err(argv(&["prog", "frobnicate"])).contains("expected `provision`, `wrap`, `protect`, `retire` or `decrypt`"));
+        assert!(expect_parse_err(argv(&["prog", "frobnicate"])).contains("expected `provision`, `wrap`, `rewrap`, `protect`, `retire` or `decrypt`"));
     }
 
     #[test]

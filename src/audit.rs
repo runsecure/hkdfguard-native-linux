@@ -46,6 +46,7 @@ pub(crate) enum Op {
     Wrap,
     GenerateAndWrap,
     Unwrap,
+    RewrapDek,
     WrapSecret,
     UnwrapSecret,
     OpenFile,
@@ -80,6 +81,7 @@ impl Op {
             Op::Wrap => "hkdfguard_wrap_dek",
             Op::GenerateAndWrap => "hkdfguard_generate_and_wrap_dek",
             Op::Unwrap => "hkdfguard_unwrap_dek",
+            Op::RewrapDek => "hkdfguard_rewrap_dek",
             Op::WrapSecret => "hkdfguard_wrap_secret",
             Op::UnwrapSecret => "hkdfguard_unwrap_secret",
             Op::OpenFile => "hkdfguard_open_file",
@@ -140,6 +142,8 @@ pub(crate) const DELIVERY_KEY_CREATED: u32 = 1013;
 pub(crate) const DELIVERY_KEY_CHANGED: u32 = 1014;
 #[cfg_attr(not(feature = "delivery"), allow(dead_code))]
 pub(crate) const DEK_WRAPPED_FROM_ENVELOPE: u32 = 1015;
+// Re-wrapping (docs/specs/aead-sessions-v1.md §17.7).
+pub(crate) const DEK_REWRAPPED: u32 = 1016;
 pub(crate) const ACCESS_DENIED: u32 = 2000;
 pub(crate) const KEK_INVALID: u32 = 2002;
 pub(crate) const INTEGRITY_FAILURE: u32 = 2003;
@@ -324,6 +328,28 @@ pub(crate) fn dek_operation(op: Op, service: &str, payload: &[u8]) {
             hex(&Sha256::digest(payload))
         ),
         if unwrap { "DEK unwrapped" } else { "DEK wrapped" },
+    );
+}
+
+/// A DEK was re-wrapped under `service`'s current KEK (§17.5): event 1016.
+/// `old` and `new` are the payloads before and after (public bytes);
+/// `key_file` is the file the CLI's `rewrap` replaced, if it was one.
+pub(crate) fn dek_rewrapped(service: &str, old: &[u8], new: &[u8], key_file: Option<&Path>) {
+    let old_fingerprint = Payload::from_bytes(old).map(|p| hex(&p.fingerprint)).unwrap_or_else(|_| "(unavailable)".to_string());
+    let (provider, fingerprint, created) = payload_fields(new);
+    emit_labelled(
+        Severity::Info,
+        DEK_REWRAPPED,
+        &format!(
+            "op={} result=OK service={} old_payload_sha256={} payload_sha256={} old_kek_fingerprint={old_fingerprint} \
+             kek_fingerprint={fingerprint} provider={provider}{created}",
+            Op::RewrapDek.name(),
+            quote(service.as_bytes()),
+            hex(&Sha256::digest(old)),
+            hex(&Sha256::digest(new)),
+        ),
+        key_file.map(|p| ("key_file", p)),
+        "DEK re-wrapped under the service's current KEK: the same DEK, with the same creation time, in a new payload",
     );
 }
 
@@ -526,6 +552,7 @@ pub(crate) fn operation_failed(op: Op, service: &str, code: i32) {
             // ...and an envelope delivery, which unwraps the delivery
             // key's seed the same way.
             if !matches!(op, Op::Unwrap
+                    | Op::RewrapDek
                     | Op::UnwrapSecret
                     | Op::Encrypt
                     | Op::Decrypt

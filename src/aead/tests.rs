@@ -21,6 +21,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::Ordering;
 
 mod ages;
+mod rewrap;
 mod wrapped;
 
 const AES: c_int = 1;

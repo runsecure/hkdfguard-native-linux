@@ -455,6 +455,60 @@ int hkdfguard_unwrap_dek(
     int* out_len);
 
 /*
+ * Re-wraps a DEK payload under the service's current KEK: for KEK
+ * rotation and provider migration. The DEK never leaves the library: it is
+ * unwrapped into protected memory (locked as the policy's
+ * session.require_locked_memory requires, excluded from core dumps,
+ * between guard pages), wrapped again there with a new salt and nonce, and
+ * wiped before the call returns. The new payload opens to the same DEK and
+ * keeps the original's dek_created_at: re-wrapping does not make a DEK
+ * younger, and it is not DEK rotation. Re-wrapping under the KEK that
+ * already wraps the payload is allowed, and pointless. After re-wrapping
+ * every payload, retiring the old KEK makes the old payloads stop opening.
+ *
+ * service:      the service the payload was wrapped for, as for
+ *                hkdfguard_unwrap_dek. The new payload is wrapped under the
+ *                KEK this service resolves to now, chosen as
+ *                hkdfguard_wrap_dek chooses one.
+ * payload, payload_len:
+ *                the payload, 1 .. HKDFGUARD_WRAPPED_MAX_LEN bytes.
+ * out:           receives the new payload. Must not overlap `payload`.
+ * out_len:       in: capacity of `out`, at least HKDFGUARD_WRAPPED_MAX_LEN.
+ *                out: on HKDFGUARD_OK, the new payload's exact length; on
+ *                HKDFGUARD_ERR_BUFFER_TOO_SMALL, HKDFGUARD_WRAPPED_MAX_LEN.
+ *
+ * Checks, in this order:
+ *   1. payload NULL, payload_len < 1, out_len NULL, a negative capacity,
+ *      out NULL with a positive capacity, or out overlapping payload:
+ *      HKDFGUARD_ERR_INVALID_ARGUMENT, with nothing written.
+ *   2. the service: HKDFGUARD_ERR_INVALID_SERVICE_NAME.
+ *   3. capacity below HKDFGUARD_WRAPPED_MAX_LEN:
+ *      HKDFGUARD_ERR_BUFFER_TOO_SMALL. Nothing is parsed and no provider
+ *      is reached.
+ *   4. payload_len over HKDFGUARD_WRAPPED_MAX_LEN, or a payload that fails
+ *      hkdfguard_unwrap_dek's structural checks:
+ *      HKDFGUARD_ERR_PAYLOAD_MALFORMED or HKDFGUARD_ERR_PAYLOAD_UNSUPPORTED.
+ *   5. the policy: HKDFGUARD_ERR_POLICY_INVALID.
+ *   6. the unwrap, with every check hkdfguard_unwrap_dek makes; its codes
+ *      unchanged. HKDFGUARD_ERR_MEMORY_PROTECTION_FAILED when the memory
+ *      can't be locked and the policy requires it.
+ *   7. the policy's [payloads] max_age_seconds, and the future-date rule:
+ *      HKDFGUARD_ERR_PAYLOAD_EXPIRED. encrypt_max_age_seconds does not
+ *      apply: a DEK too old to encrypt can still be re-wrapped.
+ *   8. the wrap, with hkdfguard_wrap_dek's provider selection and checks;
+ *      its codes unchanged (HKDFGUARD_ERR_KEK_NOT_FOUND with no KEK).
+ * On any failure after step 3, every byte of `out`'s capacity is zeroed.
+ * Success is audited as event 1016; failures as the matching unwrap or
+ * wrap failure, with op=hkdfguard_rewrap_dek.
+ */
+int hkdfguard_rewrap_dek(
+    const char* service,
+    const uint8_t* payload,
+    int payload_len,
+    uint8_t* out,
+    int* out_len);
+
+/*
  * Generates a fresh, cryptographically random 32-byte DEK and immediately
  * wraps it under the persistent KEK identified by `service`, in one call --
  * for callers that want a brand new Ephemeral Data Protection Key without
