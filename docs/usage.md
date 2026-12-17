@@ -89,7 +89,7 @@ hkdfguard provision --service-name|-sn <name>
 hkdfguard wrap --key-file-path|-kf <path> --service-name|-sn <name> \
                (--dek-stdin | --dek-file <path> | --dek-envelope-stdin | --dek-envelope-file <path>) \
                [--group|-g <name>] [--fingerprint|-fp <64 hex chars>] [--force|-f]
-hkdfguard rewrap --key-file-path|-kf <path> --service-name|-sn <name>
+hkdfguard rewrap --key-file-path|-kf <path> --service-name|-sn <name> [--fingerprint|-fp <64 hex chars>]
 hkdfguard retire --service-name|-sn <name> --fingerprint|-fp <64 hex chars>
 hkdfguard decrypt --key-file-path|-kf <path> --service-name|-sn <name> \
                   --algorithm|-alg <aesgcm256|chachapoly> \
@@ -174,24 +174,40 @@ printf '%s' "${VALUE#enc::v*::}" | hkdfguard decrypt -kf /var/lib/orders/key.bin
 
 `rewrap` re-wraps a key file in place under the KEK the service resolves
 to now: the same DEK, with the same `dek_created_at`, in a new payload
-(new salt, nonce and ciphertext). It is for KEK rotation and provider
-migration, and it is not DEK rotation. The DEK never leaves the library,
-which unwraps and re-wraps it in protected memory
-(`hkdfguard_rewrap_dek`). The file is replaced atomically: the new payload
-is written to a temporary file beside it, flushed, given the old file's
-owner, group and mode, renamed over it, and the folder flushed. The old
-file is then overwritten. A failure at any step leaves the original
-untouched and no temporary file behind. Who may run it, and which folders
-it writes in, follow `wrap --force`'s rules. It prints one line: the file,
-the old and new KEK fingerprints, and `dek_created_at` in RFC 3339 UTC.
-Audit event 1016 records it, with the key file. A process with a session
-on the file picks up the new payload at its next refresh, to the same DEK,
-and its encryption budget carries on. To move every key file off a KEK,
-re-wrap each one, then `retire` the old KEK: the old payloads stop
-opening.
+(new salt, nonce and ciphertext). It is for moving a service's key files
+to a new KEK, and it is not DEK rotation. The DEK never leaves the
+library, which unwraps and re-wraps it in protected memory
+(`hkdfguard_rewrap_dek`).
+
+A file already under the service's current KEK has nothing to re-wrap.
+`rewrap` leaves it alone and exits 1, saying so: usually the new KEK was
+never created, and the next step must not be deleting the old one. With
+`--fingerprint` naming that KEK it exits 0 instead, so a loop over key
+files can be run again safely. With `--fingerprint`, nothing is
+re-wrapped unless the service's current KEK is the one given; the
+provider isn't asked to unwrap anything.
+
+The file is replaced atomically: the new payload is written to a
+temporary file beside it, flushed, given the old file's owner and group,
+renamed over it, and the folder flushed. Its mode is the old file's,
+restricted to owner read/write and group read with owner read always set:
+`0400` stays `0400`, `0440` stays `0440`, `0644` becomes `0640`. Only
+root, or the file's owner while a member of its group, can do that; anyone
+else is refused before any provider is reached. The old file is then
+overwritten. A failure at any step leaves the original untouched and no
+temporary file behind. Who may run it, and which folders it writes in,
+follow `wrap --force`'s rules. It prints one line: the file, the old and
+new KEK fingerprints, and `dek_created_at` in RFC 3339 UTC. Audit event
+1016 records it, with the key file, once the file has been replaced; a
+re-wrap whose file could not be written is recorded as event 2005 naming
+the file instead. A process with a session on the file picks up the new
+payload at its next refresh, to the same DEK, and its encryption budget
+carries on. The two fingerprints must differ before the old KEK is
+deleted: deleting a KEK makes every payload still under it unrecoverable.
+README, "Rotating or moving a KEK", gives the procedure.
 
 ```sh
-hkdfguard rewrap -kf /etc/orders/key.bin -sn com.company.orders
+hkdfguard rewrap -kf /etc/orders/key.bin -sn com.company.orders -fp <the new KEK's fingerprint>
 ```
 
 `retire` permanently deletes the service's KEK, and with it every DEK

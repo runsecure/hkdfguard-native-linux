@@ -45,6 +45,8 @@ under it, and decrypt values
 .I path
 .BR \-\-service\-name | \-sn
 .I name
+.RB [ \-\-fingerprint | \-fp
+.IR hex ]
 .PP
 .B hkdfguard retire
 .BR \-\-service\-name | \-sn
@@ -166,15 +168,30 @@ Re-wraps the DEK in
 under the service's current KEK, in place: the same DEK, with the same
 creation time
 .RB ( dek_created_at ),
-in a new payload. Use it to rotate the KEK or move to another provider:
-provision the new KEK, re-wrap every key file, then
-.B retire
-the old KEK. The DEK never leaves the library. It is not DEK rotation:
-data encrypted before is still encrypted under the same DEK, and the
-policy's age limits still count from the DEK's creation. The file keeps
-its owner, group and mode, and is replaced atomically; on any failure the
-original is left as it was. Prints the old and new KEK fingerprints and
-the DEK's creation time. The key file is checked as
+in a new payload. Use it to move a service's key files to a new KEK on
+another provider (see README, "Rotating or moving a KEK"). The DEK never
+leaves the library. It is not DEK rotation: data encrypted before is
+still encrypted under the same DEK, and the policy's age limits still
+count from the DEK's creation.
+.IP
+If the file is already under the service's current KEK there is nothing
+to re-wrap: the file is left alone and the command fails, unless
+.B \-\-fingerprint
+names that KEK, when it succeeds. A failure here usually means the new KEK
+was never created. With
+.BR \-\-fingerprint ,
+nothing is re-wrapped unless the service's current KEK is that one.
+.IP
+The new file keeps the old one's owner and group, and its mode less
+group write and any access for others: 0400 stays 0400 and 0644 becomes
+0640. So only root, or the file's owner as a member of its group, can
+re-wrap it; anyone else is refused before the provider is reached. The
+file is replaced atomically; on any failure the original is left as it
+was. Event 1016 is written once the file is replaced, and a re-wrap whose
+file could not be written is recorded as a failure instead. Prints the old
+and new KEK fingerprints and the DEK's creation time: they must differ
+before the old KEK is deleted, which makes every payload still under it
+unrecoverable. The key file is checked as
 .BR hkdfguard_open_file ()
 checks it, and the folder as
 .B wrap \-\-force
@@ -590,6 +607,9 @@ KEK, and with
 the existing file is left as it was. For
 .BR retire ,
 required: nothing is deleted unless it matches. For
+.BR rewrap ,
+optional: the KEK the key file must be under when the command returns;
+nothing is re-wrapped unless it is the service's current KEK. For
 .BR "delivery\-key retire" ,
 required, and a different fingerprint: that of the previous delivery key,
 as

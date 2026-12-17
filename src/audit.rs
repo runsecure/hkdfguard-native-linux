@@ -353,6 +353,29 @@ pub(crate) fn dek_rewrapped(service: &str, old: &[u8], new: &[u8], key_file: Opt
     );
 }
 
+/// The CLI's `rewrap` re-wrapped `key_file`'s DEK but did not write the new
+/// payload to it: the file could not be staged or published, or the CLI
+/// refused the result. Event 2005, naming the file, in place of the 1016 a
+/// replaced file gets.
+pub(crate) fn rewrap_not_written(service: &str, key_file: &Path) {
+    emit_labelled(
+        Severity::Error,
+        OPERATION_FAILED,
+        &format!(
+            "op={} result={}({}) service={}",
+            Op::RewrapDek.name(),
+            code_name(status::FILE_IO),
+            status::FILE_IO,
+            quote(service.as_bytes())
+        ),
+        Some(("key_file", key_file)),
+        &format!(
+            "{} failed: the DEK was re-wrapped, but the new payload was not written to the key file, which is unchanged",
+            Op::RewrapDek.name()
+        ),
+    );
+}
+
 /// A delivery key was created for `service`: its ID (the SHA-256 of its
 /// encapsulation key, public), and the KEK its seed was sealed under.
 #[cfg(feature = "delivery")]
@@ -1110,6 +1133,14 @@ fn frame(severity: Severity, line: &str) -> String {
 
 #[cfg(not(test))]
 fn send(severity: Severity, line: &str) {
+    // The integration tests' out-of-process builds: records go to a socket
+    // the test bound, so a test can read what a CLI run audited. Never in
+    // a build that ships (packaging/check-shipped-binary.sh).
+    #[cfg(hkdfguard_test_paths)]
+    if let Some(socket) = std::env::var_os("HKDFGUARD_TEST_AUDIT_SOCKET") {
+        deliver(Path::new(&socket), severity, line);
+        return;
+    }
     deliver(Path::new(SYSLOG_SOCKET), severity, line);
 }
 

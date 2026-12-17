@@ -14,7 +14,7 @@ use crate::audit::{self, Op};
 use crate::error::status;
 use crate::secure_pages::{Options, SecurePages};
 use crate::{crypto, dek_age, policy, wall_clock};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use zeroize::Zeroize;
 
 /// What the protected mapping holds: the PRF outputs (the KEK fingerprint
@@ -75,12 +75,13 @@ impl Drop for Protected {
     }
 }
 
-/// §17.5 steps 4-9, for a payload the caller has already copied, under a
-/// service already validated and normalized. `key_file` is the CLI's key
-/// file, for event 1016. Returns the new payload, or the status code
-/// (every failure audited as the matching unwrap or wrap failure would be,
-/// with `op=hkdfguard_rewrap_dek`).
-pub(crate) fn rewrap(service: &str, old: &[u8], key_file: Option<&Path>) -> Result<Vec<u8>, i32> {
+/// §17.5 steps 4-8, for a payload the caller has already copied, under a
+/// service already validated and normalized. Returns the new payload, or
+/// the status code (every failure audited as the matching unwrap or wrap
+/// failure would be, with `op=hkdfguard_rewrap_dek`). Event 1016, step 9,
+/// is the caller's: `hkdfguard_rewrap_dek` writes it as it returns, the CLI
+/// only once the key file is replaced ([`PendingRewrap`]).
+pub(crate) fn rewrap(service: &str, old: &[u8]) -> Result<Vec<u8>, i32> {
     let fail = |code: i32| {
         audit::operation_failed(Op::RewrapDek, service, code);
         Err(code)
@@ -138,10 +139,54 @@ pub(crate) fn rewrap(service: &str, old: &[u8], key_file: Option<&Path>) -> Resu
             return fail(e.status_code());
         }
     };
-    // 9. Everything wiped (dropping `protected`), then event 1016.
+    // Everything wiped (dropping `protected`) before the caller's event 1016.
     drop(protected);
-    audit::dek_rewrapped(service, old, &new, key_file);
     Ok(new)
+}
+
+/// A key file's payload re-wrapped by the CLI's `rewrap`, not yet written
+/// to the key file. [`commit`](Self::commit), once the file is replaced,
+/// writes event 1016 naming it. Dropped without that -- the file could not
+/// be staged or published, or the CLI refused the result -- it writes the
+/// re-wrap's operation-failed record naming the file instead, so the log
+/// never shows a re-wrapped payload that exists nowhere.
+pub struct PendingRewrap {
+    service: String,
+    old: Vec<u8>,
+    new: Vec<u8>,
+    key_file: PathBuf,
+    committed: bool,
+}
+
+impl PendingRewrap {
+    pub(crate) fn new(service: String, old: &[u8], new: Vec<u8>, key_file: &Path) -> Self {
+        PendingRewrap { service, old: old.to_vec(), new, key_file: key_file.to_path_buf(), committed: false }
+    }
+
+    /// The new payload, to be written to the key file.
+    pub fn payload(&self) -> &[u8] {
+        &self.new
+    }
+
+    /// The key file now holds [`payload`](Self::payload): event 1016.
+    pub fn commit(mut self) {
+        self.committed = true;
+        audit::dek_rewrapped(&self.service, &self.old, &self.new, Some(&self.key_file));
+    }
+}
+
+impl std::fmt::Debug for PendingRewrap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingRewrap").field("service", &self.service).field("key_file", &self.key_file).finish_non_exhaustive()
+    }
+}
+
+impl Drop for PendingRewrap {
+    fn drop(&mut self) {
+        if !self.committed {
+            audit::rewrap_not_written(&self.service, &self.key_file);
+        }
+    }
 }
 
 /// Where the re-wrap's protected mapping was, for the reveal-path probe.

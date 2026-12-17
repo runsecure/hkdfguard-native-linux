@@ -426,14 +426,38 @@ limited.
 **Rotating or moving a KEK.** `hkdfguard_rewrap_dek`, and the CLI's
 `hkdfguard rewrap` for a key file, unwrap a payload and wrap the same DEK
 under the KEK the service resolves to now, without the DEK leaving the
-library and keeping its `dek_created_at`. To rotate a KEK, or move a
-service to another provider: provision the new KEK, re-wrap every key file
-and stored payload, then [retire](#retiring-a-kek) the old KEK. Event 1016
-records each re-wrap with both fingerprints.
+library and keeping its `dek_created_at`. Event 1016 records each re-wrap
+with both fingerprints.
+
+A service has one KEK per provider, and the TPM and PKCS#11 providers hold
+one KEK per service, so a KEK is not rotated in place. What can be done is
+moving a service to a new KEK on another provider:
+
+1. Provision the new KEK on that provider. `provision` leaves a service
+   whose KEK already exists where it is, so run it once under a policy that
+   requires the new provider (`[selection] mode = "require"`,
+   `provider = "<new>"`). Record the fingerprint it prints.
+2. Put the new provider first in `preferred_order`, and set
+   `selection.allow_unwrap_from_lower_provider = true` so that payloads
+   under the old KEK can still be unwrapped.
+3. Re-wrap every key file, naming the new KEK, and every payload stored
+   elsewhere with `hkdfguard_rewrap_dek`. With `--fingerprint`, a file
+   already moved is reported unchanged and the command can be run again;
+   without it, a file already under the current KEK is an error, which is
+   what a new KEK that was never created looks like.
+4. Turn `allow_unwrap_from_lower_provider` off again.
 
 ```sh
-sudo hkdfguard rewrap -kf /var/lib/orders/key.bin -sn com.company.orders
+sudo hkdfguard rewrap -kf /var/lib/orders/key.bin -sn com.company.orders -fp <new fingerprint>
+# re-wrapped /var/lib/orders/key.bin (service "com.company.orders"): old KEK 5d0e..., new KEK 3f1c..., ...
 ```
+
+The two fingerprints `rewrap` prints must differ. Deleting a KEK makes
+every payload still under it unrecoverable, and [`retire`](#retiring-a-kek)
+deletes only the KEK the service resolves to now: the one the files were
+just moved to. It cannot reach the old KEK on the provider the service left;
+removing that takes the provider's own tools, once every payload under it
+has been re-wrapped.
 
 **Re-wrapping is not DEK rotation.** The DEK is the same: values encrypted
 before still decrypt, the encryption budget carries on, and the age limits
