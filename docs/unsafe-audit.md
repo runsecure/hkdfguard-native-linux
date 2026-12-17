@@ -1,6 +1,6 @@
 # Audit of `unsafe` code
 
-**Date:** 2026-12-15 · **Version:** 0.9.4 · **Scope:** every `unsafe` block in `src/` and `src/bin/`
+**Date:** 2026-12-16 · **Version:** 0.9.5 · **Scope:** every `unsafe` block in `src/` and `src/bin/`
 
 First done for 0.9.1 (2026-10-29). Re-reviewed for 0.9.2: the secret ABI
 functions, the ephemeral provider's fork handling, the TPM key directory

@@ -318,6 +318,128 @@ idle evictions; decryption never uses it. It is not counted across
 processes or hosts: rotate the DEK well before the total gets near the
 limit.
 
+### Encrypt and decrypt with a wrapped key
+
+`hkdfguard_encrypt_wrapped` and `hkdfguard_decrypt_wrapped` are
+`hkdfguard_encrypt` and `hkdfguard_decrypt` with the key passed as a
+*payload* -- a wrapped DEK, as `hkdfguard_generate_and_wrap_dek` returns it
+-- in place of a key file path
+([ADR-0005](docs/adr/0005-wrapped-key-sessions.md); the spec's section 16).
+Use them for keys an application makes and keeps itself: per-tenant or
+per-job keys, keys stored beside the data in a database row, or keys that
+need never touch disk. A key a deployment provisions for the application
+belongs in a key file.
+
+```c
+uint8_t payload[HKDFGUARD_WRAPPED_MAX_LEN];
+int payload_len = sizeof payload;
+int rc = hkdfguard_generate_and_wrap_dek("com.company.orders", payload, &payload_len);
+
+char value[HKDFGUARD_AEAD_VALUE_LEN(sizeof secret - 1) + 1];
+int value_len = sizeof value;
+rc = hkdfguard_encrypt_wrapped("com.company.orders", payload, payload_len,
+                               HKDFGUARD_AEAD_AES_256_GCM,
+                               (const uint8_t*)aad, (int)strlen(aad),
+                               secret, (int)(sizeof secret - 1),
+                               value, &value_len);
+
+uint8_t plain[256];
+int plain_len = sizeof plain;
+rc = hkdfguard_decrypt_wrapped("com.company.orders", payload, payload_len,
+                               HKDFGUARD_AEAD_AES_256_GCM,
+                               (const uint8_t*)aad, (int)strlen(aad),
+                               value, value_len, plain, &plain_len);
+
+/* Done with the key for now: wipe its cached copy. */
+hkdfguard_wrapped_key_release("com.company.orders", payload, payload_len);
+```
+
+[examples/wrapped_key.c](examples/wrapped_key.c) is a complete program,
+rotation included. Everything above holds -- the value format, the two
+algorithms, refresh, suspension, idle eviction, fork, the encryption budget
+-- with these differences:
+
+- **The payload is the session.** A session is identified by the caller's
+  identity, the service and the payload's bytes, so a copy of the payload
+  in another buffer finds the same session. The library keeps its own copy;
+  the caller's buffer may be freed as soon as a call returns, and is never
+  written. Two payloads of one DEK (re-wrapped, or wrapped under a rotated
+  KEK) are two sessions that share the DEK's encryption budget.
+- **Refresh re-reveals the stored payload**, re-checking the KEK and the
+  policy, and reads no file: a revoked KEK suspends the session within
+  `refresh_seconds × (max_refresh_failures + 1)`.
+- **A separate limit.** At most `max_wrapped_sessions` (16, at most 256)
+  per process, counted apart from `max_sessions`.
+- **Release is not destruction.** `hkdfguard_wrapped_key_release` wipes the
+  cached DEK now instead of at the idle timeout; the next call with the
+  payload reveals it again.
+- **Rotation is the caller's.** Make a new payload, encrypt with it, keep
+  the old one for as long as its values must decrypt, then release it and
+  drop every copy. `HKDFGUARD_ERR_ENCRYPTION_LIMIT_REACHED` and
+  `HKDFGUARD_ERR_KEY_ROTATION_REQUIRED` both mean: make a new payload.
+- **The payload's codes replace the key file's.** A payload that fails
+  opens no session and returns what `hkdfguard_unwrap_dek` would:
+  `PAYLOAD_MALFORMED`, `PAYLOAD_UNSUPPORTED`, `PAYLOAD_AUTH_FAILED`, or
+  `KEK_FINGERPRINT_MISMATCH` for the wrong service or a KEK since rotated.
+
+A value encrypted with a payload decrypts with `hkdfguard_decrypt` given a
+key file holding the same DEK, and the reverse.
+
+**How long the data lives.** The payload is not secret -- it opens only
+through the service's KEK, on this host -- but it is the key: anyone on the
+host who can call the library as you and has a copy can decrypt what it
+encrypted, for as long as the KEK exists. Data encrypted under a payload
+kept only in memory is unrecoverable once every copy is gone; a payload
+written anywhere keeps it recoverable until the KEK is retired. For keys
+that must end with the process, use a service whose KEK is the ephemeral
+provider's.
+
+Status codes are those of encrypt and decrypt ([docs/usage.md](docs/usage.md#the-c-api));
+audit records are events 1008 to 1012 and 2009 to 2011 as for a key file,
+with `key_source=payload payload_sha256=<hex>` in place of `key_file`,
+and 2014 for the age limits below. The policy settings are the
+[`[session]`](#policy-file-reference) table's, `max_wrapped_sessions`
+included.
+
+### DEK age and re-wrapping
+
+Every DEK payload carries `dek_created_at`: when the DEK was first wrapped
+on this host, set by the library from the wall clock and authenticated with
+the rest of the payload. No caller can set it, and changing it fails
+authentication. It is an authenticated claim from this host's clock, not a
+trusted timestamp: a host whose clock is wrong records a wrong time, and
+nothing outside the host vouches for it.
+
+The policy's `[payloads]` table can limit a DEK's age
+([docs/configuration.md](docs/configuration.md#dek-age-limits)):
+
+- past `encrypt_max_age_seconds`, encrypt returns
+  `HKDFGUARD_ERR_KEY_ROTATION_REQUIRED` (-119) and decrypt still works:
+  encrypt with a new DEK;
+- past `max_age_seconds`, unwrap, encrypt and decrypt all return
+  `HKDFGUARD_ERR_PAYLOAD_EXPIRED` (-120), and an open session is ended.
+
+While either is set, a payload dated more than 300 seconds ahead is refused
+as expired. Refusals are audited as event 2014. Secret payloads are never
+limited.
+
+**Rotating or moving a KEK.** `hkdfguard_rewrap_dek`, and the CLI's
+`hkdfguard rewrap` for a key file, unwrap a payload and wrap the same DEK
+under the KEK the service resolves to now, without the DEK leaving the
+library and keeping its `dek_created_at`. To rotate a KEK, or move a
+service to another provider: provision the new KEK, re-wrap every key file
+and stored payload, then [retire](#retiring-a-kek) the old KEK. Event 1016
+records each re-wrap with both fingerprints.
+
+```sh
+sudo hkdfguard rewrap -kf /var/lib/orders/key.bin -sn com.company.orders
+```
+
+**Re-wrapping is not DEK rotation.** The DEK is the same: values encrypted
+before still decrypt, the encryption budget carries on, and the age limits
+still count from the DEK's first wrap. To rotate the DEK, wrap a new one
+and encrypt with it.
+
 ### Memory protection
 
 Each session's keys live in one slab of dedicated pages, mapped once per
@@ -1138,7 +1260,7 @@ target.
 
 One `debian/` directory serves both Debian-family targets. Built on
 Ubuntu, `packaging/build-deb.sh` adds the customary backport changelog
-entry, so the Ubuntu packages are versioned `0.9.4-1~ubuntu24.04.1` for
+entry, so the Ubuntu packages are versioned `0.9.5-1~ubuntu24.04.1` for
 release `noble`. One spec serves all three RPM targets. On SUSE it follows
 SUSE's naming policy and runs `ldconfig` from scriptlets:
 
@@ -1235,10 +1357,10 @@ taken out of one -- with the [GitHub CLI](https://cli.github.com/):
 
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS
-gh attestation verify hkdfguard_0.9.4-1_amd64.deb \
+gh attestation verify hkdfguard_0.9.5-1_amd64.deb \
     --repo runsecure/hkdfguard-native-linux \
     --signer-workflow runsecure/hkdfguard-native-linux/.github/workflows/release.yml \
-    --source-ref refs/tags/v0.9.4
+    --source-ref refs/tags/v0.9.5
 ```
 
 Without network access to GitHub, pass the bundle from the release:
@@ -1252,11 +1374,11 @@ workflow and tag:
 
 ```sh
 cosign verify-blob-attestation --new-bundle-format \
-    --bundle hkdfguard-0.9.4.sigstore.json \
+    --bundle hkdfguard-0.9.5.sigstore.json \
     --type https://slsa.dev/provenance/v1 \
     --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-    --certificate-identity https://github.com/runsecure/hkdfguard-native-linux/.github/workflows/release.yml@refs/tags/v0.9.4 \
-    hkdfguard_0.9.4-1_amd64.deb
+    --certificate-identity https://github.com/runsecure/hkdfguard-native-linux/.github/workflows/release.yml@refs/tags/v0.9.5 \
+    hkdfguard_0.9.5-1_amd64.deb
 ```
 
 [docs/installation.md](docs/installation.md#download-and-verify) has a
@@ -1298,7 +1420,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         libtss2-esys-3.0.2-0t64 libtss2-mu-4.0.1-0t64 libtss2-tctildr0t64 \
     && rm -rf /var/lib/apt/lists/*
-COPY --from=ghcr.io/runsecure/hkdfguard-overlay:0.9.4 / /
+COPY --from=ghcr.io/runsecure/hkdfguard-overlay:0.9.5 / /
 ```
 
 - **Debian-family images only**, with glibc 2.39 or newer: Ubuntu 24.04+
@@ -1328,14 +1450,14 @@ Sigstore, and signs each with cosign (keyless, as the release workflow;
 the job fails unless the signature then verifies). To verify one:
 
 ```sh
-gh attestation verify oci://ghcr.io/runsecure/hkdfguard-overlay:0.9.4 \
+gh attestation verify oci://ghcr.io/runsecure/hkdfguard-overlay:0.9.5 \
     --repo runsecure/hkdfguard-native-linux \
     --signer-workflow runsecure/hkdfguard-native-linux/.github/workflows/release.yml \
-    --source-ref refs/tags/v0.9.4
+    --source-ref refs/tags/v0.9.5
 # or the cosign signature, with cosign 3.0+:
-cosign verify ghcr.io/runsecure/hkdfguard-overlay:0.9.4 \
+cosign verify ghcr.io/runsecure/hkdfguard-overlay:0.9.5 \
     --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-    --certificate-identity https://github.com/runsecure/hkdfguard-native-linux/.github/workflows/release.yml@refs/tags/v0.9.4
+    --certificate-identity https://github.com/runsecure/hkdfguard-native-linux/.github/workflows/release.yml@refs/tags/v0.9.5
 ```
 
 In a build, verify the image's digest and copy from that digest, not the
@@ -1351,7 +1473,7 @@ lib=/usr/lib/x86_64-linux-gnu/libhkdfguard.so.1
 gh attestation verify "$lib" --bundle "$lib.sigstore.json" \
     --repo runsecure/hkdfguard-native-linux \
     --signer-workflow runsecure/hkdfguard-native-linux/.github/workflows/release.yml \
-    --source-ref refs/tags/v0.9.4
+    --source-ref refs/tags/v0.9.5
 # or, with cosign 2.4+:
 cosign verify-blob-attestation --new-bundle-format --bundle "$lib.sigstore.json" \
     --certificate-oidc-issuer https://token.actions.githubusercontent.com \
@@ -1995,8 +2117,13 @@ max_refresh_failures = 3            # 0..100: failures in a row before the keys 
 allow_fail_open = false             # must be true for max_refresh_failures = 0
 idle_seconds = 900                  # 1..86400: wipe a session unused this long
 max_sessions = 8                    # 1..64: most key files with a session in one process
+max_wrapped_sessions = 16           # 1..256: most wrapped-key sessions (hkdfguard_encrypt_wrapped), counted apart
 require_locked_memory = true        # false: open unlocked (event 1012) when RLIMIT_MEMLOCK won't allow mlock
 use_secretmem = false               # true: keep session keys in memfd_secret(2) memory, or fail; blocks hibernation
+
+[payloads]                          # DEK age limits from dek_created_at; see "DEK age and re-wrapping". None by default
+encrypt_max_age_seconds = 7776000   # 60..315360000, at most max_age_seconds: older DEKs no longer encrypt (-119)
+max_age_seconds = 63072000          # 60..315360000: older DEKs can't be used at all (-120)
 
 [pkcs11]
 module = "/usr/lib/vendor/libhsm-pkcs11.so"   # PKCS#11 is used only when this is set (no default search); root-owned
@@ -2271,7 +2398,7 @@ src/
     external_secret.rs      Provider 3 (feature `external-secret`, default)
     ephemeral.rs             Provider 4 (feature `ephemeral`, default)
   bin/
-    hkdfguard.rs            CLI: `provision`, `wrap`, `protect`, `retire` and `decrypt`;
+    hkdfguard.rs            CLI: `provision`, `wrap`, `rewrap`, `protect`, `retire` and `decrypt`;
                              envelope delivery: `delivery-key`, `delivery-signer`,
                              `signer-key`, `seal-dek` and `attach-signature`
 include/hkdfguard.h          C header
@@ -2279,6 +2406,7 @@ examples/
   wrap_unwrap.c              Minimal C consumer (create_kek -> wrap -> unwrap)
   cli_unwrap_check.c         Unwraps a CLI-written key file through the .so
   encrypt_decrypt.c          hkdfguard_encrypt / hkdfguard_decrypt with a key file
+  wrapped_key.c              hkdfguard_encrypt_wrapped / _decrypt_wrapped, with rotation
   bench_aead.rs              Encrypt/decrypt benchmark against the ciphers called directly
 tests/
   cli_round_trip.rs          Drives the CLI as a real subprocess (decrypt's vectors included)

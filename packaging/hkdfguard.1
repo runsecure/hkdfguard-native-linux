@@ -1,6 +1,6 @@
 .\" Keep in step with print_usage() and the header comment in
 .\" src/bin/hkdfguard.rs.
-.TH HKDFGUARD 1 2026-12-15 "hkdfguard 0.9.4" "User Commands"
+.TH HKDFGUARD 1 2026-12-16 "hkdfguard 0.9.5" "User Commands"
 .SH NAME
 hkdfguard \- provision a service's HKDFGuard KEK, wrap DEKs and secrets
 under it, and decrypt values
@@ -39,6 +39,12 @@ under it, and decrypt values
 .RB [ \-\-group | \-g
 .IR group ]
 .RB [ \-\-force | \-f "] | " \-\-stdout )
+.PP
+.B hkdfguard rewrap
+.BR \-\-key\-file\-path | \-kf
+.I path
+.BR \-\-service\-name | \-sn
+.I name
 .PP
 .B hkdfguard retire
 .BR \-\-service\-name | \-sn
@@ -153,6 +159,27 @@ never creates a KEK: if none has been provisioned, it fails and says to run
 .BR provision .
 Under the production security model it needs root or a deployer, and
 refuses anyone else before reading the DEK.
+.TP
+.B rewrap
+Re-wraps the DEK in
+.I \-\-key\-file\-path
+under the service's current KEK, in place: the same DEK, with the same
+creation time
+.RB ( dek_created_at ),
+in a new payload. Use it to rotate the KEK or move to another provider:
+provision the new KEK, re-wrap every key file, then
+.B retire
+the old KEK. The DEK never leaves the library. It is not DEK rotation:
+data encrypted before is still encrypted under the same DEK, and the
+policy's age limits still count from the DEK's creation. The file keeps
+its owner, group and mode, and is replaced atomically; on any failure the
+original is left as it was. Prints the old and new KEK fingerprints and
+the DEK's creation time. The key file is checked as
+.BR hkdfguard_open_file ()
+checks it, and the folder as
+.B wrap \-\-force
+checks it; under the production security model it needs root or a
+deployer.
 .TP
 .B protect
 .B wrap
@@ -407,7 +434,9 @@ Where
 .B wrap
 or
 .B protect
-writes the wrapped payload. Its folder must be a real folder (no
+writes the wrapped payload, or the key file
+.B rewrap
+replaces. Its folder must be a real folder (no
 symbolic link anywhere above the file), and neither that folder nor any
 folder above it up to
 .I /
@@ -418,8 +447,8 @@ and
 .I /dev/shm
 included. The library refuses to read a key file under such a folder
 .RB ( HKDFGUARD_ERR_FILE_UNTRUSTED ),
-so neither command writes one there, and both refuse before reading the
-DEK or secret. Under the developer security model only the folders' modes
+so none of these commands writes one there, and each refuses before
+reading the DEK or secret. Under the developer security model only the folders' modes
 are checked, not who owns them; under production each folder must also be
 owned by root or a deployer, and may be group-writable only through a
 deployer group.
@@ -829,6 +858,7 @@ printf '%s' "$PASS" | sudo hkdfguard protect \-sn com.company.orders \e
     \-sid ssl.certificate \-\-secret\-stdin \-kf /var/lib/app/cert.pass \-g app
 hkdfguard protect \-sn com.company.orders \-sid vault.password \e
     \-\-secret\-file /run/secrets/vault \-\-stdout
+sudo hkdfguard rewrap \-kf /var/lib/app/key.bin \-sn com.company.orders
 hkdfguard retire \-sn com.company.orders \-fp <fingerprint from provision>
 hkdfguard decrypt \-kf /var/lib/app/key.bin \-sn com.company.orders \e
     \-alg aesgcm256 \-sid ConnectionStrings:Db \-v "${VALUE#enc::v*::}"

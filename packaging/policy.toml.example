@@ -245,7 +245,9 @@ mode = "prefer"
 # wall clock. Absent (the default) means no limit. 60 to 315360000 (ten
 # years); encrypt_max_age_seconds may not exceed max_age_seconds. While
 # either is set, a payload dated more than 300 seconds ahead is refused.
-# Secret payloads are never limited.
+# Secret payloads are never limited. A library older than 0.9.5 refuses a
+# policy that has this table, or max_wrapped_sessions: upgrade the library
+# before the policy.
 #
 # Older than this, a DEK no longer encrypts
 # (HKDFGUARD_ERR_KEY_ROTATION_REQUIRED); it still decrypts.

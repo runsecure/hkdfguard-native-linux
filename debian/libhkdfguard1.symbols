@@ -2,7 +2,9 @@ libhkdfguard.so.1 libhkdfguard1 #MINVER#
 * Build-Depends-Package: libhkdfguard-dev
  hkdfguard_create_kek@Base 0.9.1
  hkdfguard_decrypt@Base 0.9.3
+ hkdfguard_decrypt_wrapped@Base 0.9.5
  hkdfguard_encrypt@Base 0.9.3
+ hkdfguard_encrypt_wrapped@Base 0.9.5
  hkdfguard_generate_and_wrap_dek@Base 0.9.1
  hkdfguard_harden_process@Base 0.9.1
  hkdfguard_harden_process_with_flags@Base 0.9.1
@@ -11,8 +13,10 @@ libhkdfguard.so.1 libhkdfguard1 #MINVER#
  hkdfguard_key_file_principal_trusted@Base 0.9.1
  hkdfguard_open_file@Base 0.9.1
  hkdfguard_open_secret_file@Base 0.9.2
+ hkdfguard_rewrap_dek@Base 0.9.5
  hkdfguard_security_model@Base 0.9.1
  hkdfguard_unwrap_dek@Base 0.9.1
  hkdfguard_unwrap_secret@Base 0.9.2
  hkdfguard_wrap_dek@Base 0.9.1
  hkdfguard_wrap_secret@Base 0.9.2
+ hkdfguard_wrapped_key_release@Base 0.9.5

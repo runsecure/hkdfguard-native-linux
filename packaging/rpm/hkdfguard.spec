@@ -21,7 +21,7 @@
 %global linked_licenses Apache-2.0 AND BSD-3-Clause AND ISC AND MIT AND (Apache-2.0 OR MIT) AND (MIT OR Unlicense)
 
 Name:           hkdfguard
-Version:        0.9.4
+Version:        0.9.5
 Release:        1%{?dist}
 Summary:        DEK wrapping under a TPM2, PKCS#11 or external-secret KEK (CLI)
 License:        MPL-2.0 AND %{linked_licenses}
@@ -256,6 +256,25 @@ fi
 %{_libdir}/libhkdfguard.a
 
 %changelog
+* Wed Dec 16 2026 runsecure <torin@torinblair.com> - 0.9.5-1
+- The DEK payload records when the DEK was first wrapped (dek_created_at),
+  authenticated with the rest of the payload; re-wrapping keeps it. The
+  payload's layout changes in place: every key file and stored payload
+  written by an earlier version fails as HKDFGUARD_ERR_PAYLOAD_MALFORMED
+  and must be wrapped again.
+- Wrapped-key sessions (ADR-0005): hkdfguard_encrypt_wrapped,
+  hkdfguard_decrypt_wrapped and hkdfguard_wrapped_key_release encrypt and
+  decrypt with a payload the caller holds in memory instead of a key file.
+  New [session] setting max_wrapped_sessions (default 16, at most 256).
+- DEK age limits: the new [payloads] policy table's encrypt_max_age_seconds
+  and max_age_seconds; status codes -119 (KEY_ROTATION_REQUIRED) and -120
+  (PAYLOAD_EXPIRED); audit event 2014. A library older than this refuses a
+  policy that uses them.
+- Re-wrapping: hkdfguard_rewrap_dek and the CLI's new `rewrap` command move
+  a DEK to the service's current KEK without it leaving the library, for
+  KEK rotation and provider migration. Audit event 1016.
+- Four new symbols; the C ABI is otherwise unchanged.
+
 * Tue Dec 15 2026 runsecure <torin@torinblair.com> - 0.9.4-1
 - Envelope delivery (ADR-0004): a DEK can be delivered to `hkdfguard wrap`
   encrypted to an ML-KEM-1024 delivery key the host holds and signed with an

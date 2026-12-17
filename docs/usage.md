@@ -585,6 +585,10 @@ wrote, or is not the key given to `seal-dek` as `--signer-public-key`.
 | `int hkdfguard_open_file(const char* path, uint8_t* out, int* out_len)` | Read a wrapped-key file, checking its length and form; `*out_len` is the number of bytes read. Doesn't unwrap |
 | `int hkdfguard_encrypt(const char* service, const char* key_file_path, int algorithm, const uint8_t* aad, int aad_len, const uint8_t* plaintext, int plaintext_len, char* out, int* out_len)` | Encrypt with the key file's DEK, which never leaves the library; writes NUL-terminated base64 (`HKDFGUARD_AEAD_VALUE_LEN(n)` characters). See "Encrypt and decrypt" below |
 | `int hkdfguard_decrypt(const char* service, const char* key_file_path, int algorithm, const uint8_t* aad, int aad_len, const char* value, int value_len, uint8_t* out, int* out_len)` | Decrypt a value `hkdfguard_encrypt` or a port wrote (without its `enc::v<n>::` prefix) |
+| `int hkdfguard_encrypt_wrapped(const char* service, const uint8_t* payload, int payload_len, int algorithm, const uint8_t* aad, int aad_len, const uint8_t* plaintext, int plaintext_len, char* out, int* out_len)` | `hkdfguard_encrypt` with the key passed as a wrapped payload the application holds, in place of a key file (0.9.5) |
+| `int hkdfguard_decrypt_wrapped(const char* service, const uint8_t* payload, int payload_len, int algorithm, const uint8_t* aad, int aad_len, const char* value, int value_len, uint8_t* out, int* out_len)` | `hkdfguard_decrypt` with the key passed as a wrapped payload (0.9.5) |
+| `int hkdfguard_wrapped_key_release(const char* service, const uint8_t* payload, int payload_len)` | Wipe the cached keys of the caller's session for that payload now; the key isn't destroyed (0.9.5) |
+| `int hkdfguard_rewrap_dek(const char* service, const uint8_t* payload, int payload_len, uint8_t* out, int* out_len)` | Wrap a payload's DEK again under the service's current KEK, keeping its creation time; the DEK never leaves the library. For KEK rotation (0.9.5) |
 | `int hkdfguard_security_model(int* out_model, int* out_may_write_key_files)` | The security model in force (`HKDFGUARD_SECURITY_MODEL_PRODUCTION` 0, `HKDFGUARD_SECURITY_MODEL_DEVELOPER` 1), and whether a key file this process writes would be trusted |
 | `int hkdfguard_key_file_principal_trusted(const char* principal, int* out_trusted)` | Whether `"uid:<n>"` may own, or `"gid:<n>"` write through its group, a key file or a folder above one, under the model in force: for tools that prepare key folders |
 | `int hkdfguard_harden_process(void)` | Opt in to process hardening: no core dumps, no same-user debugging |
@@ -784,6 +788,16 @@ settings). Rules:
 
 [`examples/encrypt_decrypt.c`](../examples/encrypt_decrypt.c) is a
 complete program.
+
+`hkdfguard_encrypt_wrapped` and `hkdfguard_decrypt_wrapped` take a wrapped
+payload (from `hkdfguard_generate_and_wrap_dek`) in place of the path, for
+keys the application makes and holds itself; the same rules apply, and
+`hkdfguard_wrapped_key_release` wipes a payload's cached keys when the
+application is done with it. Rotation is the application's: make a new
+payload, encrypt with it, keep the old one while its values must decrypt.
+The README's "Encrypt and decrypt with a wrapped key" has the rest;
+[`examples/wrapped_key.c`](../examples/wrapped_key.c) is a complete
+program.
 
 ## Building and linking
 

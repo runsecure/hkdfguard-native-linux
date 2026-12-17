@@ -225,6 +225,15 @@ format, which also carried version 1) fails instead with
 Read key files with `hkdfguard_open_file`, which reports these problems
 before unwrap is called.
 
+**After upgrading to 0.9.5, every key file is malformed.** 0.9.5 added
+`dek_created_at` to the payload's header, changing its layout without
+changing its version number. A key file or stored payload wrapped by an
+earlier version is the old layout, and fails as
+`HKDFGUARD_ERR_PAYLOAD_MALFORMED` (`HKDFGUARD_ERR_FILE_MALFORMED` from
+`hkdfguard_open_file`). Wrap the DEK again with this version's `hkdfguard
+wrap` (or `protect`, for a secret); `rewrap` can't read the old layout
+either.
+
 `HKDFGUARD_ERR_CRYPTO_ERROR` (-5) is for a cryptographic step
 failing for another reason, such as the OS random number generator; it never
 means the payload itself is bad.
@@ -250,6 +259,18 @@ it.
 
 A clock that jumped forward ages every DEK at once: check
 `timedatectl` before raising a limit.
+
+## Wrap fails: "the host's clock is not set" (-6)
+
+A first wrap -- `hkdfguard_wrap_dek`, `hkdfguard_generate_and_wrap_dek`,
+`hkdfguard_wrap_secret`, or the CLI's `wrap` and `protect` -- records the
+time in the payload, and refuses to when the wall clock reads before
+2026-01-01. It returns `HKDFGUARD_ERR_INTERNAL_ERROR` with the message
+"the host's clock is not set", and nothing is wrapped. It is common early
+in boot on machines without a battery-backed clock, and in containers or
+VMs started from an old snapshot. Set the clock (`timedatectl`, or wait
+for NTP: `timedatectl show -p NTPSynchronized`) and wrap again. Unwrap and
+re-wrap don't read the clock this way, so existing payloads keep working.
 
 ## The key file is refused as untrusted (-39)
 
