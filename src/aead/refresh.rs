@@ -119,6 +119,9 @@ pub(crate) fn tick(cache: &'static Cache) -> u64 {
 enum Outcome {
     Revealed,
     Changed,
+    /// Revealed, but past `max_age_seconds` (or future-dated) under the
+    /// policy just read: the session ends (§17.4).
+    Expired,
     Failed(c_int),
 }
 
@@ -154,7 +157,7 @@ fn attempt_as_session(cache: &'static Cache, s: Arc<Session>, start: u64) {
                 audit::operation_failed(Op::SessionRefresh, &s.service, status::POLICY_INVALID);
                 (None, Outcome::Failed(status::POLICY_INVALID))
             }
-            Ok(settings) => (Some(settings), reveal_again(&s)),
+            Ok(settings) => (Some(settings), reveal_again(&s, &settings)),
         }
     }))
     .unwrap_or((None, Outcome::Failed(status::INTERNAL_ERROR)));
@@ -162,25 +165,44 @@ fn attempt_as_session(cache: &'static Cache, s: Arc<Session>, start: u64) {
     seam::attempt_finished();
 }
 
-fn reveal_again(s: &Session) -> Outcome {
+fn reveal_again(s: &Session, settings: &SessionSettings) -> Outcome {
     if let Some(code) = seam::forced_failure() {
         audit::operation_failed(Op::SessionRefresh, &s.service, code);
         return Outcome::Failed(code);
     }
-    let (payload, file_id) = match cache::read_key_file(Op::SessionRefresh, &s.path) {
-        Ok(read) => read,
-        Err(code) => return Outcome::Failed(code),
-    };
-    {
-        let sc = s.sched.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if sc.payload.as_slice() != payload.as_slice() || sc.file_id != file_id {
+    // A key file is read again, and a changed one ends the session. A
+    // wrapped-key session has no file: its stored payload is revealed
+    // again (§16.5), and its key never changes.
+    if let cache::Source::KeyFile { path, file_id } = &s.source {
+        let (payload, now_id) = match cache::read_key_file(Op::SessionRefresh, path) {
+            Ok(read) => read,
+            Err(code) => return Outcome::Failed(code),
+        };
+        if s.payload.as_slice() != payload.as_slice() || *file_id != now_id {
             return Outcome::Changed; // another DEK, or another file at the path
         }
     }
     // Stable while this attempt runs: only its own install changes it.
     let staging = 1 - s.keys.read().unwrap_or_else(std::sync::PoisonError::into_inner).active;
-    match cache::reveal_into(&s.slot, staging, &s.service, payload.as_slice()) {
-        Ok(()) => Outcome::Revealed,
+    match cache::reveal_into(&s.slot, staging, &s.service, s.payload.as_slice()) {
+        Ok(dek_created_at) => match crate::dek_age::check(&settings.ages, dek_created_at, crate::wall_clock::now_secs(), false) {
+            Ok(()) => Outcome::Revealed,
+            Err(refusal) => {
+                crate::dek_age::refuse(
+                    &crate::dek_age::Refused {
+                        op: Op::SessionRefresh,
+                        service: &s.service,
+                        source: Some(s.source.audit()),
+                        payload: s.payload.as_slice(),
+                        dek_created_at,
+                        session_ended: true,
+                    },
+                    &settings.ages,
+                    refusal,
+                );
+                Outcome::Expired
+            }
+        },
         Err(code) => {
             log::error!("hkdfguard: session refresh for service \"{}\" failed: {}", s.service, cache::result_name(code));
             audit::operation_failed(Op::SessionRefresh, &s.service, code);
@@ -205,8 +227,16 @@ fn finish(cache: &'static Cache, s: &Arc<Session>, start: u64, settings: Option<
         if was != 0 && st.max_refresh_failures == 0 && !sc.ended {
             // From here on it never suspends or expires: said as opening
             // it fail-open would have been (event 1010).
-            audit::session_became_fail_open(&s.service, &s.path, was);
+            audit::session_became_fail_open(&s.service, s.source.audit(), was);
         }
+    }
+    // An expired DEK ends the session however late the attempt finished:
+    // ending is never unsafe, and its keys must not be used again.
+    if matches!(outcome, Outcome::Expired) {
+        s.slot.wipe_region(staging);
+        drop(sc);
+        cache.end(s);
+        return;
     }
     let late = sc.timed_out || clock::now_ns() > sc.deadline;
     if sc.ended || late {
@@ -217,7 +247,8 @@ fn finish(cache: &'static Cache, s: &Arc<Session>, start: u64, settings: Option<
         return;
     }
     match outcome {
-        Outcome::Changed => {
+        // (Expired returned above.)
+        Outcome::Changed | Outcome::Expired => {
             s.slot.wipe_region(staging);
             drop(sc);
             cache.end(s);
@@ -239,7 +270,7 @@ fn finish(cache: &'static Cache, s: &Arc<Session>, start: u64, settings: Option<
             if !same {
                 s.slot.wipe_region(staging);
                 drop(k);
-                audit::session_dek_mismatch(&s.service, &s.path);
+                audit::session_dek_mismatch(&s.service, s.source.audit());
                 s.record_failure(&mut sc, RESULT_DEK_MISMATCH);
                 return;
             }
@@ -247,12 +278,15 @@ fn finish(cache: &'static Cache, s: &Arc<Session>, start: u64, settings: Option<
             k.active = staging;
             s.slot.wipe_region(old);
             k.last_reveal = start;
+            if let Some(st) = settings {
+                k.ages = st.ages; // the limits this successful refresh read (§17.4)
+            }
             let resumed = k.status == Status::Suspended;
             k.status = Status::Active;
             drop(k);
             let failures = s.failures.swap(0, Ordering::AcqRel);
             if resumed {
-                audit::session_resumed(&s.service, &s.path, failures);
+                audit::session_resumed(&s.service, s.source.audit(), failures);
             }
         }
     }

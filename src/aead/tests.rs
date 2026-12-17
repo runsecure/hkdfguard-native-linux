@@ -20,6 +20,10 @@ use std::os::raw::c_int;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::Ordering;
 
+mod ages;
+mod rewrap;
+mod wrapped;
+
 const AES: c_int = 1;
 const CHACHA: c_int = 2;
 const T0: u64 = 1_000_000 * NS_PER_SEC;

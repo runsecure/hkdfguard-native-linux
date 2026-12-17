@@ -132,7 +132,7 @@ fn a_panic_in_open_secret_file_is_internal_error_and_zeroes_the_buffer() {
     fs::write(&path, b"hunter2\n").unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
     let path = CString::new(path.to_str().unwrap()).unwrap();
-    let mut out = [0xEEu8; 502];
+    let mut out = [0xEEu8; 510];
     let mut out_len = out.len() as c_int;
     let rc = with_panicking_logger(|| hkdfguard_open_secret_file(path.as_ptr(), out.as_mut_ptr(), &mut out_len));
     assert_eq!(rc, status::INTERNAL_ERROR);

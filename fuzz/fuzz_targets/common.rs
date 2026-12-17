@@ -18,8 +18,8 @@ use std::ptr;
 use std::sync::OnceLock;
 
 use hkdfguard::{
-    hkdfguard_create_kek, hkdfguard_decrypt, hkdfguard_encrypt, hkdfguard_unwrap_dek, hkdfguard_unwrap_secret, hkdfguard_wrap_dek,
-    hkdfguard_wrap_secret, status,
+    hkdfguard_create_kek, hkdfguard_decrypt, hkdfguard_decrypt_wrapped, hkdfguard_encrypt, hkdfguard_encrypt_wrapped,
+    hkdfguard_unwrap_dek, hkdfguard_unwrap_secret, hkdfguard_wrap_dek, hkdfguard_wrap_secret, hkdfguard_wrapped_key_release, status,
 };
 
 /// The service whose ephemeral KEK the harness creates at startup.
@@ -523,6 +523,63 @@ pub fn decrypt(service: &Service, path: &KeyPath, alg: c_int, aad: &Aad, value: 
     let (aad_ptr, aad_len) = aad.arg(&held);
     let (v_ptr, v_len) = value.map_or((ptr::null(), 0), |v| (v.as_ptr(), v.len() as c_int));
     with_buffer(call, |out, out_len| hkdfguard_decrypt(svc_ptr, path_ptr, alg, aad_ptr, aad_len, v_ptr.cast(), v_len, out, out_len))
+}
+
+/// HKDFGUARD_WRAPPED_MAX_LEN: the longest payload the wrapped-key calls read.
+pub const WRAPPED_MAX_LEN: usize = 284;
+
+/// Payloads of [`known_dek`] for [`SERVICE`]: [`genuine_payload`] first,
+/// then three more wraps of the same DEK (each its own session, all one
+/// DEK, so every one decrypts [`genuine_values`]).
+pub fn wrapped_payloads() -> &'static [Vec<u8>; 4] {
+    static PAYLOADS: OnceLock<[Vec<u8>; 4]> = OnceLock::new();
+    PAYLOADS.get_or_init(|| {
+        setup();
+        let svc = CString::new(SERVICE).unwrap();
+        let dek = known_dek();
+        std::array::from_fn(|i| {
+            if i == 0 {
+                return genuine_payload().clone();
+            }
+            let mut out = vec![0u8; BIG];
+            let mut out_len: c_int = BIG as c_int;
+            let rc = hkdfguard_wrap_dek(svc.as_ptr(), dek.as_ptr(), 32, out.as_mut_ptr(), &mut out_len);
+            assert_eq!(rc, status::OK, "fuzz setup: hkdfguard_wrap_dek");
+            out.truncate(out_len as usize);
+            out
+        })
+    })
+}
+
+pub fn encrypt_wrapped(service: &Service, payload: Option<&[u8]>, alg: c_int, aad: &Aad, plaintext: Option<&[u8]>, call: &Call) -> Ret {
+    let svc = service.cstring();
+    let svc_ptr = svc.as_ref().map_or(ptr::null(), |c| c.as_ptr());
+    let (p_ptr, p_len) = payload.map_or((ptr::null(), 0), |p| (p.as_ptr(), p.len() as c_int));
+    let held = aad.bytes();
+    let (aad_ptr, aad_len) = aad.arg(&held);
+    let (pt_ptr, pt_len) = plaintext.map_or((ptr::null(), 0), |p| (p.as_ptr(), p.len() as c_int));
+    with_buffer(call, |out, out_len| {
+        hkdfguard_encrypt_wrapped(svc_ptr, p_ptr, p_len, alg, aad_ptr, aad_len, pt_ptr, pt_len, out.cast(), out_len)
+    })
+}
+
+pub fn decrypt_wrapped(service: &Service, payload: Option<&[u8]>, alg: c_int, aad: &Aad, value: Option<&[u8]>, call: &Call) -> Ret {
+    let svc = service.cstring();
+    let svc_ptr = svc.as_ref().map_or(ptr::null(), |c| c.as_ptr());
+    let (p_ptr, p_len) = payload.map_or((ptr::null(), 0), |p| (p.as_ptr(), p.len() as c_int));
+    let held = aad.bytes();
+    let (aad_ptr, aad_len) = aad.arg(&held);
+    let (v_ptr, v_len) = value.map_or((ptr::null(), 0), |v| (v.as_ptr(), v.len() as c_int));
+    with_buffer(call, |out, out_len| {
+        hkdfguard_decrypt_wrapped(svc_ptr, p_ptr, p_len, alg, aad_ptr, aad_len, v_ptr.cast(), v_len, out, out_len)
+    })
+}
+
+pub fn release_wrapped(service: &Service, payload: Option<&[u8]>) -> c_int {
+    let svc = service.cstring();
+    let svc_ptr = svc.as_ref().map_or(ptr::null(), |c| c.as_ptr());
+    let (p_ptr, p_len) = payload.map_or((ptr::null(), 0), |p| (p.as_ptr(), p.len() as c_int));
+    hkdfguard_wrapped_key_release(svc_ptr, p_ptr, p_len)
 }
 
 /// A buffer with room for anything these harnesses encrypt or decrypt.

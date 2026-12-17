@@ -18,9 +18,11 @@
 //! 4       N     key_id             (provider-specific opaque identifier)
 //! 4+N     32    salt               (per-payload random salt, in the wrapping key's KDF context)
 //! 36+N    12    nonce              (AES-256-GCM 96-bit nonce)
-//! 48+N    4     ciphertext_len (u32)
-//! 52+N    M     ciphertext         (AES-256-GCM ciphertext, includes 16-byte tag)
-//! 52+N+M  32    fingerprint        (a fixed PRF output of the persistent KEK --
+//! 48+N    8     dek_created_at     (u64, seconds since the Unix epoch, UTC: when the
+//!                                   key was first wrapped -- see below)
+//! 56+N    4     ciphertext_len (u32)
+//! 60+N    M     ciphertext         (AES-256-GCM ciphertext, includes 16-byte tag)
+//! 60+N+M  32    fingerprint        (a fixed PRF output of the persistent KEK --
 //!                                   see `crypto::kek_fingerprint` -- checked by
 //!                                   `unwrap` before AES-GCM is attempted)
 //! ```
@@ -40,6 +42,17 @@
 //! associated data ([`Payload::authenticated_bytes`]), and every field
 //! before the ciphertext is also bound into the wrapping key's derivation
 //! ([`Payload::header_bytes`]).
+//!
+//! `dek_created_at` records when the key inside was first wrapped
+//! (ADR-0005 decision 11, docs/specs/aead-sessions-v1.md §17.1). The
+//! library sets it from the wall clock on a first wrap and copies it
+//! unchanged on a re-wrap; no caller ever supplies it. Being in the
+//! header, it can't be altered without the KEK: a changed value fails
+//! authentication. It is only as true as the host's clock was when the
+//! key was wrapped -- an authenticated claim from the host, not a trusted
+//! timestamp. Secret payloads carry it too, recording when the secret was
+//! first wrapped. The field was added to version 1 in place, before
+//! release: payloads in the earlier layout no longer parse.
 
 use crate::error::{Error, Result}; // this module's own error type + `Result<T, Error>` alias
 use crate::provider::ProviderType; // the provider tag stored in the payload (1, 2, 3 or 5)
@@ -48,6 +61,7 @@ pub const VERSION: u8 = 1; // current wire-format version; bump and branch in `f
 pub const SALT_LEN: usize = 32; // per-payload random salt; 256 bits, so two payloads never share a wrapping key
 pub const NONCE_LEN: usize = 12; // AES-GCM's standard 96-bit nonce size
 pub const FINGERPRINT_LEN: usize = 32; // SHA-256 digest size
+pub const DEK_CREATED_AT_LEN: usize = 8; // u64 seconds since the Unix epoch
 
 // Plain Rust struct mirroring the wire layout above; `to_bytes`/`from_bytes`
 // are the only places that translate between this and raw bytes.
@@ -57,6 +71,7 @@ pub struct Payload {
     pub key_id: Vec<u8>,             // provider-specific opaque tag, variable length
     pub salt: [u8; SALT_LEN],        // per-payload random salt, in the wrapping key's KDF context, so each payload's wrapping key is unique
     pub nonce: [u8; NONCE_LEN],      // the AES-GCM nonce used for this one encryption
+    pub dek_created_at: u64,         // when the key inside was first wrapped, seconds since the Unix epoch
     pub ciphertext: Vec<u8>,         // AES-GCM ciphertext, tag included at the end
     pub fingerprint: [u8; FINGERPRINT_LEN], // the persistent KEK's fingerprint (a fixed PRF output) at wrap time
 }
@@ -65,7 +80,7 @@ impl Payload {
     // Length of everything this payload serializes to except the
     // ciphertext bytes and the trailing fingerprint.
     fn prefix_len(&self) -> usize {
-        1 + 1 + 2 + self.key_id.len() + SALT_LEN + NONCE_LEN + 4
+        1 + 1 + 2 + self.key_id.len() + SALT_LEN + NONCE_LEN + DEK_CREATED_AT_LEN + 4
     }
 
     // Writes every field except the ciphertext bytes and the trailing
@@ -84,6 +99,7 @@ impl Payload {
         out.extend_from_slice(&self.key_id); // the key_id bytes themselves
         out.extend_from_slice(&self.salt); // fixed 32-byte per-payload salt
         out.extend_from_slice(&self.nonce); // fixed 12-byte AES-GCM nonce
+        out.extend_from_slice(&self.dek_created_at.to_le_bytes()); // 8-byte creation time, little-endian u64
         out.extend_from_slice(&(self.ciphertext.len() as u32).to_le_bytes()); // ciphertext length, little-endian u32
     }
 
@@ -142,6 +158,8 @@ impl Payload {
 
         let nonce: [u8; NONCE_LEN] = cursor.take(NONCE_LEN)?.try_into().unwrap(); // read the fixed 12-byte nonce into a fixed-size array
 
+        let dek_created_at = u64::from_le_bytes(cursor.take(DEK_CREATED_AT_LEN)?.try_into().unwrap()); // read the 8-byte creation time
+
         let ciphertext_len = u32::from_le_bytes(cursor.take(4)?.try_into().unwrap()) as usize; // read the 4-byte ciphertext length prefix
         let ciphertext = cursor.take(ciphertext_len)?.to_vec(); // read exactly that many ciphertext bytes
 
@@ -159,6 +177,7 @@ impl Payload {
             key_id,
             salt,
             nonce,
+            dek_created_at,
             ciphertext,
             fingerprint,
         }) // hand back the fully reconstructed, validated payload
@@ -201,6 +220,7 @@ mod tests {
             key_id: vec![1, 2, 3, 4],
             salt: [7u8; SALT_LEN],
             nonce: [9u8; NONCE_LEN],
+            dek_created_at: 1_767_225_600,
             ciphertext: vec![0xAA; 48],
             fingerprint: [0xEE; FINGERPRINT_LEN],
         };
@@ -211,6 +231,7 @@ mod tests {
         assert_eq!(parsed.key_id, payload.key_id);
         assert_eq!(parsed.salt, payload.salt);
         assert_eq!(parsed.nonce, payload.nonce);
+        assert_eq!(parsed.dek_created_at, payload.dek_created_at);
         assert_eq!(parsed.ciphertext, payload.ciphertext);
         assert_eq!(parsed.fingerprint, payload.fingerprint);
     }
@@ -222,6 +243,7 @@ mod tests {
             key_id: vec![],
             salt: [0x04; SALT_LEN],
             nonce: [0x55; NONCE_LEN],
+            dek_created_at: 1_767_225_600,
             ciphertext: vec![],
             fingerprint: [0xEE; FINGERPRINT_LEN],
         };
@@ -247,6 +269,7 @@ mod tests {
                 key_id: vec![0x12, 0x34],
                 salt: [0x42; SALT_LEN],
                 nonce: [0x24; NONCE_LEN],
+                dek_created_at: 1_767_225_600,
                 ciphertext: vec![0x99; 48],
                 fingerprint: [0xEE; FINGERPRINT_LEN],
             };
@@ -263,6 +286,7 @@ mod tests {
             key_id: vec![1, 2],
             salt: [1u8; SALT_LEN],
             nonce: [2u8; NONCE_LEN],
+            dek_created_at: 1_767_225_600,
             ciphertext: vec![3u8; 16],
             fingerprint: [0xEE; FINGERPRINT_LEN],
         };
@@ -290,6 +314,7 @@ mod tests {
             key_id: vec![1, 2],
             salt: [1u8; SALT_LEN],
             nonce: [2u8; NONCE_LEN],
+            dek_created_at: 1_767_225_600,
             ciphertext: vec![3u8; 16],
             fingerprint: [0xEE; FINGERPRINT_LEN],
         };
@@ -314,6 +339,7 @@ mod tests {
             key_id: vec![1, 2, 3],
             salt: [1u8; SALT_LEN],
             nonce: [2u8; NONCE_LEN],
+            dek_created_at: 1_767_225_600,
             ciphertext: vec![3u8; 16],
             fingerprint: [0xEE; FINGERPRINT_LEN],
         };
@@ -335,6 +361,7 @@ mod tests {
             key_id: vec![],
             salt: [1u8; SALT_LEN],
             nonce: [2u8; NONCE_LEN],
+            dek_created_at: 1_767_225_600,
             ciphertext: vec![3u8; 16],
             fingerprint: [0xEE; FINGERPRINT_LEN],
         };
@@ -351,6 +378,7 @@ mod tests {
             key_id: vec![1, 2, 3, 4],
             salt: [1u8; SALT_LEN],
             nonce: [2u8; NONCE_LEN],
+            dek_created_at: 1_767_225_600,
             ciphertext: vec![3u8; 16],
             fingerprint: [0xEE; FINGERPRINT_LEN],
         };
@@ -362,11 +390,48 @@ mod tests {
 
         // Restore and modify ciphertext_len (last 4 bytes before ciphertext)
         let mut bytes2 = payload.to_bytes();
-        let ct_len_offset = 1 + 1 + 2 + 4 + SALT_LEN + NONCE_LEN;
+        let ct_len_offset = 1 + 1 + 2 + 4 + SALT_LEN + NONCE_LEN + DEK_CREATED_AT_LEN;
         bytes2[ct_len_offset] = 0xFF;
         bytes2[ct_len_offset + 1] = 0xFF;
         bytes2[ct_len_offset + 2] = 0xFF;
         bytes2[ct_len_offset + 3] = 0x7F;
         assert!(Payload::from_bytes(&bytes2).is_err());
+    }
+
+    #[test]
+    fn dek_created_at_sits_after_the_nonce_little_endian() {
+        // Spec §17.1: offset 48+N, 8 bytes, little-endian, before ciphertext_len.
+        let payload = Payload {
+            provider_type: ProviderType::ExternalSecret,
+            key_id: vec![0xAB; 5],
+            salt: [1u8; SALT_LEN],
+            nonce: [2u8; NONCE_LEN],
+            dek_created_at: 0x0102_0304_0506_0708,
+            ciphertext: vec![3u8; 48],
+            fingerprint: [0xEE; FINGERPRINT_LEN],
+        };
+        let bytes = payload.to_bytes();
+        let at = 48 + payload.key_id.len();
+        assert_eq!(&bytes[at..at + 8], &[8, 7, 6, 5, 4, 3, 2, 1]);
+        assert_eq!(&bytes[at + 8..at + 12], &48u32.to_le_bytes(), "ciphertext_len follows it");
+        // It is part of the header (the KDF context) and of the AEAD's
+        // associated data, so it is bound and authenticated.
+        assert_eq!(&payload.header_bytes()[at..at + 8], &bytes[at..at + 8]);
+        assert_eq!(&payload.authenticated_bytes()[at..at + 8], &bytes[at..at + 8]);
+        assert_eq!(Payload::from_bytes(&bytes).unwrap().dek_created_at, 0x0102_0304_0506_0708);
+    }
+
+    #[test]
+    fn the_layout_before_dek_created_at_no_longer_parses() {
+        // A payload as builds before ADR-0005 decision 11 wrote it: no
+        // creation time between the nonce and ciphertext_len. The field
+        // was added to version 1 in place, so such a payload is malformed.
+        let mut old = vec![VERSION, ProviderType::ExternalSecret as u8, 0, 0];
+        old.extend_from_slice(&[1u8; SALT_LEN]);
+        old.extend_from_slice(&[2u8; NONCE_LEN]);
+        old.extend_from_slice(&48u32.to_le_bytes());
+        old.extend_from_slice(&[3u8; 48]);
+        old.extend_from_slice(&[0xEE; FINGERPRINT_LEN]);
+        assert!(matches!(Payload::from_bytes(&old), Err(Error::Malformed(_))));
     }
 }
