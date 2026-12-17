@@ -21,7 +21,7 @@
 %global linked_licenses Apache-2.0 AND BSD-3-Clause AND ISC AND MIT AND (Apache-2.0 OR MIT) AND (MIT OR Unlicense)
 
 Name:           hkdfguard
-Version:        0.9.5
+Version:        0.9.4
 Release:        1%{?dist}
 Summary:        DEK wrapping under a TPM2, PKCS#11 or external-secret KEK (CLI)
 License:        MPL-2.0 AND %{linked_licenses}
@@ -256,7 +256,18 @@ fi
 %{_libdir}/libhkdfguard.a
 
 %changelog
-* Wed Dec 16 2026 runsecure <torin@torinblair.com> - 0.9.5-1
+* Wed Dec 16 2026 runsecure <torin@torinblair.com> - 0.9.4-1
+- Envelope delivery (ADR-0004): a DEK can be delivered to `hkdfguard wrap`
+  encrypted to an ML-KEM-1024 delivery key the host holds and signed with an
+  ML-DSA-87 key the policy pins (--dek-envelope-stdin, --dek-envelope-file),
+  beside plaintext delivery, which is unchanged. New commands delivery-key,
+  delivery-signer, signer-key, seal-dek and attach-signature; the new
+  [delivery] policy table; audit events 1013-1015, 2012 and 2013; the CLI's
+  reason codes -128 to -138 (no C function returns them). The packages
+  create /var/lib/hkdfguard/delivery and its state directory, for
+  hkdfguard-deployers.
+- Audit event 1002 gains the field delivery=plaintext for a DEK the caller
+  supplied.
 - The DEK payload records when the DEK was first wrapped (dek_created_at),
   authenticated with the rest of the payload; re-wrapping keeps it. The
   payload's layout changes in place: every key file and stored payload
@@ -273,20 +284,7 @@ fi
 - Re-wrapping: hkdfguard_rewrap_dek and the CLI's new `rewrap` command move
   a DEK to the service's current KEK without it leaving the library, for
   KEK rotation and provider migration. Audit event 1016.
-- Four new symbols; the C ABI is otherwise unchanged.
-
-* Tue Dec 15 2026 runsecure <torin@torinblair.com> - 0.9.4-1
-- Envelope delivery (ADR-0004): a DEK can be delivered to `hkdfguard wrap`
-  encrypted to an ML-KEM-1024 delivery key the host holds and signed with an
-  ML-DSA-87 key the policy pins (--dek-envelope-stdin, --dek-envelope-file),
-  beside plaintext delivery, which is unchanged. New commands delivery-key,
-  delivery-signer, signer-key, seal-dek and attach-signature; the new
-  [delivery] policy table; audit events 1013-1015, 2012 and 2013; the CLI's
-  reason codes -128 to -138 (no C function returns them: the C ABI is
-  unchanged). The packages create /var/lib/hkdfguard/delivery and its
-  state directory, for hkdfguard-deployers.
-- Audit event 1002 gains the field delivery=plaintext for a DEK the caller
-  supplied.
+- Four new symbols: the wrapped-key functions and hkdfguard_rewrap_dek.
 
 * Mon Dec 14 2026 runsecure <torin@torinblair.com> - 0.9.3-1
 - Encrypt and decrypt: hkdfguard_encrypt and hkdfguard_decrypt encrypt

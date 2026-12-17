@@ -1,6 +1,6 @@
 # ADR-0005: Encrypt and decrypt with a caller-held wrapped DEK
 
-**Status:** Accepted; implemented in 0.9.5
+**Status:** Accepted; implemented in 0.9.4
 **Date:** 2026-12-16, revised 2026-12-16 (caller-held wrapped keys replace
 library-owned ephemeral keys; payloads record when their DEK was created;
 re-wrapping)

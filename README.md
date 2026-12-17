@@ -1260,7 +1260,7 @@ target.
 
 One `debian/` directory serves both Debian-family targets. Built on
 Ubuntu, `packaging/build-deb.sh` adds the customary backport changelog
-entry, so the Ubuntu packages are versioned `0.9.5-1~ubuntu24.04.1` for
+entry, so the Ubuntu packages are versioned `0.9.4-1~ubuntu24.04.1` for
 release `noble`. One spec serves all three RPM targets. On SUSE it follows
 SUSE's naming policy and runs `ldconfig` from scriptlets:
 
@@ -1357,10 +1357,10 @@ taken out of one -- with the [GitHub CLI](https://cli.github.com/):
 
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS
-gh attestation verify hkdfguard_0.9.5-1_amd64.deb \
+gh attestation verify hkdfguard_0.9.4-1_amd64.deb \
     --repo runsecure/hkdfguard-native-linux \
     --signer-workflow runsecure/hkdfguard-native-linux/.github/workflows/release.yml \
-    --source-ref refs/tags/v0.9.5
+    --source-ref refs/tags/v0.9.4
 ```
 
 Without network access to GitHub, pass the bundle from the release:
@@ -1374,11 +1374,11 @@ workflow and tag:
 
 ```sh
 cosign verify-blob-attestation --new-bundle-format \
-    --bundle hkdfguard-0.9.5.sigstore.json \
+    --bundle hkdfguard-0.9.4.sigstore.json \
     --type https://slsa.dev/provenance/v1 \
     --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-    --certificate-identity https://github.com/runsecure/hkdfguard-native-linux/.github/workflows/release.yml@refs/tags/v0.9.5 \
-    hkdfguard_0.9.5-1_amd64.deb
+    --certificate-identity https://github.com/runsecure/hkdfguard-native-linux/.github/workflows/release.yml@refs/tags/v0.9.4 \
+    hkdfguard_0.9.4-1_amd64.deb
 ```
 
 [docs/installation.md](docs/installation.md#download-and-verify) has a
@@ -1420,7 +1420,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         libtss2-esys-3.0.2-0t64 libtss2-mu-4.0.1-0t64 libtss2-tctildr0t64 \
     && rm -rf /var/lib/apt/lists/*
-COPY --from=ghcr.io/runsecure/hkdfguard-overlay:0.9.5 / /
+COPY --from=ghcr.io/runsecure/hkdfguard-overlay:0.9.4 / /
 ```
 
 - **Debian-family images only**, with glibc 2.39 or newer: Ubuntu 24.04+
@@ -1450,14 +1450,14 @@ Sigstore, and signs each with cosign (keyless, as the release workflow;
 the job fails unless the signature then verifies). To verify one:
 
 ```sh
-gh attestation verify oci://ghcr.io/runsecure/hkdfguard-overlay:0.9.5 \
+gh attestation verify oci://ghcr.io/runsecure/hkdfguard-overlay:0.9.4 \
     --repo runsecure/hkdfguard-native-linux \
     --signer-workflow runsecure/hkdfguard-native-linux/.github/workflows/release.yml \
-    --source-ref refs/tags/v0.9.5
+    --source-ref refs/tags/v0.9.4
 # or the cosign signature, with cosign 3.0+:
-cosign verify ghcr.io/runsecure/hkdfguard-overlay:0.9.5 \
+cosign verify ghcr.io/runsecure/hkdfguard-overlay:0.9.4 \
     --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-    --certificate-identity https://github.com/runsecure/hkdfguard-native-linux/.github/workflows/release.yml@refs/tags/v0.9.5
+    --certificate-identity https://github.com/runsecure/hkdfguard-native-linux/.github/workflows/release.yml@refs/tags/v0.9.4
 ```
 
 In a build, verify the image's digest and copy from that digest, not the
@@ -1473,7 +1473,7 @@ lib=/usr/lib/x86_64-linux-gnu/libhkdfguard.so.1
 gh attestation verify "$lib" --bundle "$lib.sigstore.json" \
     --repo runsecure/hkdfguard-native-linux \
     --signer-workflow runsecure/hkdfguard-native-linux/.github/workflows/release.yml \
-    --source-ref refs/tags/v0.9.5
+    --source-ref refs/tags/v0.9.4
 # or, with cosign 2.4+:
 cosign verify-blob-attestation --new-bundle-format --bundle "$lib.sigstore.json" \
     --certificate-oidc-issuer https://token.actions.githubusercontent.com \

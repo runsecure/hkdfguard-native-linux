@@ -225,7 +225,7 @@ format, which also carried version 1) fails instead with
 Read key files with `hkdfguard_open_file`, which reports these problems
 before unwrap is called.
 
-**After upgrading to 0.9.5, every key file is malformed.** 0.9.5 added
+**After upgrading to 0.9.4, every key file is malformed.** 0.9.4 added
 `dek_created_at` to the payload's header, changing its layout without
 changing its version number. A key file or stored payload wrapped by an
 earlier version is the old layout, and fails as

@@ -980,7 +980,7 @@ int hkdfguard_decrypt(
 
 /* ======================================================================
  * Encrypt and decrypt with a wrapped key (spec: docs/specs/aead-sessions-v1.md
- * section 16; ADR-0005). First in 0.9.5.
+ * section 16; ADR-0005). First in 0.9.4.
  *
  * hkdfguard_encrypt_wrapped and hkdfguard_decrypt_wrapped are
  * hkdfguard_encrypt and hkdfguard_decrypt with the key passed as a payload

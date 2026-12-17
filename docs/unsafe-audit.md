@@ -1,6 +1,6 @@
 # Audit of `unsafe` code
 
-**Date:** 2026-12-16 · **Version:** 0.9.5 · **Scope:** every `unsafe` block in `src/` and `src/bin/`
+**Date:** 2026-12-16 · **Version:** 0.9.4 · **Scope:** every `unsafe` block in `src/` and `src/bin/`
 
 First done for 0.9.1 (2026-10-29). Re-reviewed for 0.9.2: the secret ABI
 functions, the ephemeral provider's fork handling, the TPM key directory
@@ -17,10 +17,10 @@ secrets out in a protected mapping, and the thread that runs its key
 operations on a stack of the library's own -- the CLI reads an envelope from descriptor 0 as
 it reads a DEK; and the key directory's lock moved, unchanged, from the
 TPM provider to `src/key_dir.rs`. See "Envelope delivery (0.9.4)".
-Re-reviewed for 0.9.5: wrapped-key sessions (ADR-0005) add three blocks
+Also in 0.9.4: wrapped-key sessions (ADR-0005) add three blocks
 and one `unsafe fn` -- the payload argument's slice, and the wrapped-key
 slab's chunks, abandoned in a forked child as the key-file slab is. See
-"Wrapped-key sessions (0.9.5)".
+"Wrapped-key sessions (0.9.4)".
 
 This records what each kind of `unsafe` code relies on, how that was
 checked, and what the checks could not reach. Re-run it after any change
@@ -43,7 +43,7 @@ comments and its own accommodations.
 ## Method
 
 1. **Inventory.** Every `unsafe` block, `unsafe impl` and `unsafe fn` in
-   the crate. At 0.9.5: 220 blocks (212 at 0.9.4, 188 at 0.9.3, 176 before
+   the crate. At 0.9.4: 220 blocks (212 with envelope delivery alone, 188 at 0.9.3, 176 before
    the December review, 129 at 0.9.2), seven `unsafe fn`s and three
    `unsafe impl`s: two in the 0.9.3 code and one, the fork gate's, in
    0.9.4, all listed below.
@@ -331,7 +331,7 @@ only with live local buffers. After `dlclose` it calls the function
 again only through a fresh `dlopen(RTLD_NOLOAD)` handle, never through
 the old pointer.
 
-### Wrapped-key sessions (0.9.5)
+### Wrapped-key sessions (0.9.4)
 
 `hkdfguard_encrypt_wrapped`, `hkdfguard_decrypt_wrapped` and
 `hkdfguard_wrapped_key_release` (`src/lib.rs`, their bodies in
@@ -362,7 +362,7 @@ child's fresh cache maps chunks of its own.
 `MADV_WIPEONFORK` range (key-file slab and chunks) through a slice of the
 range `/proc/self/smaps` gave for it, before `_exit`.
 
-### Re-wrapping (0.9.5)
+### Re-wrapping (0.9.4)
 
 **`hkdfguard_rewrap_dek`** (`src/lib.rs`, `rewrap_impl`) adds three
 blocks to the C ABI entry points' kind:

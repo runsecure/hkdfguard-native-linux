@@ -337,7 +337,7 @@ provider.
 - All three libraries move to version **0.9.3** together. The Windows `VERSIONINFO` and
   the Mac `DYLIB_CURRENT_VERSION` let .NET's loaders require 0.9.3 before binding the
   new symbols.
-- The wrapped-key functions come later, in 0.9.5 (§16.2.6).
+- The wrapped-key functions come later, in 0.9.4 (§16.2.6).
 
 ### 4.6 Algorithm availability by platform
 
@@ -1516,9 +1516,9 @@ sessions.
 
 #### 16.2.6 Exports and versions
 
-- The three functions are added to Linux `debian/libhkdfguard1.symbols` as `@Base 0.9.5`,
+- The three functions are added to Linux `debian/libhkdfguard1.symbols` as `@Base 0.9.4`,
   to the Windows export list, and to the Mac dylib's exported symbols.
-- They first ship in **0.9.5** on all three platforms. A binding requires 0.9.5, or probes
+- They first ship in **0.9.4** on all three platforms. A binding requires 0.9.4, or probes
   `hkdfguard_encrypt_wrapped` (for .NET on Linux, with `NativeLibrary.TryGetExport`),
   before binding them.
 
@@ -1798,7 +1798,7 @@ For the bindings (§13), recorded so nothing in the native work blocks them:
 - their docs say that a payload kept only in memory makes the data ephemeral, and that a
   payload stored anywhere makes it recoverable for as long as the KEK exists;
 - `ENCRYPTION_LIMIT_REACHED` means "generate a new payload";
-- require library 0.9.5 (§16.2.6).
+- require library 0.9.4 (§16.2.6).
 
 ### 16.14 The CLI
 
@@ -2002,7 +2002,7 @@ same DEK. Re-wrapping under the KEK that already wraps the payload is allowed, a
 pointless; the docs say re-wrapping is for KEK rotation and provider migration, after
 which `retire_kek` makes the old payloads stop opening.
 
-It is exported as `@Base 0.9.5` with the functions of §16.2.6.
+It is exported as `@Base 0.9.4` with the functions of §16.2.6.
 
 ### 17.6 CLI `rewrap`
 
