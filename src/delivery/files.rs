@@ -175,6 +175,9 @@ pub(crate) enum Replay {
     AlreadyAccepted,
     /// It was created before the floor.
     BeforeTheFloor,
+    /// It was created before the newest envelope accepted: accepting it
+    /// would replace that envelope's DEK with an older one.
+    BeforeANewerOne { newest: u64 },
     /// Accepting it would mean remembering more than
     /// [`MAX_STATE_ENTRIES`] envelopes.
     Full,
@@ -186,10 +189,19 @@ pub(crate) enum Replay {
 /// (`None`: nothing). `Ok` is the state to record once the key file is
 /// written.
 ///
-/// An envelope passes when it was not created before the floor and is not
-/// one the state remembers. Accepting it raises the floor to the earlier
-/// of its `created_at` and `now`, if that is later, and forgets the
-/// envelopes the new floor refuses by itself.
+/// An envelope passes when it is not one the state remembers, was not
+/// created before the floor, and was not created before the newest
+/// envelope accepted (equal times pass). Accepting it raises the floor to
+/// the earlier of its `created_at` and `now`, if that is later, and
+/// forgets the envelopes the new floor refuses by itself.
+///
+/// The floor stops at `now` so that an envelope sealed by a clock running
+/// ahead doesn't raise it into the future; the newest-envelope rule still
+/// keeps an older envelope from replacing that one's DEK. The newest
+/// accepted envelope is always remembered until the floor passes it: the
+/// floor never rises above the `created_at` of an envelope accepted. The
+/// cost: after a fast-dated envelope, correctly dated ones are refused
+/// until the host's clock reaches its time, at most the skew allowed.
 pub(crate) fn accept(
     state: Option<&ReplayState>,
     created_at: u64,
@@ -204,6 +216,9 @@ pub(crate) fn accept(
             }
             if created_at < state.floor {
                 return Err(Replay::BeforeTheFloor);
+            }
+            if let Some(newest) = state.entries.iter().map(|(t, _)| *t).max().filter(|&newest| created_at < newest) {
+                return Err(Replay::BeforeANewerOne { newest });
             }
             (state.floor, state.entries.clone())
         }
@@ -295,11 +310,13 @@ mod tests {
         // Sealed by a clock 300 seconds fast, accepted now.
         let fast = accept(None, 1_300, &id(1), now).unwrap();
         assert_eq!(fast, ReplayState { floor: 1_000, entries: vec![(1_300, id(1))] });
-        // An envelope sealed now by a correct clock is not shut out...
-        let honest = accept(Some(&fast), 1_000, &id(2), now).unwrap();
-        // ...nor one sealed a little later and delivered then.
-        let later = accept(Some(&honest), 1_010, &id(3), 1_012).unwrap();
-        assert_eq!(later, ReplayState { floor: 1_010, entries: vec![(1_300, id(1)), (1_010, id(3))] });
+        // An envelope sealed now by a correct clock is refused until the
+        // clock reaches the fast one's time (F8, D5): it is older than an
+        // envelope accepted, and could replace that one's DEK.
+        assert_eq!(accept(Some(&fast), 1_000, &id(2), now), Err(Replay::BeforeANewerOne { newest: 1_300 }));
+        // From then on, envelopes are accepted again.
+        let later = accept(Some(&fast), 1_300, &id(3), 1_300).unwrap();
+        assert_eq!(later, ReplayState { floor: 1_300, entries: vec![(1_300, id(1)), (1_300, id(3))] });
         // The fast one is remembered for as long as the floor does not
         // refuse it by itself: never accepted twice, at any time.
         for at in [1_000, 1_299, 1_300, 1_301, 9_999] {
@@ -312,6 +329,35 @@ mod tests {
         // Anything sealed before the acceptance of the fast one stays shut
         // out: no rollback to an envelope older than one accepted.
         assert_eq!(accept(Some(&fast), 999, &id(5), now), Err(Replay::BeforeTheFloor));
+    }
+
+    // F8 of the December 2026 review (D5): no envelope dated before one
+    // already accepted, even one the floor, held back at `now`, lets through.
+    #[test]
+    fn an_envelope_older_than_one_accepted_is_refused_even_above_the_floor() {
+        let now = 1_000;
+        // B, sealed by a clock 300 seconds fast, accepted now: the floor stops at now.
+        let b = accept(None, 1_300, &id(1), now).unwrap();
+        assert_eq!(b.floor, 1_000);
+        // A, never delivered, dated between the floor and B: it would replace B's DEK.
+        assert_eq!(accept(Some(&b), 1_200, &id(2), now), Err(Replay::BeforeANewerOne { newest: 1_300 }));
+        assert_eq!(accept(Some(&b), 1_299, &id(2), 1_250), Err(Replay::BeforeANewerOne { newest: 1_300 }));
+        // Dated with B, or after it: accepted.
+        assert!(accept(Some(&b), 1_300, &id(3), now).is_ok(), "equal times are accepted");
+        assert!(accept(Some(&b), 1_301, &id(3), now).is_ok());
+    }
+
+    #[test]
+    fn a_correctly_dated_envelope_is_refused_until_the_clock_passes_a_fast_one() {
+        let b = accept(None, 1_300, &id(1), 1_000).unwrap();
+        // Sealed and delivered at once by a correct clock, before 1,300: refused.
+        for at in [1_000, 1_150, 1_299] {
+            assert_eq!(accept(Some(&b), at, &id(2), at), Err(Replay::BeforeANewerOne { newest: 1_300 }), "at {at}");
+        }
+        // From 1,300 on: accepted.
+        let after = accept(Some(&b), 1_300, &id(2), 1_300).unwrap();
+        assert_eq!(after.floor, 1_300);
+        assert!(accept(Some(&after), 1_301, &id(3), 1_301).is_ok());
     }
 
     #[test]

@@ -313,10 +313,15 @@ the library's own threads run its code, so `libhkdfguard.so` is linked with
 **Encryption budget.** Both algorithms use random 96-bit nonces, so a key
 may encrypt at most 2^31 values per process (event 1011 at 2^28, then
 `HKDFGUARD_ERR_ENCRYPTION_LIMIT_REACHED` and event 2010). The count is per
-key and algorithm, shared by every session with that DEK and kept across
-idle evictions; decryption never uses it. It is not counted across
-processes or hosts: rotate the DEK well before the total gets near the
-limit.
+key and algorithm, and shared by every session with that DEK. It starts at
+the key's first encryption, so decryption never uses it. Once it reaches
+2^16, it is kept for the life of the process, across idle evictions and
+releases. Below that it ends with the key's last session, so that a process
+using one key per object doesn't accumulate a count for every key it has
+seen. Each time that happens, fewer than 2^16 encryptions go uncounted.
+Losing 2^31 that way would take more than 2^15 sessions for one key, each
+ended just under 2^16. The count is not kept across processes or hosts:
+rotate the DEK well before the total gets near the limit.
 
 ### Encrypt and decrypt with a wrapped key
 
@@ -423,20 +428,62 @@ While either is set, a payload dated more than 300 seconds ahead is refused
 as expired. Refusals are audited as event 2014. Secret payloads are never
 limited.
 
+**What the limits bind, and what they don't.** They bind payloads: a key
+file or wrapped key past its limit can't be used through the library, so
+an application that keeps its DEKs wrapped, as it should, is held to them.
+They don't bind a process holding the plaintext DEK. Any process that may
+unwrap under the service's KEK can call `hkdfguard_unwrap_dek` (before
+`max_age_seconds`, or at any age under `encrypt_max_age_seconds` alone)
+and hand the DEK to `hkdfguard_wrap_dek`, which stamps a new
+`dek_created_at` as every first wrap does. So the limits are a rotation
+schedule that cooperating applications follow, not a control against the
+application the KEK serves.
+
 **Rotating or moving a KEK.** `hkdfguard_rewrap_dek`, and the CLI's
 `hkdfguard rewrap` for a key file, unwrap a payload and wrap the same DEK
 under the KEK the service resolves to now, without the DEK leaving the
-library and keeping its `dek_created_at`. To rotate a KEK, or move a
-service to another provider: provision the new KEK, re-wrap every key file
-and stored payload, then [retire](#retiring-a-kek) the old KEK. Event 1016
-records each re-wrap with both fingerprints.
+library and keeping its `dek_created_at`. Event 1016 records each re-wrap
+with both fingerprints.
+
+A service has one KEK per provider, and the TPM and PKCS#11 providers hold
+one KEK per service, so a KEK is not rotated in place. What can be done is
+moving a service to a new KEK on another provider:
+
+1. Provision the new KEK on that provider. `provision` leaves a service
+   whose KEK already exists where it is, so run it once under a policy that
+   requires the new provider (`[selection] mode = "require"`,
+   `provider = "<new>"`). Record the fingerprint it prints.
+2. Put the new provider first in `preferred_order`, and set
+   `selection.allow_unwrap_from_lower_provider = true` so that payloads
+   under the old KEK can still be unwrapped. The setting is for this
+   migration only. It lets through any payload under the old provider,
+   including one made by someone who holds only that provider's key. The
+   first payload it lets through logs a warning.
+3. Re-wrap every key file, naming the new KEK, and every payload stored
+   elsewhere with `hkdfguard_rewrap_dek`. With `--fingerprint`, a file
+   already moved is reported unchanged and the command can be run again;
+   without it, a file already under the current KEK is an error, which is
+   what a new KEK that was never created looks like.
+4. Review the 1016 events: each re-wrap that moved a payload between
+   providers is logged as a warning, with `old_provider` and `provider`.
+   Every one should be a payload you meant to move.
+5. Turn `allow_unwrap_from_lower_provider` off again.
 
 ```sh
-sudo hkdfguard rewrap -kf /var/lib/orders/key.bin -sn com.company.orders
+sudo hkdfguard rewrap -kf /var/lib/orders/key.bin -sn com.company.orders -fp <new fingerprint>
+# re-wrapped /var/lib/orders/key.bin (service "com.company.orders"): old KEK 5d0e..., new KEK 3f1c..., ...
 ```
 
+The two fingerprints `rewrap` prints must differ. Deleting a KEK makes
+every payload still under it unrecoverable, and [`retire`](#retiring-a-kek)
+deletes only the KEK the service resolves to now: the one the files were
+just moved to. It cannot reach the old KEK on the provider the service left;
+removing that takes the provider's own tools, once every payload under it
+has been re-wrapped.
+
 **Re-wrapping is not DEK rotation.** The DEK is the same: values encrypted
-before still decrypt, the encryption budget carries on, and the age limits
+before still decrypt, the encryption budget carries on (once it has
+counted 2^16; see "Encryption budget"), and the age limits
 still count from the DEK's first wrap. To rotate the DEK, wrap a new one
 and encrypt with it.
 
@@ -485,6 +532,9 @@ HKDFGuard can't place or wipe. These are all of them:
 |---|---|---|---|---|
 | TPM | tss-esapi `Digest` | the `TPM2_HMAC` output (the wrapping key) | until it is copied into staging, within the call | Yes: tss-esapi 7's `Digest` is a zeroizing buffer, dropped at once |
 | TPM | tss-esapi and libtss2 (tpm2-tss) | the same output in the response buffer and the unmarshalled `TPM2B_DIGEST` | until the allocator reuses the memory | No. Session parameter encryption keeps it off the bus; process memory is the libraries' |
+| TPM | tss-esapi `Auth` | the key's authValue, read from its authValue file | the call | Yes: read into a zeroizing buffer, and `Auth` is one too |
+| TPM | tss-esapi | the authValue converted to a `TPM2B_AUTH`, passed by value to `Esys_TR_SetAuth` | the call | No: a plain C struct in tss-esapi's frames |
+| TPM | libtss2 ESAPI (tpm2-tss) | the authValue stored with the key's object handle, and the session keys and HMACs it computes from it for the authorization session | until the per-call ESAPI context is closed, then until the allocator reuses the memory | Not by HKDFGuard: ESAPI owns that memory and frees it with the context |
 | PKCS#11 | cryptoki | the `C_Sign` output in a heap `Vec` | until it is copied into staging, within the call | Yes: wrapped in a zeroizing buffer as it is returned, and wiped as it drops |
 | PKCS#11 | the PKCS#11 module | whatever the module keeps of the `C_Sign` output | the module's choice | Unknown: the module is opaque |
 | External secret, ephemeral | RustCrypto `hmac` | the HMAC pad blocks derived from the KEK, on the stack | the PRF call | No: `hmac` 0.13 has no zeroize support (the SHA-256 states keyed with them are wiped by `sha2`) |
@@ -509,10 +559,14 @@ call that hands one of them a seed, a shared secret, `K`, a DEK or a
 signing key -- on the host and in `seal-dek` and `signer-key create` alike
 -- runs on a stack of the library's own: a second mapping made for the
 call, excluded from core dumps, wiped on fork, between guard pages, locked
-when `RLIMIT_MEMLOCK` allows (always, where the whole process is locked),
-and wiped and unmapped as soon as the call returns. The caller's stack
-never holds them. If that stack can't be made the call fails with
-`MEMORY_PROTECTION_FAILED`.
+into RAM, and wiped and unmapped as soon as the call returns. The caller's
+stack never holds them. If that stack can't be made the call fails with
+`MEMORY_PROTECTION_FAILED`. It is 2 MiB, so it needs that much of
+`RLIMIT_MEMLOCK`. If it can't be locked, the call fails the same way,
+unless the policy sets `[session] require_locked_memory = false`. In that
+case the stack is used unlocked, with a warning logged once per process,
+and is still wiped when the call returns. With no policy file (`seal-dek`
+and `signer-key create` on a machine that has none), the lock is required.
 
 These are the copies made outside the first mapping:
 
@@ -656,7 +710,10 @@ release build.
 
 The library writes one syslog record per security-relevant event, whatever
 the host does about logging. The records use facility `authpriv` and tag
-`hkdfguard`, sent straight to `/dev/log`. On systemd hosts they land in the
+`hkdfguard`, sent straight to `/dev/log`: as a datagram, or, where
+`/dev/log` is a stream socket (syslog-ng's `unix-stream()` source, some
+container log relays), over a new connection per record, NUL-terminated.
+On systemd hosts they land in the
 journal (`journalctl -t hkdfguard`); elsewhere in `/var/log/secure` or
 `/var/log/auth.log`. These are the Windows build's Event Log events, with the
 same IDs, meanings and severities (1004, 1006 and 1007 aside), so one set of alerts covers both:
@@ -691,7 +748,7 @@ same IDs, meanings and severities (1004, 1006 and 1007 aside), so one set of ale
 | 1015 | info | A DEK was wrapped from an envelope, written once the key file is written and the envelope recorded: `delivery=envelope`, `envelope_id`, `signer` (the signer's fingerprint), `delivery_key_id`, `created_at`, `expires_at`, then `provider`, `kek_fingerprint` and `payload_sha256` as 1002 has them. An envelope delivery writes this and not 1002. |
 | 2012 | warning or error | An envelope was refused: `reason` (the reason code's name) and every public field that parsed: `envelope_service`, `envelope_id`, `signer`, `delivery_key_id`, `created_at`, `expires_at`. Error for `ENVELOPE_SIGNER_UNTRUSTED`, `ENVELOPE_SIGNATURE_INVALID`, `ENVELOPE_REPLAYED` and `ENVELOPE_AUTH_FAILED`; warning for the other reasons. It carries the signer's fingerprint even when that signer is not pinned, so an attempt by an unknown signer is visible. Until the signature has verified, these fields are whatever the sender wrote. |
 | 2013 | warning | `hkdfguard wrap` refused a plaintext DEK because the policy's `require_signed_delivery` covers the service (`SIGNED_DELIVERY_REQUIRED`). The DEK was not read. |
-| 1016 | info | A DEK was re-wrapped under its service's current KEK (`hkdfguard_rewrap_dek`, or `hkdfguard rewrap`): `old_payload_sha256`, `payload_sha256`, `old_kek_fingerprint`, `kek_fingerprint`, `provider`, `dek_created_at` (unchanged), and `key_file` when the CLI re-wrapped one. |
+| 1016 | info; warning on a move | A DEK was re-wrapped under its service's current KEK (`hkdfguard_rewrap_dek`, or `hkdfguard rewrap`): `old_payload_sha256`, `payload_sha256`, `old_kek_fingerprint`, `kek_fingerprint`, `old_provider`, `provider`, `dek_created_at` (unchanged), and `key_file` when the CLI re-wrapped one. Logged as a warning when `old_provider` and `provider` differ: a payload moved between providers, which only `selection.allow_unwrap_from_lower_provider` allows. Check that each was meant to move. |
 | 2014 | warning | A DEK refused, or an open session ended, by a `[payloads]` age limit (docs/configuration.md "DEK age limits"): `result` (`PAYLOAD_EXPIRED` or `KEY_ROTATION_REQUIRED`), `dek_created_at`, `limit=max` or `limit=encrypt`, `future=true` for a payload dated ahead, and the key file or `payload_sha256`. Once per payload and limit per process. |
 
 Each record is `key=value` fields followed by a sentence:
@@ -740,7 +797,8 @@ encrypt and decrypt carry `op=hkdfguard_encrypt` or `op=hkdfguard_decrypt`,
 and the background refresher's `op=session_refresh`; `algorithm` is
 `aesgcm256` or `chachapoly`. Delivery is
 best effort: non-blocking, and a missing `/dev/log` (as in a minimal
-container) never changes or delays a call. A record that could not be sent
+container), a full queue or a stream socket's full backlog never changes or
+delays a call. A record that could not be sent
 is counted: the next record that is delivered ends with
 `audit_dropped=<count>`, and the first failure is logged once through `log`.
 `openlog(3)` is never called, so
@@ -1529,7 +1587,10 @@ held to the same standard as the PKCS#11 PIN and the TPM owner password.
 A file that is present but fails a check is reported as an **error**,
 never as "not provisioned": a misconfigured mount must not silently fall
 through to a weaker provider. `hkdfguard_kek_exists` surfaces it the same
-way.
+way. So is a name that is there but leads to nothing. A Secret volume
+being updated briefly looks like that, as `..data` moves to the new
+version, so the library opens the name again, up to three times, before
+reporting the error.
 
 Every common mechanism meets the mode requirement with one setting:
 
@@ -1792,7 +1853,7 @@ its reason code and one audit record, and nothing is written:
 | 4 | The SHA-256 of the signer's public key is pinned for this service, in the policy as it reads now | `ENVELOPE_SIGNER_UNTRUSTED` |
 | 5 | The ML-DSA-87 signature verifies | `ENVELOPE_SIGNATURE_INVALID` |
 | 6 | It is not from the future (beyond `clock_skew_seconds`), has not expired, and its lifetime is at most `max_envelope_lifetime_seconds` | `ENVELOPE_EXPIRED` |
-| 7 | It has not been accepted before, and is not older than the last envelope accepted for the service | `ENVELOPE_REPLAYED` |
+| 7 | It has not been accepted before, and is not older than the newest envelope accepted for the service | `ENVELOPE_REPLAYED` |
 | 8 | Only now: unwrap the delivery key's seed under the service's KEK, decapsulate, derive the envelope key, decrypt the DEK | `ENVELOPE_AUTH_FAILED`, or the unwrap's own code |
 | 9 | Wrap the DEK under the service's KEK, with the existing wrap code | the wrap's own code |
 | 10 | Write the key file, as `wrap` always does | the write's own error |
@@ -1974,7 +2035,12 @@ Once the KEK is retired, `retire` also removes the service's envelope
 delivery files (`<service>.dk`, `<service>.dk-prev` and
 `state/<service>.state` in the delivery directory): the delivery keys were
 sealed under that KEK and can never be opened again. A file that can't be
-removed is reported in the log, and does not undo the retirement.
+removed is reported in the log, and does not undo the retirement. The
+state file is removed only under the service's delivery lock, which
+`retire` does not wait for: while a delivery to the service holds it, the
+state file is left and reported, for you to delete once that delivery
+has finished. The lock file itself (`state/<service>.lock`) is never
+removed.
 
 `retire` exists only in the CLI. It is not part of the C API, so no
 application linking the library can delete a KEK. Under the production
@@ -2226,7 +2292,8 @@ on) rather than its default.
   every call and dropped after it; there are no standing TPM or PKCS#11
   sessions, no memoized provider selection, and the policy file is re-read
   from disk each time. The only per-process state is a handful of facts
-  about the *hardware* (the TPM conformance verdict)
+  about the *hardware* (each TPM's conformance verdict, and whether it
+  refused AES-256 session encryption, both kept per TCTI)
   that cannot change underneath a
   running process, and the PKCS#11 module's library handle: `C_Initialize`
   and `C_Finalize` act on the whole process, and finalizing while another
@@ -2347,6 +2414,11 @@ on) rather than its default.
   life of the process; each call's copy still zeroizes on drop
   (`Zeroizing<[u8; 32]>`), and the keys themselves sit in locked,
   dump-excluded pages, but by definition can't be stack-only across calls.
+- **DEK age limits bind payloads and cooperating callers, not a process
+  holding the DEK.** A process that may unwrap can unwrap a DEK and wrap it
+  again with `hkdfguard_wrap_dek`, which records a new creation time (see
+  "DEK age and re-wrapping"). The limits make applications rotate; they
+  don't stop the application itself keeping a DEK.
 - **Logging** comes in two kinds. The audit trail (see "Audit trail") is
   syslog `authpriv` records, written whatever the host does. Diagnostics go
   through the `log` crate: provider selection, provider initialization,

@@ -251,10 +251,23 @@ pub(crate) const MIN_DELIVERY_SEED_WRAPPED_LEN: usize = FIXED_WRAPPED_LEN - DEK_
 pub(crate) const MAX_DELIVERY_SEED_WRAPPED_LEN: usize = MIN_DELIVERY_SEED_WRAPPED_LEN + MAX_KEY_ID_LEN;
 
 /// Wraps a delivery key's seed for `service` under its KEK: the protocol
-/// of [`wrap`], under [`DELIVERY_KEY_LABEL`].
+/// of [`wrap`], under [`DELIVERY_KEY_LABEL`]. As [`rewrap_seal`] does for
+/// a DEK, the seed is encrypted where it lies, in the caller's protected
+/// memory, and the PRF writes into `prf_out`, also the caller's: no copy
+/// of either is made on this crate's stack. On return `seed` holds
+/// ciphertext or (on failure) zeroes, and `prf_out` is wiped.
 #[cfg(feature = "delivery")]
-pub(crate) fn wrap_delivery_seed(service: &str, seed: &[u8; DELIVERY_SEED_LEN]) -> Result<Vec<u8>> {
-    seal(DELIVERY_KEY_LABEL, service, seed, crate::wall_clock::first_wrap_time()?)
+pub(crate) fn wrap_delivery_seed(
+    service: &str,
+    seed: &mut [u8; DELIVERY_SEED_LEN],
+    prf_out: &mut [[u8; 32]; 2],
+) -> Result<Vec<u8>> {
+    let result = crate::wall_clock::first_wrap_time().and_then(|now| seal_in_place(DELIVERY_KEY_LABEL, service, &mut seed[..], prf_out, now));
+    prf_out.zeroize();
+    if result.is_err() {
+        seed.zeroize();
+    }
+    result
 }
 
 /// Reverses [`wrap_delivery_seed`] into the caller's buffers, as
@@ -1523,7 +1536,7 @@ mod tests {
 
             #[cfg(feature = "delivery")]
             {
-                let seed = wrap_delivery_seed("com.company.orders", &[0x47u8; DELIVERY_SEED_LEN]).unwrap();
+                let seed = wrap_delivery_seed("com.company.orders", &mut [0x47u8; DELIVERY_SEED_LEN], &mut [[0; 32]; 2]).unwrap();
                 assert_eq!(stamped(&seed), t, "wrap_delivery_seed");
             }
         });
@@ -1543,7 +1556,7 @@ mod tests {
             assert!(matches!(err, Error::ClockNotSet), "wrap_secret: {err:?}");
             #[cfg(feature = "delivery")]
             {
-                let err = wrap_delivery_seed("com.company.orders", &[0x49u8; DELIVERY_SEED_LEN]).unwrap_err();
+                let err = wrap_delivery_seed("com.company.orders", &mut [0x49u8; DELIVERY_SEED_LEN], &mut [[0; 32]; 2]).unwrap_err();
                 assert!(matches!(err, Error::ClockNotSet), "wrap_delivery_seed: {err:?}");
             }
         });

@@ -49,7 +49,9 @@ lost its `tss` and `hkdfguard` group memberships. The library treats the
 TPM as not that service's and moves on, since failing would break every
 non-TPM service on a host that has a TPM. If the service also has a key in
 a later provider, or the policy allows `ephemeral`, new DEKs are then
-wrapped there, with event 1006 as the only sign.
+wrapped there. The signs are event 1006 and, when it was the key directory
+that couldn't be read, a warning naming the directory (logged once per
+process); 1006's `passed_over` then gives that reason for the TPM too.
 
 To rule that out for a TPM-backed service, pin it in `[tpm.pinned_names]`
 (see [Pin each service's key](#tpm-20), step 4). A service pinned to the
@@ -122,9 +124,11 @@ policy, so a service kept in either needs its pin before it works (see
   serving it reports, and `fusermount` lets any user serve one. The
   library reads who serves the mount (`user_id=` in
   `/proc/self/mountinfo`) and requires root; virtiofs, which only root can
-  mount, passes. This applies to every file the library reads. For key
-  files under the developer security model, a mount served by the
-  process's own user passes too.
+  mount, passes. This applies to every file the library reads, and to
+  every directory deciding what its path names, since such a directory's
+  owner and mode are the server's to report as well. For key files under
+  the developer security model, a mount served by the process's own user
+  passes too.
 - A file that is missing, wrongly owned, too broadly writable, unreadable
   or malformed makes every operation fail, rather than falling back to the
   defaults. Deleting or breaking the policy can never switch it off.
@@ -146,6 +150,19 @@ of being ignored.
 
 **Changes take effect immediately.** The library re-reads the policy on every
 call, so there is nothing to restart.
+
+**Replace the file; don't edit it in place.** A running service can read
+the policy while it is half-written. Write the new version beside the old
+one and rename it over it, so every read sees one or the other whole:
+
+```sh
+sudo install -m 0644 -o root -g root policy.toml /etc/hkdfguard/policy.toml.new
+sudo mv /etc/hkdfguard/policy.toml.new /etc/hkdfguard/policy.toml
+```
+
+The library notices a file that changes while it is being read, and reads
+it again. A file that changes during each of three reads fails the call as
+an invalid policy (`-9`).
 
 ## Setting up each provider
 
@@ -381,7 +398,8 @@ token_label = "hkdfguard-prod"                   # and/or token_serial
   present.
 - **A rejected PIN stops further logins** from that process until the PIN
   file changes, so one process can't run the token's retry counter down to
-  a lockout. That is per process: each worker of a prefork server, and each
+  a lockout. Only the file's current PIN is ever tried: a call that read
+  the file just before it was replaced reads it again before it logs in. That is per process: each worker of a prefork server, and each
   start of a service in a restart loop, spends one attempt of its own on a
   stale PIN file, and a token that allows three is locked by three of them.
   Set `pin_state_dir` to close that:
@@ -430,7 +448,8 @@ encrypt, decrypt, wrap or unwrap), and neither modifiable nor copyable, so
 none of that can be relaxed later. Only private objects are ever looked up,
 so nothing someone creates on the token without the PIN is ever used. A key
 found under a service's label is used only if it still has all of these
-protections, and also `CKA_ALWAYS_SENSITIVE`, `CKA_NEVER_EXTRACTABLE` and
+protections (the uses other than signing are checked wherever the token
+reports them), and also `CKA_ALWAYS_SENSITIVE`, `CKA_NEVER_EXTRACTABLE` and
 `CKA_LOCAL`, which a token sets only on a key it generated itself: an
 imported key, whose value someone may know, or one derived from another
 key, is refused. Only secret keys are looked up, so an
@@ -803,6 +822,17 @@ Under **production**:
   over-broad -- `root`, `users`, `nogroup`, `nobody`, `wheel`, `sudo`,
   `adm`, `staff`, or gid 0 or 65534 -- fails every key-file read with
   `HKDFGUARD_ERR_LINUX_GROUP_INVALID` (-80), which refines -9.
+- **Deployers count only while the account databases are root's.**
+  Membership comes from `/etc/passwd` and `/etc/group`, and
+  `/etc/nsswitch.conf` decides where else it is looked up; whoever can
+  write them can make themselves a deployer. So each, and `/etc` and `/`,
+  must pass the policy file's rule: owned by root and writable by nobody
+  else, with no ACL entry granting write. If one doesn't (a container image
+  that makes `/etc/passwd` group-writable so an arbitrary uid can add
+  itself, say), nobody is a deployer: only root's key files are trusted,
+  and the library logs one warning naming the file. A directory service
+  `nsswitch.conf` names (LDAP, sssd) is trusted as the administrator's
+  choice: this check says nothing about it.
 - **Whose key files are trusted.** `hkdfguard_open_file` accepts a key
   file only if it, and every directory deciding what its path names, is
   owned by root or a deployer, and writable by nobody else: never by
@@ -952,7 +982,7 @@ interval.
 | `idle_seconds` | 900 | 1–86400 | A session unused this long is wiped; the next call reveals it again (one provider round trip). |
 | `max_sessions` | 8 | 1–64 | Most key files with a session in one process, counted per caller identity: a process that changes its credentials holds one session per identity for each key file. A process normally uses a few. Lowering it ends no open session; new ones are refused (`HKDFGUARD_ERR_SESSION_LIMIT_REACHED`) until enough end. |
 | `max_wrapped_sessions` | 16 | 1–256 | Most wrapped-key sessions in one process (`hkdfguard_encrypt_wrapped` / `hkdfguard_decrypt_wrapped`: a payload the application holds in memory, in place of a key file), counted per caller identity and apart from `max_sessions`, so neither kind takes the other's places. Two payloads of one DEK are two sessions. Lowering it ends no open session; new ones are refused (`HKDFGUARD_ERR_SESSION_LIMIT_REACHED`) until enough end, including by `hkdfguard_wrapped_key_release`. |
-| `require_locked_memory` | true | bool | Refuse to open a session whose keys can't be locked in RAM (`HKDFGUARD_ERR_MEMORY_PROTECTION_FAILED`). `false` opens it unlocked and writes event 1012 once per process. |
+| `require_locked_memory` | true | bool | Refuse to open a session whose keys can't be locked in RAM (`HKDFGUARD_ERR_MEMORY_PROTECTION_FAILED`). `false` opens it unlocked and writes event 1012 once per process. It governs the 2 MiB stack that envelope delivery's key operations run on in the same way: `false` lets them run on an unlocked stack, with a warning logged once. The delivery key's own mapping is always locked. |
 | `use_secretmem` | false | bool | Keep the keys in `memfd_secret(2)` memory, unmapped from the kernel's direct map; refuse to open a session if it isn't available. It prevents hibernation while mapped, and kernels before 6.5 need the `secretmem.enable` boot parameter. |
 
 The keys need 24 KiB of locked memory plus two guard pages, once per
@@ -1035,7 +1065,13 @@ invalid (`HKDFGUARD_ERR_POLICY_INVALID`).
   unwrapped DEK must apply its own encrypt limit.
 - **Policy changes.** These settings are read on every unwrap and every
   session open. They reach an already open session at its next refresh
-  (within `refresh_seconds`), as every `[session]` setting does.
+  attempt (within `refresh_seconds`), as every `[session]` setting does,
+  whether or not the attempt succeeds. An attempt that reads the policy but
+  can't reach the provider still applies the new limits, and ends a
+  session whose DEK is past the new `max_age_seconds`. This matters most
+  for a fail-open session (`max_refresh_failures = 0`), which is never
+  suspended however long its provider is down. Only an attempt that can't
+  read the policy keeps the old limits.
 - **Audit.** Each refusal, and each session ended by a limit, writes event
   2014 (warning) with the payload's `dek_created_at` and the limit
   (`limit=encrypt` or `limit=max`, with `future=true` for a future-dated
@@ -1213,7 +1249,10 @@ being delivered again to put a retired DEK back. Three consequences:
   Someone who is neither root nor a deployer cannot change the file.
 
 `hkdfguard retire`, which deletes a service's KEK, also removes its `.dk`,
-`.dk-prev` and `.state` files.
+`.dk-prev` and `.state` files. It removes the `.state` file only if it can
+take the service's delivery lock at once; while a delivery holds it, the
+file is left and reported, so a deployer can't stall the retirement. The
+`.lock` file stays: a delivery could be holding a lock on it.
 
 ## Policy reference
 
@@ -1232,7 +1271,8 @@ mode = "prefer"          # prefer | require | require-level
 provider = "tpm2"        # with "require": tpm2 | pkcs11 | external-secret | ephemeral
 level = "hardware"       # with "require-level": ephemeral | software | external | hardware
 allow_unwrap_from_lower_provider = false   # true: unwrap payloads wrapped under a provider later in the order than
-                                           # one holding the service's KEK now. Only while those are re-wrapped.
+                                           # one holding the service's KEK now. Only while those are re-wrapped:
+                                           # it logs a warning the first time it lets one through.
 
 [key_requirements]
 minimum_protection = "external"   # exclude providers below this level, whatever the mode (default: no minimum)

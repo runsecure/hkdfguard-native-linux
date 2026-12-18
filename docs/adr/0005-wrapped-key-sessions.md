@@ -3,7 +3,8 @@
 **Status:** Accepted; implemented in 0.9.4
 **Date:** 2026-12-16, revised 2026-12-16 (caller-held wrapped keys replace
 library-owned ephemeral keys; payloads record when their DEK was created;
-re-wrapping)
+re-wrapping), amended 2026-12-18 (budget entries below 2^16, decision 8;
+event 1016, decision 12)
 **Deciders:** HKDFGuard maintainers
 **Amends:** [ADR-0003](0003-native-aead-sessions.md) decisions 1 and 2;
 the wrapped-payload format (version 1, changed in place, decision 11)
@@ -133,9 +134,13 @@ gives them that, and is a smaller change to the library.
    actually holds.
 
 8. **The encryption budget is ADR-0003's.** Budgets are counted per DEK
-   and algorithm in the process-wide registry, so a payload's count
-   survives eviction, release and reopening, and is shared with any other
-   session holding the same DEK. At the limit, encrypt returns
+   and algorithm in the process-wide registry, and shared with any other
+   session holding the same DEK. A payload's count survives eviction,
+   release and reopening only once it has reached 2^16: below that, an
+   entry no other session holds is dropped when its session ends, so a
+   process using one wrapped key per object doesn't grow the registry for
+   its whole life (amended 2026-12, `aead-sessions-v1.md` §8, which bounds
+   what can go uncounted). At the limit, encrypt returns
    `HKDFGUARD_ERR_ENCRYPTION_LIMIT_REACHED`; the remedy, a new key, is what
    the application's rotation already does.
 
@@ -194,7 +199,12 @@ gives them that, and is a smaller change to the library.
       the payload was made, and a caller who can use the KEK outside the
       library (for example, one who can read an external-secret file) can
       forge a payload with any time. It is an authenticated claim from the
-      host, not a trusted timestamp, and the docs say so.
+      host, not a trusted timestamp, and the docs say so. Nor does it bind
+      a caller holding the plaintext DEK: one that may unwrap can unwrap
+      the DEK and pass it to `hkdfguard_wrap_dek`, a first wrap, which
+      stamps "now" (above). The limits below therefore bind stored payloads
+      and cooperating callers, not a process that holds the DEK (amended
+      2026-12).
     - **The age limits below measure `dek_created_at`,** so only a new DEK
       resets them. Re-wrapping a DEK under a new KEK leaves its age as it
       was.
@@ -278,14 +288,18 @@ gives them that, and is a smaller change to the library.
       replaces the file atomically with the same ownership, mode and
       directory rules `wrap` applies. Open key-file sessions see the new
       bytes at their next refresh and reopen to the same DEK; the
-      encryption budget, counted per DEK, carries on.
+      encryption budget, counted per DEK, carries on once it has reached
+      2^16 (decision 8).
     - **For in-memory payloads** the application calls the function
       itself, uses the new payload, and releases the old one's session
-      (`hkdfguard_wrapped_key_release`). The two payloads share one budget.
+      (`hkdfguard_wrapped_key_release`). The two payloads share one budget
+      while both sessions are open, and for good once it has reached 2^16.
     - **Audit.** A new event 1016 (info), DEK re-wrapped: `service`,
       `old_payload_sha256`, `payload_sha256`, `old_kek_fingerprint`,
-      `kek_fingerprint`, `provider`, `dek_created_at`, and `key_file` when
-      the CLI did it. Failures are audited as the matching unwrap or wrap
+      `kek_fingerprint`, `old_provider`, `provider`, `dek_created_at`, and
+      `key_file` when the CLI did it, written only once the file is
+      replaced. A re-wrap across providers is a warning (amended 2026-12,
+      `aead-sessions-v1.md` §17.7). Failures are audited as the matching unwrap or wrap
       failure, with `op=hkdfguard_rewrap_dek`.
 
 13. **Linux first, then macOS and Windows, as ADR-0003.** Each platform
@@ -344,7 +358,10 @@ gives them that, and is a smaller change to the library.
 - **Rotation can be enforced by policy** for key files and wrapped keys
   alike: `encrypt_max_age_seconds` makes applications rotate without
   losing data, and `max_age_seconds` retires keys outright. Both rely on
-  the host's clock.
+  the host's clock, and both bind stored payloads and the applications
+  that follow them: a process that may unwrap can wrap the same DEK again
+  as new (decision 11), so the limits schedule rotation rather than
+  prevent an application from keeping a DEK.
 - New behaviour tests (session identity by payload, release, the separate
   limit, refresh and revocation without a file, budget sharing across
   sessions of one DEK) and fuzz targets for the three functions.

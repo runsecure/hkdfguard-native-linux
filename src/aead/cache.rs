@@ -448,7 +448,12 @@ pub(crate) struct Session {
     #[cfg_attr(not(test), allow(dead_code))] // recorded in event 1008; read by tests
     pub memory_protection: u32,
     commit: [u8; 32],
-    budgets: [Arc<Budget>; 2],
+    /// Each algorithm's key's budget-registry index, and the entry, taken
+    /// at the session's first encryption with it: a session that only
+    /// decrypts makes none. Given back when the session is dropped.
+    budget_ids: [[u8; 32]; 2],
+    budgets: [OnceLock<Arc<Budget>>; 2],
+    registry: &'static Budgets,
     pub keys: RwLock<KeyState>,
     pub sched: Mutex<Schedule>,
     last_used: AtomicU64,
@@ -483,8 +488,11 @@ impl Session {
         }
     }
 
+    /// The budget of `algorithm`'s key, taken from the registry at the
+    /// first call (one lock per session and algorithm, not per encryption).
     pub(crate) fn budget(&self, algorithm: Algorithm) -> &Budget {
-        &self.budgets[algorithm.index()]
+        let i = algorithm.index();
+        self.budgets[i].get_or_init(|| self.registry.get(self.budget_ids[i]))
     }
 
     /// A call found the session past its hard expiry: wipe and suspend
@@ -560,6 +568,19 @@ impl Session {
             a.last = Some(now);
             drop(a);
             audit::decrypt_auth_failures(&self.service, self.source.audit(), algorithm.name(), failures);
+        }
+    }
+}
+
+impl Drop for Session {
+    /// The session's last reference is gone: it gives back its budget
+    /// entries, which go too if no other session holds them and they have
+    /// counted little (see [`Budgets::release`]).
+    fn drop(&mut self) {
+        for (id, budget) in self.budget_ids.iter().zip(&mut self.budgets) {
+            if let Some(held) = budget.take() {
+                self.registry.release(id, held);
+            }
         }
     }
 }
@@ -931,10 +952,7 @@ impl Cache {
         // yet shared.
         let (dek, chacha) = unsafe { (&(*slot.region(0)).dek, &(*slot.region(0)).chacha) };
         let commit = keys::commit(header.process_key(), dek);
-        let budgets = [
-            self.budgets.get(keys::budget_id(header.budget_key(), dek)),
-            self.budgets.get(keys::budget_id(header.budget_key(), chacha)),
-        ];
+        let budget_ids = [keys::budget_id(header.budget_key(), dek), keys::budget_id(header.budget_key(), chacha)];
         let memory_protection = slab.protection_bits();
         let refresh_ns = u64::from(settings.refresh_seconds) * NS_PER_SEC;
 
@@ -958,7 +976,9 @@ impl Cache {
             slot,
             memory_protection,
             commit,
-            budgets,
+            budget_ids,
+            budgets: [OnceLock::new(), OnceLock::new()],
+            registry: &self.this().budgets,
             keys: RwLock::new(KeyState {
                 status: Status::Active,
                 active: 0,

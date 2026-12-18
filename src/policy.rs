@@ -1,5 +1,5 @@
 //! Linux administrative key-selection policy: `/etc/hkdfguard/policy.toml`
-//! (overridable with `HKDFGUARD_POLICY_FILE`), giving system administrators
+//! (only test builds read `HKDFGUARD_POLICY_FILE` instead), giving system administrators
 //! control over which KEK providers this crate may use and how the
 //! provider chain is selected -- functionally equivalent to HKDFGuard's
 //! Windows registry-based policy, extended to Linux-specific providers
@@ -1632,36 +1632,103 @@ pub(crate) fn snapshot_for_call() -> SnapshotGuard {
 /// Reads and validates the policy file itself; see [`load`] for what is
 /// refused.
 fn read_from_disk() -> Result<Policy> {
+    use std::os::unix::fs::MetadataExt;
     let path = policy_file_path();
     let fail = |what: String| Err(Error::Policy(format!("hkdfguard policy file {}: {what}", path.display())));
 
     if let Err(e) = crate::secure_file::check_location(&path, crate::secure_file::config_owner()) {
         return fail(format!("refusing to trust its location ({e})"));
     }
-    let mut file = match crate::secure_file::open_checked(&path, &POLICY_FILE_REQUIREMENTS) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return fail(
-                "does not exist, and a policy file is required: nothing is wrapped, unwrapped or provisioned without one \
-                 (the built-in defaults are spelled `[selection]` / `mode = \"prefer\"`)"
-                    .to_string(),
-            )
+    // A file caught while someone writes it reads as a prefix of what it
+    // will be, and a prefix of a policy is often a valid policy without
+    // the pins and limits further down. So the contents count only if the
+    // file held still while they were read: the same file, size and
+    // times before and after, and every byte of it read. Otherwise it is
+    // read again, up to POLICY_READ_ATTEMPTS times. That narrows the
+    // window, but can't close it for a writer that pauses between writes;
+    // the policy file is meant to be replaced atomically (written beside
+    // it and renamed over it), which this never sees half done.
+    const POLICY_READ_ATTEMPTS: usize = 3;
+    let state = |m: &std::fs::Metadata| (m.dev(), m.ino(), m.size(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec());
+    for _ in 0..POLICY_READ_ATTEMPTS {
+        let mut file = match crate::secure_file::open_checked(&path, &POLICY_FILE_REQUIREMENTS) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return fail(
+                    "does not exist, and a policy file is required: nothing is wrapped, unwrapped or provisioned without one \
+                     (the built-in defaults are spelled `[selection]` / `mode = \"prefer\"`)"
+                        .to_string(),
+                )
+            }
+            Err(e) => return fail(format!("refusing to use it ({e})")),
+        };
+        let before = match file.metadata() {
+            Ok(m) => state(&m),
+            Err(e) => return fail(format!("could not be examined ({e})")),
+        };
+        let contents = match crate::secure_file::SecretBuffer::read_from(&mut file, MAX_POLICY_FILE_LEN) {
+            Ok(c) => c,
+            Err(e) => return fail(format!("could not be read ({e})")),
+        };
+        #[cfg(test)]
+        read_seam::after_read(&path);
+        let after = match file.metadata() {
+            Ok(m) => state(&m),
+            Err(e) => return fail(format!("could not be examined ({e})")),
+        };
+        if before != after || contents.as_slice().len() as u64 != after.2 {
+            continue;
         }
-        Err(e) => return fail(format!("refusing to use it ({e})")),
-    };
-    let contents = match crate::secure_file::SecretBuffer::read_from(&mut file, MAX_POLICY_FILE_LEN) {
-        Ok(c) => c,
-        Err(e) => return fail(format!("could not be read ({e})")),
-    };
-    let text = match std::str::from_utf8(contents.as_slice()) {
-        Ok(t) => t,
-        Err(_) => return fail("is not valid UTF-8".to_string()),
-    };
+        let text = match std::str::from_utf8(contents.as_slice()) {
+            Ok(t) => t,
+            Err(_) => return fail("is not valid UTF-8".to_string()),
+        };
+        return Policy::from_toml_str(text).map_err(|e| match e {
+            Error::Policy(msg) => Error::Policy(format!("{} ({})", msg, path.display())),
+            other => other,
+        });
+    }
+    fail(format!(
+        "changed while it was read, each of {POLICY_READ_ATTEMPTS} times; replace it atomically (write the new policy to \
+         a file beside it, flush it, and rename it over the old one) rather than editing it in place"
+    ))
+}
 
-    Policy::from_toml_str(text).map_err(|e| match e {
-        Error::Policy(msg) => Error::Policy(format!("{} ({})", msg, path.display())),
-        other => other,
-    })
+/// A point where a test acts as a writer changing the policy file while it
+/// is read. Per thread.
+#[cfg(test)]
+pub(crate) mod read_seam {
+    use std::cell::RefCell;
+    use std::path::Path;
+
+    type Hook = Box<dyn FnMut(&Path)>;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Hook>> = RefCell::new(None);
+    }
+
+    /// Runs `hook` with the policy file's path after every read of it on
+    /// this thread, until [`clear`].
+    pub(crate) fn set(hook: impl FnMut(&Path) + 'static) {
+        HOOK.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(crate) fn clear() {
+        HOOK.with(|h| *h.borrow_mut() = None);
+    }
+
+    pub(super) fn after_read(path: &Path) {
+        let hook = HOOK.with(|h| h.borrow_mut().take());
+        if let Some(mut hook) = hook {
+            hook(path);
+            HOOK.with(|h| {
+                let mut slot = h.borrow_mut();
+                if slot.is_none() {
+                    *slot = Some(hook);
+                }
+            });
+        }
+    }
 }
 
 /// The floor on the wall-clock duration of every `hkdfguard_create_kek` and
@@ -3654,5 +3721,43 @@ mod tests {
             checked += 1;
         }
         assert!(checked >= 18, "only {checked} commented settings found; did the example's format change?");
+    }
+
+    // F4: a policy file caught mid-write -- a prefix of the real one, often
+    // itself a valid policy without the pins or limits that come later --
+    // is read again once the writer has finished.
+    #[test]
+    #[serial_test::serial]
+    fn a_policy_file_that_changes_while_it_is_read_is_read_again() {
+        use std::io::Write;
+        let _prefix = TestPolicy::exact("[selection]\nmode = \"prefer\"\n");
+        let mut finished = false;
+        read_seam::set(move |path| {
+            if !std::mem::replace(&mut finished, true) {
+                let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+                file.write_all(b"[startup_behavior]\nsetup_min_delay_ms = 7\n").unwrap();
+            }
+        });
+        let policy = read_from_disk();
+        read_seam::clear();
+        assert_eq!(policy.map(|p| p.setup_min_delay()).map_err(|e| e.to_string()), Ok(Duration::from_millis(7)));
+    }
+
+    // F4: a file that never holds still is refused, not used.
+    #[test]
+    #[serial_test::serial]
+    fn a_policy_file_that_changes_on_every_read_is_invalid() {
+        use std::io::Write;
+        let _policy = TestPolicy::exact("[selection]\nmode = \"prefer\"\n");
+        read_seam::set(|path| {
+            let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+            file.write_all(b"# still being written\n").unwrap();
+        });
+        let policy = read_from_disk();
+        read_seam::clear();
+        match policy {
+            Err(Error::Policy(msg)) => assert!(msg.contains("changed while it was read"), "{msg}"),
+            other => panic!("expected POLICY_INVALID, got {:?}", other.map(|_| ())),
+        }
     }
 }

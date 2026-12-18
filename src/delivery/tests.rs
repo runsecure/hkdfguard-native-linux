@@ -40,6 +40,12 @@ fn arr<const N: usize>(value: &Value) -> [u8; N] {
 fn vector_dek() -> [u8; 32] {
     arr(&vectors()["dek"])
 }
+/// `seed` sealed under `service`'s KEK, from a copy (the library seals the
+/// seed in place).
+fn wrap_seed(service: &str, seed: &[u8; 64]) -> Vec<u8> {
+    crypto::wrap_delivery_seed(service, &mut seed.clone(), &mut [[0; 32]; 2]).unwrap()
+}
+
 fn vector_delivery_seed() -> [u8; 64] {
     arr(&vectors()["delivery_key"]["seed"])
 }
@@ -115,7 +121,7 @@ impl Host {
         let file = DeliveryKeyFile {
             created_at: 1_797_000_000,
             ek: Box::new(seal::delivery_ek_from_seed(seed)),
-            wrapped_seed: crypto::wrap_delivery_seed(service, seed).unwrap(),
+            wrapped_seed: wrap_seed(service, seed),
         };
         self.write_private(&format!("{service}.{suffix}"), &file.to_bytes());
         file.id()
@@ -768,7 +774,7 @@ fn create_is_idempotent_and_needs_a_kek() {
     // The file: 0400 here (0440 with the directory's group, as root), and the lock beside it.
     let meta = std::fs::metadata(host.path(&format!("{service}.dk"))).unwrap();
     assert_eq!(meta.permissions().mode() & 0o7737, 0o400);
-    assert_eq!(meta.len() as usize, 1584 + crypto::wrap_delivery_seed(service, &[0; 64]).unwrap().len());
+    assert_eq!(meta.len() as usize, 1584 + wrap_seed(service, &[0; 64]).len());
     // The key-management lock is its owner's alone: nobody who merely
     // delivers envelopes can open it, and so hold it.
     assert_eq!(std::fs::metadata(host.path(".lock")).unwrap().permissions().mode() & 0o7777, 0o600);
@@ -812,7 +818,7 @@ fn a_sealed_seed_is_not_a_dek_or_a_secret_and_a_wrapped_dek_is_not_a_seed() {
     let service = "com.company.dklabel";
     let _host = fresh_host(service);
     let seed = [0x5a; 64];
-    let wrapped_seed = crypto::wrap_delivery_seed(service, &seed).unwrap();
+    let wrapped_seed = wrap_seed(service, &seed);
     assert!(crypto::is_wrapped_delivery_seed(&wrapped_seed));
     // It opens as a seed...
     let (mut prf, mut out) = ([[0u8; 32]; 2], [0u8; 64]);
@@ -841,7 +847,7 @@ fn a_key_file_whose_seed_does_not_match_its_encapsulation_key_decapsulates_nothi
     let file = DeliveryKeyFile {
         created_at: 1,
         ek: vector_ek(),
-        wrapped_seed: crypto::wrap_delivery_seed(service, &[0x33; 64]).unwrap(),
+        wrapped_seed: wrap_seed(service, &[0x33; 64]),
     };
     host.write_private(&format!("{service}.dk"), &file.to_bytes());
     let e = refused(service, &Sealed::new(service, 1).bytes());
@@ -1029,6 +1035,34 @@ fn a_missing_delivery_directory_says_how_to_create_it() {
     assert!(e.message.contains("does not exist") && e.message.contains("install -d -m 0750"), "{}", e.message);
 }
 
+// F12 of the December 2026 review, for the delivery directory.
+#[test]
+#[serial]
+fn a_delivery_directory_reached_through_a_link_others_could_retarget_is_refused() {
+    let service = "com.company.dklinked";
+    let host = fresh_host(service);
+    let shared = crate::secure_file::private_tempdir();
+    let link = shared.path().join("delivery");
+    std::os::unix::fs::symlink(host.dir.path(), &link).unwrap();
+    let _policy = TestPolicy::write(&Host::policy_text(&link, "", &[]));
+    chmod(shared.path(), 0o777);
+    let e = create_delivery_key(service).map(|_| ());
+    chmod(shared.path(), 0o700);
+    let e = e.expect_err("a link in a directory others can write must be refused");
+    assert_eq!(e.status, status::FILE_UNTRUSTED, "{}", e.message);
+    assert!(e.message.starts_with("delivery directory") && e.message.contains("can't be trusted"), "{}", e.message);
+    assert!(!host.path(&format!("{service}.dk")).exists(), "nothing created");
+    // Nor does retiring the KEK remove anything through it.
+    let _real = TestPolicy::write(&Host::policy_text(host.dir.path(), "", &[]));
+    create_delivery_key(service).unwrap();
+    drop(_real);
+    chmod(shared.path(), 0o777);
+    let problems = host::remove_service_files(service);
+    chmod(shared.path(), 0o700);
+    assert!(problems.len() == 1 && problems[0].contains("can't be trusted"), "{problems:?}");
+    assert!(host.path(&format!("{service}.dk")).exists(), "untouched");
+}
+
 #[test]
 #[serial]
 fn retiring_the_kek_removes_the_service_s_delivery_files_and_no_other_service_s() {
@@ -1046,7 +1080,10 @@ fn retiring_the_kek_removes_the_service_s_delivery_files_and_no_other_service_s(
     assert!(files(service).iter().all(|f| host.path(f).exists()));
 
     assert_eq!(host::remove_service_files(service), Vec::<String>::new());
-    assert!(files(service).iter().all(|f| !host.path(f).exists()));
+    let all = files(service);
+    let (removed, lock) = all.split_at(3);
+    assert!(removed.iter().all(|f| !host.path(f).exists()));
+    assert!(host.path(&lock[0]).exists(), "the delivery lock is never removed (N8)");
     assert!(files(other).iter().all(|f| host.path(f).exists()), "another service's files are left alone");
     // Again, with nothing left: nothing to report.
     assert_eq!(host::remove_service_files(service), Vec::<String>::new());
@@ -1179,6 +1216,29 @@ fn step_8_keeps_every_secret_inside_one_protected_mapping() {
     let unwraps: Vec<_> = records.iter().filter(|r| r.what == "DEK (unwrap output)" && r.len == 64).collect();
     assert_eq!(unwraps.len(), 1);
     assert!(unwraps[0].addr >= mapping.base && unwraps[0].addr + 64 <= mapping.base + mapping.len);
+}
+
+// N3 of the December 2026 review: a new delivery key's seed was copied
+// onto the caller's stack to be sealed under the KEK.
+#[test]
+#[serial]
+fn a_new_delivery_key_s_seed_is_sealed_inside_its_protected_mapping() {
+    let service = "com.company.dkseal";
+    let _host = fresh_host(service);
+    crate::reveal_probe::start();
+    let created = create_delivery_key(service);
+    let records = crate::reveal_probe::stop();
+    assert!(created.unwrap().created);
+    let mapping = test_seams::last_mapping().expect("the seed's mapping");
+    let sealed: Vec<_> = records.iter().filter(|r| r.what == "DEK (wrap input)" && r.len == crypto::DELIVERY_SEED_LEN).collect();
+    assert_eq!(sealed.len(), 1, "{records:?}");
+    assert!(
+        sealed[0].addr >= mapping.base && sealed[0].addr + sealed[0].len <= mapping.base + mapping.len,
+        "the seed was sealed outside its mapping, at {:#x} (mapping {:#x}..{:#x})",
+        sealed[0].addr,
+        mapping.base,
+        mapping.base + mapping.len
+    );
 }
 
 #[test]
@@ -1327,7 +1387,7 @@ fn a_delivery_key_file_round_trips_and_every_other_shape_is_malformed() {
     let file = DeliveryKeyFile {
         created_at: 42,
         ek: vector_ek(),
-        wrapped_seed: crypto::wrap_delivery_seed("com.company.dkfile", &vector_delivery_seed()).unwrap(),
+        wrapped_seed: wrap_seed("com.company.dkfile", &vector_delivery_seed()),
     };
     let bytes = file.to_bytes();
     assert_eq!(bytes.len(), 1584 + file.wrapped_seed.len());
@@ -1377,7 +1437,7 @@ fn the_fuzz_target_s_fixed_host_is_the_vectors_host() {
     assert_eq!(delivery_key_file_parse(b"HKDK"), None);
     let _policy = crate::policy::allow_ephemeral_policy_for_tests();
     provider::create_kek("com.company.fuzzsupport").unwrap();
-    let key_file = DeliveryKeyFile { created_at: 1, ek: vector_ek(), wrapped_seed: crypto::wrap_delivery_seed("com.company.fuzzsupport", &[1; 64]).unwrap() };
+    let key_file = DeliveryKeyFile { created_at: 1, ek: vector_ek(), wrapped_seed: wrap_seed("com.company.fuzzsupport", &[1; 64]) };
     assert_eq!(delivery_key_file_parse(&key_file.to_bytes()), Some(key_file.to_bytes()));
     assert_eq!(envelope_parse(&base).unwrap().service, envelope_host::SERVICE);
     for case in v["invalid"].as_array() {
@@ -1476,6 +1536,38 @@ fn a_delivery_waits_for_the_service_s_lock_and_then_gives_up() {
     assert!(e.message.contains(&format!("the delivery lock of service \"{ORDERS}\"")) && e.message.contains("still held"), "{}", e.message);
     drop(held);
     accept(ORDERS, &Sealed::new(ORDERS, 2).bytes());
+}
+
+// N8 of the December 2026 review: retiring a KEK unlinked the service's
+// delivery lock file while a delivery held the lock. The next delivery
+// then made a new file and took a lock of its own on it: two holders.
+#[test]
+#[serial]
+fn retiring_a_kek_leaves_the_delivery_lock_a_delivery_holds_and_its_state() {
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::io::AsRawFd;
+    let host = Host::with_vector_key(&[ORDERS]);
+    let _now = test_seams::set_now(vector_now());
+    accept(ORDERS, &Sealed::new(ORDERS, 1).bytes());
+    let (lock_path, state_path) = (host.path(&format!("state/{ORDERS}.lock")), host.path(&format!("state/{ORDERS}.state")));
+    let held = std::fs::File::open(&lock_path).unwrap();
+    // SAFETY (test only): a descriptor this test owns, and integer flags.
+    assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+
+    let started = std::time::Instant::now();
+    let problems = host::remove_service_files(ORDERS);
+    assert!(started.elapsed() < std::time::Duration::from_secs(1), "a held lock never stalls retirement: {:?}", started.elapsed());
+    let lock_now = std::fs::metadata(&lock_path).map(|m| m.ino());
+    assert_eq!(lock_now.ok(), Some(held.metadata().unwrap().ino()), "the held lock file is still the one at its name");
+    assert!(state_path.exists(), "the state a delivery may be about to record is left while it holds the lock");
+    assert!(problems.len() == 1 && problems[0].contains(".state") && problems[0].contains("delivery lock"), "{problems:?}");
+    assert!(!host.path(&format!("{ORDERS}.dk")).exists(), "the delivery key goes all the same");
+
+    // Released: the state goes, and the lock file stays.
+    drop(held);
+    assert_eq!(host::remove_service_files(ORDERS), Vec::<String>::new());
+    assert!(!state_path.exists());
+    assert!(lock_path.exists(), "the lock file is never removed");
 }
 
 #[test]

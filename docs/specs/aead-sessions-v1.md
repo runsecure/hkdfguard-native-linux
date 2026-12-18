@@ -1,6 +1,6 @@
 # Specification: native encrypt and decrypt with implicit key-file sessions, version 1
 
-**Status:** Draft for implementation · **Date:** 2026-12-14, revised 2026-12-14 (caller identity, unloading, Windows details), amended 2026-12-16 (wrapped-key sessions, §16; DEK age and re-wrapping, §17)
+**Status:** Draft for implementation · **Date:** 2026-12-14, revised 2026-12-14 (caller identity, unloading, Windows details), amended 2026-12-16 (wrapped-key sessions, §16; DEK age and re-wrapping, §17), amended 2026-12-18 (December 2026 security review: budget entries, §8, §16.9; age limits on a failing refresh, §17.4; CLI `rewrap`, §17.6; event 1016, §17.7; tests, §11.2, §17.8)
 **Decision records:** [ADR-0003](../adr/0003-native-aead-sessions.md); [ADR-0005](../adr/0005-wrapped-key-sessions.md) for wrapped-key sessions, DEK age and re-wrapping (§16, §17)
 **Applies to:** hkdfguard-native-linux (reference), hkdfguard-native-mac, hkdfguard-native-windows
 **Canonical copy:** `hkdfguard-native-linux/docs/specs/aead-sessions-v1.md`. The Mac and Windows
@@ -818,9 +818,20 @@ neither the process nor the normal (VTL0) kernel can read it.
 - The count is per process, per encryption key (the DEK for AES-256-GCM, `K_chacha` for
   ChaCha20-Poly1305). A budget is identified by `HMAC-SHA-256(budget_key, key)`, where
   `budget_key` is 32 random bytes per process, so that the registry index is no stable
-  fingerprint of a key. All sessions with the same DEK and algorithm share one counter,
-  and the counter outlives the sessions: an idle eviction or a reopen does not reset it.
-  Entries are small and are never freed during the life of the process.
+  fingerprint of a key. All sessions with the same DEK and algorithm share one counter.
+- **When an entry exists.** An entry is created at a session's first encryption with
+  that key and algorithm, not when the session opens, so a session that only decrypts
+  creates none. When a session ends (release, idle eviction, a key-file change, an age
+  limit), each of its entries is removed if no other live session holds it and its count
+  is below **2^16**. The decision is made under the registry lock, so no other session
+  can be taking the same entry at that moment. An entry that has reached 2^16 is kept for
+  the life of the process, and its count survives every later session of that key.
+- **What can go uncounted.** A count is dropped only below 2^16. To leave 2^31
+  encryptions of one key uncounted, a process would have to open and end sessions for it
+  more than 2^15 times, each just under the threshold; the limit of 2^31 keeps a further
+  factor of two below the SP 800-38D bound for that case. Without this rule a process
+  using one wrapped key per object would grow the registry by two entries per object for
+  its whole life.
 - The count is incremented atomically before encrypting. If it exceeds the limit, the
   increment is undone and `ENCRYPTION_LIMIT_REACHED` is returned (event 2010, once per
   key per process). The increment that reaches exactly 2^28 writes event 1011.
@@ -998,8 +1009,12 @@ Load `docs/specs/aead-sessions-v1-vectors.json`. Its DEK is `00 01 … 1f`.
   - the 9th returns `ENCRYPTION_LIMIT_REACHED` and writes 2010 once;
   - decrypt still works;
   - a second path spelling of the same key file shares the count;
-  - an idle eviction and reopen does not reset it;
-  - the two algorithms have separate counts.
+  - an idle eviction and reopen does not reset a count at or above the keep threshold
+    (2^16, lowered through a seam), and does reset one below it;
+  - the two algorithms have separate counts;
+  - opening, decrypting and releasing a few thousand distinct wrapped keys leaves the
+    registry empty; so does encrypting once with each and releasing it;
+  - two sessions sharing a DEK, one ended: the entry stays.
 - **Refresh and suspension**, with the test clock and a test seam that makes the provider
   fail or hang:
   - F consecutive failures → SUSPENDED, keys wiped (checked through a test-only probe of
@@ -1661,8 +1676,8 @@ reveal are their access control.
 ### 16.9 Encryption budget
 
 §8 applies unchanged. The registry counts per DEK and algorithm, so every session holding
-one DEK, of either kind, shares one count, and the count survives idle eviction, release
-and reopening. At the limit, `ENCRYPTION_LIMIT_REACHED`: the remedy for a wrapped key is a
+one DEK, of either kind, shares one count. A count survives idle eviction, release and
+reopening while another session holds it, and always once it has reached 2^16 (§8). At the limit, `ENCRYPTION_LIMIT_REACHED`: the remedy for a wrapped key is a
 new payload from `hkdfguard_generate_and_wrap_dek`. The docs say so.
 
 ### 16.10 Audit
@@ -1929,9 +1944,12 @@ Let `age = now − dek_created_at`, with `now` from §17.2.
   limit, because the library doesn't know what the caller does with the DEK; the header
   and README say so.
 
-**Sessions.** At open and after every successful refresh, a session stores two wall-clock
-deadlines from `dek_created_at` and the policy just read: `encrypt_deadline` and
-`use_deadline` (each absent when its limit is). The check orders gain these steps, which
+**Sessions.** At open, and after every refresh attempt that read the policy whatever the
+attempt's outcome, a session stores two wall-clock deadlines from `dek_created_at` and
+the policy just read: `encrypt_deadline` and `use_deadline` (each absent when its limit
+is). An attempt that could not read the policy leaves the old deadlines, as it leaves
+every other setting. So a tightened limit reaches a session whose provider is failing,
+including a fail-open one (`max_refresh_failures = 0`), at its next refresh. The check orders gain these steps, which
 are normative:
 
 - `hkdfguard_encrypt` (§4.4) and `hkdfguard_encrypt_wrapped` (§16.2.2), after the
@@ -1941,7 +1959,8 @@ are normative:
 - `hkdfguard_decrypt` (§4.4) and `hkdfguard_decrypt_wrapped` (§16.2.3), after the
   suspended check: `now > use_deadline` → end the session and return `PAYLOAD_EXPIRED`.
 - A refresh attempt (§5.4, §16.5) that finds the DEK past `max_age_seconds` under the
-  policy it just read ends the session instead of counting a failure. A policy change
+  policy it just read ends the session instead of counting a failure, whether or not the
+  provider answered. A policy change
   reaches an open session at its next refresh, as every setting does.
 
 A session ended this way is reopened by the next call like any other, and that open fails
@@ -2010,6 +2029,7 @@ It is exported as `@Base 0.9.4` with the functions of §16.2.6.
 hkdfguard rewrap
     --key-file-path | -kf <path>     required: the key file to re-wrap in place
     --service-name  | -sn <name>     required
+    --fingerprint   | -fp <64 hex>   the KEK the key file must be under when it returns
     --help | -h
 ```
 
@@ -2019,21 +2039,45 @@ unknown flags and other commands' flags refused.
 1. **Harden and authorize as `wrap` does:** harden the process with the strict flag, lock
    memory, refuse ephemeral providers, and under the production security model require
    root or a deployer. Refuse to run otherwise.
-2. Read the key file with every check `hkdfguard_open_file` makes.
-3. Call `hkdfguard_rewrap_dek` with a buffer of `HKDFGUARD_WRAPPED_MAX_LEN`.
-4. **Replace the file atomically,** under the directory, ownership and mode rules `wrap`
+2. **Check that the new file can keep its owner and group,** before any provider call:
+   the caller is root, or the key file's owner is the caller's euid and its group is the
+   caller's egid or one of its supplementary groups. Otherwise exit 1, saying who must
+   run the command.
+3. Read the key file with every check `hkdfguard_open_file` makes.
+4. **Compare fingerprints,** before any provider unwrap or wrap: read the service's
+   current KEK fingerprint (`hkdfguard_kek_fingerprint`) and the one in the payload.
+   - `--fingerprint` given and not the current KEK's → exit 1, file untouched.
+   - The payload already under the current KEK → no re-wrap, no change to the file and no
+     event 1016. Print one line saying the file is unchanged and under that KEK. Exit 0
+     if `--fingerprint` was given (and so matched); otherwise exit 1, with a message
+     naming `provision` and `--fingerprint`, since a re-wrap that changes nothing is
+     usually a KEK that was never created. A caller who wants re-runs to succeed passes
+     `--fingerprint`.
+5. Re-wrap as `hkdfguard_rewrap_dek` does, with a buffer of `HKDFGUARD_WRAPPED_MAX_LEN`,
+   without emitting event 1016 yet. Check that the new payload's fingerprint is the one
+   read in step 4 (and `--fingerprint`, if given); a difference, the KEK having changed
+   in between, is exit 1 with the file untouched.
+6. **Replace the file atomically,** under the directory and ownership rules `wrap`
    applies to a key file it writes: create a temporary file in the same directory with
-   `O_CREAT | O_EXCL | O_NOFOLLOW` and mode 0600 (or `wrap`'s group mode when the key
-   file's group is a deployer group), write the payload, `fsync` it, give it the original
+   `O_CREAT | O_EXCL | O_NOFOLLOW`, write the payload, `fsync` it, give it the original
    file's owner and group, `rename` it over the original, and `fsync` the directory. A
    failure at any step removes the temporary file and leaves the original untouched.
-5. Zero every buffer, print one line to stdout (the key file, the old and new KEK
+   **Mode:** the original's permission bits restricted to owner read and write and group
+   read (`old & 0o640`), with owner read always set. So `0400` stays `0400` and `0440`
+   stays `0440`; bits for others and group write are dropped, never added.
+7. Write event 1016, with `key_file`, only once the file has been replaced. A failure
+   after the re-wrap in step 5 writes the operation-failed event (2005) naming the key
+   file instead, so no 1016 ever names a payload that exists nowhere.
+8. Zero every buffer, print one line to stdout (the key file, the old and new KEK
    fingerprints, and `dek_created_at` in RFC 3339 UTC), and exit 0.
 
-Exit 1 for any failure after parsing, 2 for a usage error, with `error: ` messages naming
-the `HKDFGUARD_ERR_*` code as §15.6 does. The CLI adds `key_file` to the library's event
-1016. Open key-file sessions see the new bytes at their next refresh (§5.4) and reopen to
-the same DEK; the encryption budget, counted per DEK, carries on.
+Exit 1 for any failure after parsing, 2 for a usage error (including `--fingerprint`
+given twice, or not 64 hex characters), with `error: ` messages naming the
+`HKDFGUARD_ERR_*` code as §15.6 does. `hkdfguard_rewrap_dek` itself is unchanged: called
+through the C ABI it still re-wraps under the same KEK, and still writes 1016 itself,
+since the library can't know what the caller does with the payload. Open key-file sessions see the new bytes at their next refresh (§5.4), end, and reopen to
+the same DEK; the encryption budget, counted per DEK, carries on once it has reached
+2^16 (§8).
 
 `decrypt` (§15) is unchanged and still takes key files only (§16.14).
 
@@ -2042,11 +2086,20 @@ the same DEK; the encryption budget, counted per DEK, carries on.
 | ID | Severity | When | Extra fields |
 |---|---|---|---|
 | 1008, 1010 | (as §10) | Session opened | add `dek_created_at` (Unix seconds) |
-| 1016 | info | DEK re-wrapped | `service`, `old_payload_sha256`, `payload_sha256`, `old_kek_fingerprint`, `kek_fingerprint`, `provider`, `dek_created_at`, and `key_file` when the CLI re-wrapped a key file |
+| 1016 | info; warning when `old_provider` and `provider` differ | DEK re-wrapped | `service`, `old_payload_sha256`, `payload_sha256`, `old_kek_fingerprint`, `kek_fingerprint`, `old_provider`, `provider`, `dek_created_at`, and `key_file` when the CLI re-wrapped a key file |
 | 2014 | warning | A DEK refused, or a session ended, by an age limit | `service`, `key_file` or `payload_sha256`, `dek_created_at`, `limit` (`encrypt` or `max`), `future=true` for a future-dated payload. Written once per payload and limit per process. |
 
 The event 1002 that records a first wrap, and 1015 for an envelope delivery, add
 `dek_created_at`.
+
+A payload under a lower provider's KEK can be unwrapped or re-wrapped only while
+`selection.allow_unwrap_from_lower_provider` is on, and re-wrapping one makes it a
+payload under the stronger KEK that stays valid after the flag is turned off. So a
+re-wrap across providers is logged as a warning, and while the flag is on the library
+logs one warning per process, the first time a lower-provider payload is unwrapped or
+re-wrapped, saying that the flag is a migration aid to turn off once the migration is
+done. The docs say to review every 1016 with differing providers against the key files
+that were meant to move.
 
 ### 17.8 Testing
 
@@ -2072,12 +2125,27 @@ Each platform adds these; they are part of its definition of done.
   - A DEK past `max_age_seconds` → `PAYLOAD_EXPIRED`; past only the encrypt limit →
     `OK`, age kept.
   - The reveal-path probe: the DEK is only ever in protected memory during a re-wrap.
-  - Event 1016, field by field.
-- **CLI `rewrap`.** Usage errors exit 2. A non-deployer is refused under production. The
-  file is replaced atomically: injected failures at each step of §17.6 step 4 leave the
-  original byte-identical and no temporary file behind; owner, group and mode are kept. A
+  - Event 1016, field by field: info on the same provider; warning, with both
+    `old_provider` and `provider`, across providers.
+  - With `selection.allow_unwrap_from_lower_provider` on, the migration warning is logged
+    once per process, not once per payload.
+- **CLI `rewrap`.** Usage errors exit 2, including `--fingerprint` twice or not 64 hex
+  characters. A non-deployer is refused under production. The file is replaced
+  atomically: injected failures at each step of §17.6 step 6 leave the original
+  byte-identical and no temporary file behind, write no 1016 and one failure event;
+  owner and group are kept.
+  - Fingerprints: the same KEK without `--fingerprint` exits 1 and the same KEK with a
+    matching one exits 0, both with the file's bytes and inode unchanged and no 1016;
+    `--fingerprint` naming another KEK exits 1 with no provider unwrap; a real move
+    between two providers exits 0 with the new fingerprint in the file and the output.
+  - Owner and group (step 2), on the decision itself where making another uid's file
+    needs root: a file owned by another uid, or in a group the caller is not in, exits 1
+    with no provider call.
+  - Mode: 0400, 0440, 0600 and 0640 are kept; 0644 becomes 0640; a 0660 file is refused
+    as `FILE_UNTRUSTED` by the read, and left untouched. A
   process with an open session on the file keeps encrypting across the re-wrap, reopening
-  at its next refresh, and the budget count continues.
+  at its next refresh, and a budget count at or above the keep threshold (§8, lowered
+through the seam) continues.
 - **Age limits,** with the clock seam:
   - `encrypt_max_age_seconds`: encrypt (both kinds) succeeds at the limit and returns
     `KEY_ROTATION_REQUIRED` one second after, while decrypt still works.
@@ -2088,6 +2156,10 @@ Each platform adds these; they are part of its definition of done.
   - Every validation rule of §17.3.
   - Secret payloads are never limited.
   - Event 2014 once per payload and limit.
+  - A fail-open session whose refreshes are failing: lowering `max_age_seconds` below the
+    DEK's age ends it at the next refresh, and encrypt and decrypt then return
+    `PAYLOAD_EXPIRED`; lowering `encrypt_max_age_seconds` makes encrypt return
+    `KEY_ROTATION_REQUIRED` while decrypt still works.
 - **Fuzzing.** The payload fuzz target's corpus is regenerated in the new layout. A CLI
   argument fuzzer dictionary gains `rewrap` and its flags.
 

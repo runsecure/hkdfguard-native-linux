@@ -32,7 +32,7 @@ use std::fs;
 use std::io::Write;
 use std::os::raw::c_int;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 // Only this user can write to it, whatever the umask, and not under the
 // sticky /tmp: the library refuses a policy, a secret, or a key file in or
@@ -2368,6 +2368,7 @@ fn leftovers(dir: &Path, expected: &[&str]) -> Vec<String> {
 
 #[test]
 fn cli_rewrap_usage_errors_exit_2() {
+    let (fp, short, not_hex) = ("ab".repeat(32), "ab".repeat(31), "zz".repeat(32));
     for args in [
         &[][..],
         &["-sn", "com.example.rewrap"][..],
@@ -2378,6 +2379,11 @@ fn cli_rewrap_usage_errors_exit_2() {
         &["-kf", "x.key", "-sn", "com.example.rewrap", "--group", "g"][..],
         &["-kf", "x.key", "-sn", "com.example.rewrap", "--unknown"][..],
         &["-kf", "-sn", "com.example.rewrap"][..],
+        // --fingerprint at most once, and 64 hex characters (F1).
+        &["-kf", "x.key", "-sn", "com.example.rewrap", "-fp", fp.as_str(), "-fp", fp.as_str()][..],
+        &["-kf", "x.key", "-sn", "com.example.rewrap", "--fingerprint", short.as_str()][..],
+        &["-kf", "x.key", "-sn", "com.example.rewrap", "--fingerprint", not_hex.as_str()][..],
+        &["-kf", "x.key", "-sn", "com.example.rewrap", "--fingerprint"][..],
     ] {
         let out = run_rewrap(args);
         assert_eq!(out.status.code(), Some(2), "{args:?}: {}", stderr_of(&out));
@@ -2387,46 +2393,274 @@ fn cli_rewrap_usage_errors_exit_2() {
     assert!(help.status.success());
 }
 
+// The KEK fingerprint a payload names: its last 32 bytes.
+fn payload_fp(payload: &[u8]) -> String {
+    payload[payload.len() - 32..].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+// `rewrap`, with the library's audit records sent to a socket this test
+// binds instead of /dev/log (HKDFGUARD_TEST_AUDIT_SOCKET, honored only by
+// a --cfg hkdfguard_test_paths build). Returns the run and every record
+// it wrote.
+fn run_rewrap_audited(args: &[&str]) -> (Output, Vec<String>) {
+    use std::os::unix::net::UnixDatagram;
+    let dir = tempdir().unwrap();
+    let socket_path = dir.path().join("audit.sock");
+    let socket = UnixDatagram::bind(&socket_path).expect("bind the audit socket (path too long for sun_path?)");
+    socket.set_nonblocking(true).unwrap();
+    let out = cli()
+        .arg("rewrap")
+        .args(args)
+        .env("HKDFGUARD_TEST_AUDIT_SOCKET", &socket_path)
+        .output()
+        .expect("failed to run hkdfguard rewrap");
+    let mut records = Vec::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    while let Ok(n) = socket.recv(&mut buf) {
+        records.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+    }
+    (out, records)
+}
+
+fn with_event(records: &[String], event: u32) -> Vec<&String> {
+    let tag = format!("event={event} ");
+    records.iter().filter(|r| r.contains(&tag)).collect()
+}
+
+// A key file's bytes and identity, to show a command left it alone.
+fn snapshot(path: &Path) -> (Vec<u8>, u64, u32) {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::symlink_metadata(path).unwrap();
+    (fs::read(path).unwrap(), meta.ino(), meta.mode() & 0o7777)
+}
+
+// A service whose KEK moves from an external secret to a SoftHSM2 token,
+// for the `rewrap` cases that need the KEK to change: a key file wrapped
+// under the external secret, and a policy that resolves the service to the
+// token while still unwrapping what the external secret wrapped. Needs
+// HKDFGUARD_TEST_PKCS11_MODULE / _PIN_FILE (token label hkdfguard-test,
+// SOFTHSM2_CONF set) and a build with `--features pkcs11`; reports itself
+// skipped without them.
+struct KekMove {
+    service: String,
+    mount: PathBuf,
+    pkcs11: String,
+    // The token's fingerprint for the service, as `provision` printed it.
+    new_fp: String,
+    _dirs: Vec<tempfile::TempDir>,
+}
+
+impl KekMove {
+    fn new(name: &str) -> Option<Self> {
+        let (Ok(module), Ok(pin_file)) = (std::env::var("HKDFGUARD_TEST_PKCS11_MODULE"), std::env::var("HKDFGUARD_TEST_PKCS11_PIN_FILE")) else {
+            eprintln!("SKIP: HKDFGUARD_TEST_PKCS11_MODULE / _PIN_FILE not set: a KEK move needs a second provider");
+            return None;
+        };
+        if !cfg!(feature = "pkcs11") {
+            eprintln!("SKIP: built without --features pkcs11");
+            return None;
+        }
+        // A fresh service each run: the token keeps what earlier runs made.
+        let service = format!("{name}.{}.{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
+        let mount = tempdir().unwrap();
+        let mut kek = [0u8; 32];
+        getrandom::fill(&mut kek).unwrap();
+        let secret = mount.path().join(&service);
+        fs::write(&secret, kek).unwrap();
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
+        let pkcs11 = format!(
+            "[startup_behavior]\nsetup_min_delay_ms = 0\n[pkcs11]\nmodule = \"{module}\"\npin_file = \"{pin_file}\"\ntoken_label = \"hkdfguard-test\"\n"
+        );
+        let mut new_fp = String::new();
+        with_policy(&format!("[selection]\nmode = \"require\"\nprovider = \"pkcs11\"\n{pkcs11}"), || {
+            let out = run_provision(&service);
+            assert!(out.status.success(), "provision on the token: {}", stderr_of(&out));
+            let stdout = stdout_of(&out);
+            new_fp = stdout.split("fingerprint: ").nth(1).expect("provision prints the fingerprint")[..64].to_string();
+        });
+        let mount_path = fs::canonicalize(mount.path()).unwrap();
+        Some(KekMove { service, mount: mount_path, pkcs11, new_fp, _dirs: vec![mount] })
+    }
+
+    // Wraps `dek` into `path` under the external secret, as before the move.
+    fn wrap_before(&self, path: &Path, dek: &[u8; 32], extra: &[&str]) {
+        with_policy(&external_secret_policy(&self.mount), || {
+            let out = run_wrap_stdin(path, &self.service, dek, extra);
+            assert!(out.status.success(), "{}", stderr_of(&out));
+        });
+    }
+
+    // Runs `f` under the policy after the move: the token first, the
+    // external secret still allowed to unwrap.
+    fn after<F: FnOnce()>(&self, f: F) {
+        with_policy(
+            &format!(
+                "preferred_order = [\"pkcs11\", \"external-secret\"]\n[selection]\nmode = \"prefer\"\n\
+                 allow_unwrap_from_lower_provider = true\n{}[external_secret]\ndir = \"{}\"\n",
+                self.pkcs11,
+                self.mount.display()
+            ),
+            f,
+        );
+    }
+}
+
 #[test]
 #[serial]
 #[cfg_attr(not(hkdfguard_test_paths), ignore = "needs a library that reads its own policy: RUSTFLAGS=\"--cfg hkdfguard_test_paths\" (the test scripts set it)")]
-fn cli_rewrap_replaces_the_key_file_atomically_keeping_its_dek_age_owner_group_and_mode() {
+fn cli_rewrap_moves_the_key_file_atomically_keeping_its_dek_age_owner_and_group() {
     use std::os::unix::fs::MetadataExt;
-    let service = "com.example.rewrap";
+    let Some(mv) = KekMove::new("com.example.rewrap.moves") else { return };
+    let dir = tempdir().unwrap();
+    let base = fs::canonicalize(dir.path()).unwrap();
+    // SAFETY: no arguments, cannot fail.
+    let gid = unsafe { libc::getegid() };
+    let grouped = gid != 0; // root's own group is refused by --group
+    let extra: Vec<String> = if grouped { vec!["--group".into(), gid.to_string()] } else { vec![] };
+    let extra: Vec<&str> = extra.iter().map(String::as_str).collect();
+    let (plain, fingerprinted) = (base.join("wrapped.key"), base.join("confirmed.key"));
+    mv.wrap_before(&plain, &[0x5Au8; 32], &extra);
+    mv.wrap_before(&fingerprinted, &[0x5Du8; 32], &[]);
+    mv.after(|| {
+        // Without --fingerprint and with it: both move.
+        for (path, args) in [(&plain, vec![]), (&fingerprinted, vec!["--fingerprint", mv.new_fp.as_str()])] {
+            let (old, before) = (fs::read(path).unwrap(), fs::metadata(path).unwrap());
+            let mut argv = vec!["-kf", path.to_str().unwrap(), "-sn", &mv.service];
+            argv.extend(args);
+            let (out, records) = run_rewrap_audited(&argv);
+            assert!(out.status.success(), "{}", stderr_of(&out));
+            let new = fs::read(path).unwrap();
+            let after = fs::metadata(path).unwrap();
+            assert_eq!(new[1], 2, "now under the token (provider tag 2)");
+            assert_eq!(payload_fp(&new), mv.new_fp);
+            assert_eq!(unwrap_via_library(&mv.service, &new).0, status::OK, "the same DEK opens");
+            assert_eq!(dek_created_at(&new), dek_created_at(&old), "the same age");
+            assert_eq!((after.uid(), after.gid()), (before.uid(), before.gid()));
+            assert_ne!(after.ino(), before.ino(), "replaced by rename, not rewritten in place");
+            // One line: the file, both fingerprints (different), the creation time.
+            let stdout = stdout_of(&out);
+            assert_eq!(stdout.lines().count(), 1, "{stdout}");
+            let line = format!("old KEK {}, new KEK {}", payload_fp(&old), mv.new_fp);
+            assert!(stdout.contains(path.to_str().unwrap()) && stdout.contains(&line), "{stdout}");
+            assert!(stdout.contains("dek_created_at 20") && stdout.trim_end().ends_with('Z'), "RFC 3339 UTC: {stdout}");
+            // Event 1016, once, naming the file, written after it was replaced.
+            let rewrapped = with_event(&records, 1016);
+            assert_eq!(rewrapped.len(), 1, "{records:?}");
+            assert!(rewrapped[0].contains(&format!("key_file=\"{}\"", path.display())), "{}", rewrapped[0]);
+        }
+        assert!(leftovers(&base, &["wrapped.key", "confirmed.key"]).is_empty(), "no temporary file");
+    });
+}
+
+// F1: `rewrap` under the KEK the file is already under changes nothing. It
+// fails unless --fingerprint says that is the KEK meant, and a
+// --fingerprint naming another KEK fails before any unwrap.
+#[test]
+#[serial]
+#[cfg_attr(not(hkdfguard_test_paths), ignore = "needs a library that reads its own policy: RUSTFLAGS=\"--cfg hkdfguard_test_paths\" (the test scripts set it)")]
+fn cli_rewrap_refuses_a_no_op_unless_its_fingerprint_is_named() {
+    let service = "com.example.rewrap.noop";
     with_provisioned_external_secret(service, || {
         let dir = tempdir().unwrap();
-        let base = fs::canonicalize(dir.path()).unwrap();
-        // SAFETY: no arguments, cannot fail.
-        let gid = unsafe { libc::getegid() };
-        let grouped = gid != 0; // root's own group is refused by --group
-        let key_path = base.join("wrapped.key");
-        let extra: Vec<String> = if grouped { vec!["--group".into(), gid.to_string()] } else { vec![] };
-        let extra: Vec<&str> = extra.iter().map(String::as_str).collect();
-        let wrapped = run_wrap_stdin(&key_path, service, &[0x5Au8; 32], &extra);
-        assert!(wrapped.status.success(), "{}", stderr_of(&wrapped));
-        let (old, before) = (fs::read(&key_path).unwrap(), fs::metadata(&key_path).unwrap());
+        let key_path = fs::canonicalize(dir.path()).unwrap().join("wrapped.key");
+        assert!(run_wrap_stdin(&key_path, service, &[0x5Eu8; 32], &[]).status.success());
+        let before = snapshot(&key_path);
+        let fp = payload_fp(&before.0);
+        let path = key_path.to_str().unwrap();
 
-        let out = run_rewrap(&["-kf", key_path.to_str().unwrap(), "-sn", "COM.Example.Rewrap"]);
-        assert!(out.status.success(), "{}", stderr_of(&out));
-        let new = fs::read(&key_path).unwrap();
-        let after = fs::metadata(&key_path).unwrap();
-        assert_ne!(new, old, "a new payload");
-        assert_eq!(unwrap_via_library(service, &new), (status::OK, [0x5Au8; 32]), "the same DEK");
-        assert_eq!(dek_created_at(&new), dek_created_at(&old), "the same age");
-        assert_eq!((after.uid(), after.gid(), after.mode() & 0o777), (before.uid(), before.gid(), before.mode() & 0o777));
-        if grouped {
-            assert_eq!(after.mode() & 0o777, 0o640);
+        // No --fingerprint: exit 1, saying how to make the new KEK or confirm this one.
+        let (out, records) = run_rewrap_audited(&["-kf", path, "-sn", service]);
+        assert_eq!(out.status.code(), Some(1), "{}", stderr_of(&out));
+        let said = format!("{}{}", stdout_of(&out), stderr_of(&out));
+        assert!(said.contains("unchanged") && said.contains(&fp), "{said}");
+        assert!(stderr_of(&out).contains("provision") && stderr_of(&out).contains("--fingerprint"), "{}", stderr_of(&out));
+        assert_eq!(snapshot(&key_path), before, "bytes, inode and mode untouched");
+        assert!(with_event(&records, 1016).is_empty(), "{records:?}");
+
+        // --fingerprint naming that KEK: exit 0, still nothing done.
+        let (out, records) = run_rewrap_audited(&["-kf", path, "-sn", service, "-fp", &fp]);
+        assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+        assert!(stdout_of(&out).contains("unchanged") && stdout_of(&out).contains(&fp), "{}", stdout_of(&out));
+        assert_eq!(snapshot(&key_path), before);
+        assert!(with_event(&records, 1016).is_empty(), "{records:?}");
+
+        // --fingerprint naming a KEK the service isn't under: exit 1 before
+        // the library is asked to re-wrap (it audits every attempt).
+        let other = "ab".repeat(32);
+        let (out, records) = run_rewrap_audited(&["-kf", path, "-sn", service, "--fingerprint", &other]);
+        assert_eq!(out.status.code(), Some(1), "{}", stderr_of(&out));
+        assert!(stderr_of(&out).contains(&other) && stderr_of(&out).contains(&fp), "{}", stderr_of(&out));
+        assert_eq!(snapshot(&key_path), before);
+        assert!(!records.iter().any(|r| r.contains("op=hkdfguard_rewrap_dek")), "no re-wrap attempted: {records:?}");
+    });
+}
+
+// N5: the new file keeps the old one's permission bits, owner read/write
+// and group read at most: none added, "other" and group write dropped.
+#[test]
+#[serial]
+#[cfg_attr(not(hkdfguard_test_paths), ignore = "needs a library that reads its own policy: RUSTFLAGS=\"--cfg hkdfguard_test_paths\" (the test scripts set it)")]
+fn cli_rewrap_keeps_the_mode_narrowed_never_widened() {
+    use std::os::unix::fs::MetadataExt;
+    let Some(mv) = KekMove::new("com.example.rewrap.mode") else { return };
+    let dir = tempdir().unwrap();
+    let base = fs::canonicalize(dir.path()).unwrap();
+    // 0660 never gets this far: a group-writable key file is one someone
+    // else could have replaced, and the library refuses to open it.
+    let cases = [(0o400, Some(0o400)), (0o440, Some(0o440)), (0o600, Some(0o600)), (0o640, Some(0o640)), (0o644, Some(0o640)), (0o660, None)];
+    for (mode, _) in cases {
+        let path = base.join(format!("{mode:o}.key"));
+        mv.wrap_before(&path, &[0x5Fu8; 32], &[]);
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+    mv.after(|| {
+        for (mode, expected) in cases {
+            let path = base.join(format!("{mode:o}.key"));
+            let before = snapshot(&path);
+            let out = run_rewrap(&["-kf", path.to_str().unwrap(), "-sn", &mv.service]);
+            match expected {
+                Some(expected) => {
+                    assert!(out.status.success(), "{mode:o}: {}", stderr_of(&out));
+                    assert_eq!(fs::metadata(&path).unwrap().mode() & 0o7777, expected, "from {mode:o}");
+                }
+                None => {
+                    assert_refused(&out, "HKDFGUARD_ERR_FILE_UNTRUSTED");
+                    assert_eq!(snapshot(&path), before, "untouched");
+                }
+            }
         }
-        assert_ne!(after.ino(), before.ino(), "replaced by rename, not rewritten in place");
-        assert_eq!(open_via_library(&key_path).0, status::OK);
-        assert!(leftovers(&base, &["wrapped.key"]).is_empty(), "no temporary file");
+    });
+}
 
-        // One line: the file, both fingerprints, the creation time.
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert_eq!(stdout.lines().count(), 1, "{stdout}");
-        let fp: String = new[new.len() - 32..].iter().map(|b| format!("{b:02x}")).collect();
-        assert!(stdout.contains(key_path.to_str().unwrap()) && stdout.contains(&format!("old KEK {fp}, new KEK {fp}")), "{stdout}");
-        assert!(stdout.contains("dek_created_at 20") && stdout.trim_end().ends_with('Z'), "RFC 3339 UTC: {stdout}");
+// F9: event 1016 is written only once the key file has been replaced. A
+// re-wrap whose file can't be written leaves an operation-failed record
+// naming the file instead, and the file as it was.
+#[test]
+#[serial]
+#[cfg_attr(not(hkdfguard_test_paths), ignore = "needs a library that reads its own policy: RUSTFLAGS=\"--cfg hkdfguard_test_paths\" (the test scripts set it)")]
+fn cli_rewrap_writes_event_1016_only_once_the_key_file_is_replaced() {
+    // SAFETY: no arguments, cannot fail.
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skipping: as root, a read-only folder doesn't stop the write");
+        return;
+    }
+    let Some(mv) = KekMove::new("com.example.rewrap.unpublished") else { return };
+    let dir = tempdir().unwrap();
+    let base = fs::canonicalize(dir.path()).unwrap();
+    let key_path = base.join("wrapped.key");
+    mv.wrap_before(&key_path, &[0x60u8; 32], &[]);
+    let before = snapshot(&key_path);
+    mv.after(|| {
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o500)).unwrap();
+        let (out, records) = run_rewrap_audited(&["-kf", key_path.to_str().unwrap(), "-sn", &mv.service]);
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(out.status.code(), Some(1), "{}", stderr_of(&out));
+        assert!(stderr_of(&out).contains("temporary file"), "{}", stderr_of(&out));
+        assert_eq!(snapshot(&key_path), before, "untouched");
+        assert!(with_event(&records, 1016).is_empty(), "no record of a payload that exists nowhere: {records:?}");
+        let failed: Vec<_> = records.iter().filter(|r| r.contains("op=hkdfguard_rewrap_dek") && !r.contains("result=OK")).collect();
+        assert_eq!(failed.len(), 1, "{records:?}");
+        assert!(failed[0].contains(&format!("key_file=\"{}\"", key_path.display())), "{}", failed[0]);
     });
 }
 
@@ -2458,15 +2692,8 @@ fn cli_rewrap_failures_leave_the_key_file_byte_identical() {
         assert_eq!(out.status.code(), Some(1), "{}", stderr_of(&out));
         assert_eq!(fs::read(&junk).unwrap(), [7u8; 300]);
 
-        // Staging fails: the folder can't be written. As root, modes don't stop it.
-        // SAFETY: no arguments, cannot fail.
-        if unsafe { libc::geteuid() } != 0 {
-            fs::set_permissions(&base, fs::Permissions::from_mode(0o500)).unwrap();
-            let out = run_rewrap(&["-kf", path, "-sn", service]);
-            fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
-            assert_eq!(out.status.code(), Some(1));
-            assert!(stderr_of(&out).contains("temporary file"), "{}", stderr_of(&out));
-        }
+        // Staging that fails after the re-wrap needs the KEK to change
+        // first: cli_rewrap_writes_event_1016_only_once_the_key_file_is_replaced.
         assert_eq!(fs::read(&key_path).unwrap(), original, "untouched");
         assert!(leftovers(&base, &["wrapped.key", "junk.key"]).is_empty(), "no temporary file");
     });

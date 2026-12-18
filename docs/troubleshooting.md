@@ -45,6 +45,7 @@ falls back to defaults.
 |---|---|---|
 | `does not exist, and a policy file is required` | There is no `/etc/hkdfguard/policy.toml`: it was never installed, or the volume or ConfigMap that carries it isn't mounted in this container | Install one (`sudo install -m 0644 -o root -g root /usr/share/hkdfguard/policy.toml.example /etc/hkdfguard/policy.toml`), or fix the mount. The shortest valid policy is `[selection]` / `mode = "prefer"` |
 | `it is on a FUSE filesystem served by uid ...` | The file (policy, secret, PIN, key file) is on a FUSE mount that a non-root user's process serves, which can report any owner, mode and contents | Put the file on a filesystem root controls. A FUSE mount made by root (`user_id=0` in `/proc/self/mountinfo`) and virtiofs are accepted |
+| `the account databases can't be trusted (...)` (a warning), then deployers' key files are refused as `FILE_UNTRUSTED` | `/etc/passwd`, `/etc/group`, `/etc/nsswitch.conf` or `/etc` is not root's alone (often an image that makes `/etc/passwd` group-writable for an arbitrary uid), so whoever can write it could make themselves a deployer, and nobody counts as one | Make each `root:root` and not writable by group or others (`chmod go-w`), with no ACL entry granting write. If the image needs to add its runtime uid, do it at build time instead |
 | `it is on a FUSE filesystem, and who serves it could not be read` | As above, and `/proc` isn't mounted, so the library can't tell who serves the mount | Mount `/proc`, or move the file off FUSE |
 | `refusing to trust its location (directory ...: writable by group or others (mode 775) ...)` | `/etc/hkdfguard` or a directory above it can be changed by non-root users | `sudo chmod go-w <directory>`; every directory up to `/` must be root-owned and not group- or other-writable |
 | `... (mode 1777; sticky, like /tmp, which is not enough) ...` | The file (policy, secret, PIN, module, key file) is somewhere under `/tmp`, `/var/tmp`, `/dev/shm` or another sticky, world-writable directory, even inside a private directory there | Move it to a directory only root (or, where allowed, the service) can write, all the way up to `/`. Sticky directories are never trusted; only a sticky directory on a read-only mount, such as a Kubernetes Secret volume, is exempt |
@@ -97,8 +98,10 @@ when the PIN file (default `/etc/hkdfguard/pkcs11.pin`) doesn't exist.
 
 **External secret.** It counts as absent when none of the
 [conventional mounts](configuration.md#external-secret-file) exist and
-`external_secret.dir` isn't set. A configured `dir` that's missing is an
-error instead (-4).
+`external_secret.dir` isn't set. A conventional mount this process isn't
+allowed to look into is skipped, with a warning logged once; one that
+can't be examined for any other reason (an I/O error, say) is an error. A
+configured `dir` that's missing is an error instead (-4).
 
 **Ephemeral.** It's never used unless the policy names it.
 
@@ -190,7 +193,9 @@ KEK** than the one the service resolves to now. Something changed the key:
   can't tell such a payload from one made by someone holding only the
   weaker provider's key, and refuses it. If it is left over from before
   the move, set `allow_unwrap_from_lower_provider = true` under
-  `[selection]`, re-wrap it, and remove the setting.
+  `[selection]`, re-wrap it, and remove the setting. While it is set, the
+  first payload it lets through logs a warning, and each re-wrap that
+  moves a payload between providers is a warning-level event 1016.
 
 To recover:
 - **The key file or secret was changed:** restore the original from your
@@ -375,8 +380,9 @@ again, until it expires.
 | -135 | `the envelope's lifetime is N seconds, longer than the M the policy allows (delivery.max_envelope_lifetime_seconds)` | `seal-dek --expires-in` asked for more than this host accepts. The sender cannot see the host's limit (default 3600) | Seal again with a shorter `--expires-in`, or raise `max_envelope_lifetime_seconds` on the host (86400 at most) |
 | -136 `ENVELOPE_REPLAYED` | `envelope ... was refused as a replay: it has already been accepted` | This envelope was delivered before, and its key file written. A deployment step that ran twice does this | Nothing, if the first delivery was yours: the key file is in place. To deliver the same DEK again (to another key file, say), seal a new envelope |
 | -136 | `it was created at ..., before the last envelope accepted for this service (...); envelopes are delivered in the order they were sealed` | A newer envelope for the service was accepted first. The sequence is per service, not per key file, so two key files of one service share it; a sealing machine whose clock is behind does this too | Seal a new envelope and deliver it. Deliver a service's envelopes in the order they were sealed |
+| -136 | `it was created at ..., before an envelope already accepted for this service, created at T; accepting it would replace that envelope's DEK with an older one ...` | The newer envelope was accepted first: delivered out of order, or sealed by a machine whose clock runs ahead (within `clock_skew_seconds`), so that envelopes sealed by correct clocks look older until the host's clock reaches T | If the newer envelope was meant to be delivered, nothing: its DEK is in place. If its sealing clock ran ahead, fix that clock; envelopes are accepted again once this host's clock reaches T, at most `clock_skew_seconds` later. Otherwise seal a new envelope |
 | -136 | `255 envelopes created at or after that time are already remembered for this service, the most a host keeps` | More envelopes sealed in one second (or dated ahead of the host's clock), for one service, than the host remembers | Seal again a second later; check the sealing machines' clocks |
-| -136 | either of the first two, when nobody delivered twice | Someone delivered a recorded envelope again, to put an older DEK back | Investigate: the audit record (2012, error) names the caller and the envelope |
+| -136 | any of the first three, when nobody delivered twice | Someone delivered a recorded envelope again, to put an older DEK back | Investigate: the audit record (2012, error) names the caller and the envelope |
 | -137 `ENVELOPE_AUTH_FAILED` | `the envelope's DEK failed authentication after decapsulation: its ciphertext is damaged, or it was sealed with another key than the one it names` | The signature verified, so the envelope arrived as its signer made it, but what it holds does not decrypt under the delivery key it names: it was built wrongly, or damaged before it was signed | Seal a new envelope with `hkdfguard seal-dek` and deliver that |
 | -138 `SIGNED_DELIVERY_REQUIRED` | `the policy requires signed delivery for service "..." (delivery.require_signed_delivery): a plaintext DEK is refused, and was not read` | `wrap --dek-stdin` or `--dek-file` for a service that `require_signed_delivery` covers. Exit status `1`, audit event 2013; the DEK was not read and the key file was not touched | Deliver the DEK in an envelope (`--dek-envelope-stdin` or `--dek-envelope-file`). If the service should still accept plaintext, take it out of `require_signed_delivery`. Applications calling `hkdfguard_wrap_dek` are never refused this way |
 

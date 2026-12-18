@@ -21,6 +21,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::Ordering;
 
 mod ages;
+mod budgets;
 mod rewrap;
 mod wrapped;
 
@@ -66,6 +67,7 @@ impl Drop for Env {
         cache::seam::PANIC_IN_REVEAL.store(false, Ordering::SeqCst);
         cache::seam::set_identity(None);
         keys::seam::set(None);
+        keys::seam::set_keep_at(None);
         crate::secure_pages::test_seams::set_mlock_fails(false);
         crate::secure_pages::test_seams::set_secretmem_unavailable(false);
         clock::seam::set(None);
@@ -724,6 +726,7 @@ fn a_changed_key_file_ends_the_session_at_the_next_refresh() {
 fn the_encryption_budget_warns_refuses_and_outlives_sessions() {
     let e = env("idle_seconds = 30\n");
     keys::seam::set(Some((4, 8)));
+    keys::seam::set_keep_at(Some(4)); // as 2^16 is to the real limits
     let service = e.service("aead.test.budget");
     let path = e.key_file(&service, &[11; 32], "budget.key");
     let spelled = CString::new(format!("{}/./budget.key", e.keys.path().display())).unwrap();
@@ -732,7 +735,7 @@ fn the_encryption_budget_warns_refuses_and_outlives_sessions() {
         encrypt(&service, &spelled, AES, b"", b"v").unwrap(); // 2..4: another spelling, the same count
     }
     assert_eq!(events("aead.test.budget", 1011).len(), 1, "the 4th writes 1011");
-    clock::seam::advance_secs(31); // both sessions idle: reopened, count kept
+    clock::seam::advance_secs(31); // both sessions idle: reopened, count kept (at the keep threshold)
     for _ in 0..4 {
         encrypt(&service, &path, AES, b"", b"v").unwrap(); // 5..8
     }

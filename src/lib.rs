@@ -44,6 +44,7 @@ pub use error::status; // re-export the status-code constants as part of this cr
 pub mod admin {
     use super::*;
 
+    pub use crate::rewrap::PendingRewrap;
     pub use secure_file::{acl_grants_of_file, acl_problem, strip_acl, AclGrant, AclWho, DirProblem, Owner, PrincipalTrust};
     pub use security_model::{DEPLOYERS_GROUP, OVER_BROAD_GROUPS};
 
@@ -136,10 +137,12 @@ pub mod admin {
     }
 
     /// `hkdfguard_rewrap_dek` for the CLI's `rewrap` (spec §17.6): the
-    /// same checks and steps after the arguments, with `key_file` -- the
-    /// file the payload was read from, and that the CLI replaces --
-    /// named in event 1016.
-    pub fn rewrap_key_file_payload(service: &str, payload: &[u8], key_file: &std::path::Path) -> Result<Vec<u8>, AdminError> {
+    /// same checks and steps after the arguments. `key_file` is the file
+    /// the payload was read from, and that the CLI replaces. Event 1016,
+    /// naming it, is written only when the CLI commits the result after
+    /// replacing the file; a result dropped uncommitted writes an
+    /// operation-failed record naming the file instead.
+    pub fn rewrap_key_file_payload(service: &str, payload: &[u8], key_file: &std::path::Path) -> Result<PendingRewrap, AdminError> {
         let service = match service_name_problem(service) {
             None => normalize_service(service),
             Some(problem) => {
@@ -152,10 +155,10 @@ pub mod admin {
                 message: "the payload is longer than any wrap produces".to_string(),
             });
         }
-        rewrap::rewrap(&service, payload, Some(key_file)).map_err(|code| AdminError {
-            status: code,
-            message: format!("hkdfguard_rewrap_dek failed ({})", audit::code_name(code)),
-        })
+        match rewrap::rewrap(&service, payload) {
+            Ok(new) => Ok(PendingRewrap::new(service, payload, new, key_file)),
+            Err(code) => Err(AdminError { status: code, message: format!("hkdfguard_rewrap_dek failed ({})", audit::code_name(code)) }),
+        }
     }
 
     /// Permanently deletes the KEK `service` currently resolves to -- the
@@ -508,8 +511,11 @@ fn rewrap_impl(service: *const c_char, payload: *const u8, payload_len: c_int, o
     // SAFETY: payload is non-NULL and readable for payload_len bytes
     // (caller contract); copied once, so what is checked is what is used.
     let old = unsafe { std::slice::from_raw_parts(payload, payload_len as usize) }.to_vec();
-    match rewrap::rewrap(&service_str, &old, None) {
+    match rewrap::rewrap(&service_str, &old) {
         Ok(new) => {
+            // The library can't know what the caller does with the payload:
+            // event 1016 as it returns.
+            audit::dek_rewrapped(&service_str, &old, &new, None);
             // SAFETY: out is writable for cap >= MAX_WRAPPED_LEN >= new.len()
             // bytes, and does not overlap `old` (this call's own copy).
             unsafe {

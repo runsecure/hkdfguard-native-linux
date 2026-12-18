@@ -892,9 +892,20 @@ impl Tpm2Provider {
             Err(e) if e.raw_os_error() == Some(libc::ENOTDIR) => false,
             // A process that may not even look in the key directory was
             // never given TPM keys, and can't be told apart from one that
-            // has lost the access: neither can use the TPM here.
+            // has lost the access: neither can use the TPM here. Said once
+            // per process, and in the fallback record that follows
+            // (`passed_over_because`). A service whose key must stay in the
+            // TPM pins it (tpm.pinned_names), which this doesn't override.
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                log::debug!("hkdfguard: TPM key directory not readable by this process ({e}); treating the TPM as not this service's");
+                crate::provider::log_once(
+                    log::Level::Warn,
+                    format!(
+                        "hkdfguard: the TPM key directory {} can't be read by this process ({e}); a service with no \
+                         TPM pin (tpm.pinned_names) is treated as having no TPM key and uses the next provider in \
+                         the policy order (logged once per process)",
+                        path.parent().unwrap_or(&path).display()
+                    ),
+                );
                 false
             }
             Err(e) => return Err(Error::Provider(format!("could not check for TPM key file {}: {e}", path.display()))),
@@ -999,7 +1010,7 @@ fn open_context() -> Backend<Context> {
     };
     // Which TPM this is, for the conformance verdict below: the TCTI as
     // policy names it (resolve_tcti has just accepted it), or the default.
-    let tcti_key = crate::policy::tpm_tcti().ok().flatten().unwrap_or_else(|| DEFAULT_TCTI.to_string());
+    let tcti_key = tcti_key();
     let mut ctx = match Context::new(tcti) {
         Ok(ctx) => ctx,
         // The default device failing to open is the normal state of a host
@@ -1097,6 +1108,13 @@ fn tss2_log_exposes_secrets(value: &str) -> bool {
 /// self-test on it has actually completed. Bounded by the TCTIs a policy
 /// has named during the process's life.
 static TPM_CONFORMANCE_VERDICTS: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
+
+/// Which TPM this process reaches: the TCTI as policy names it, or the
+/// default. What per-TPM state (the conformance verdict, the session
+/// cipher) is kept under.
+fn tcti_key() -> String {
+    crate::policy::tpm_tcti().ok().flatten().unwrap_or_else(|| DEFAULT_TCTI.to_string())
+}
 
 fn cached_verdict(tcti: &str) -> Option<bool> {
     let verdicts = TPM_CONFORMANCE_VERDICTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1643,10 +1661,26 @@ fn session_encryption_enabled() -> bool {
     crate::policy::tpm_session_encryption() == crate::policy::SessionEncryption::On
 }
 
-/// Set once this process's TPM has refused AES-256 as a session cipher, so
-/// later sessions ask for AES-128 straight away instead of paying for a
-/// refusal each time. One TPM per process: policy names it.
-static AES_256_SESSIONS_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The TPMs, by TCTI, that have refused AES-256 as a session cipher, so
+/// later sessions to them ask for AES-128 straight away instead of paying
+/// for a refusal each time. Kept per TPM, as the conformance verdict is: a
+/// policy can name another TCTI during the process's life, and one TPM's
+/// refusal says nothing about another's. Bounded by the TCTIs named.
+static AES_256_REFUSED_BY: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn aes_256_refused_by(tcti: &str) -> bool {
+    AES_256_REFUSED_BY.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().any(|t| t == tcti)
+}
+
+/// Records that `tcti`'s TPM refused AES-256; `true` the first time.
+fn record_aes_256_refused(tcti: String) -> bool {
+    let mut refused = AES_256_REFUSED_BY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if refused.contains(&tcti) {
+        return false;
+    }
+    refused.push(tcti);
+    true
+}
 
 /// Whether the TPM refused `TPM2_StartAuthSession`'s symmetric parameter
 /// itself -- the algorithm (`TPM_RC_SYMMETRIC`), its key size
@@ -1674,7 +1708,6 @@ fn is_cipher_refusal(e: &tss_esapi::Error) -> bool {
 /// every session was before this -- but no lower: there is no fallback to
 /// an unencrypted session.
 fn start_encrypted_session(ctx: &mut Context, srk: KeyHandle) -> Result<AuthSession> {
-    use std::sync::atomic::Ordering;
     let mut start = |cipher: SymmetricDefinition| {
         ctx.start_auth_session(
             Some(srk), // salted: the session key depends on a secret only this TPM can unwrap
@@ -1685,16 +1718,18 @@ fn start_encrypted_session(ctx: &mut Context, srk: KeyHandle) -> Result<AuthSess
             HashingAlgorithm::Sha256,
         )
     };
-    let started = if AES_256_SESSIONS_REFUSED.load(Ordering::Relaxed) {
+    let tcti = tcti_key();
+    let started = if aes_256_refused_by(&tcti) {
         start(SymmetricDefinition::AES_128_CFB)
     } else {
         match start(SymmetricDefinition::AES_256_CFB) {
             Err(e) if is_cipher_refusal(&e) => {
-                AES_256_SESSIONS_REFUSED.store(true, Ordering::Relaxed);
-                crate::provider::log_once(
-                    log::Level::Warn,
-                    format!("hkdfguard: the TPM refused AES-256 for session encryption ({e}); using AES-128, the size every TPM has"),
-                );
+                if record_aes_256_refused(tcti.clone()) {
+                    log::warn!(
+                        "hkdfguard: the TPM at {tcti} refused AES-256 for session encryption ({e}); its sessions use \
+                         AES-128, the size every TPM has (logged once per process for each TPM)"
+                    );
+                }
                 start(SymmetricDefinition::AES_128_CFB)
             }
             other => other,
@@ -1867,6 +1902,22 @@ impl KekProvider for Tpm2Provider {
     }
 
     // No device at all: not present, unless this service has a key file.
+    // The TPM couldn't be opened and the key directory can't be read: the
+    // chain has no way to know whether this service has a key file.
+    fn passed_over_because(&self, service: &str) -> Option<String> {
+        if self.connected() {
+            return None;
+        }
+        let path = key_file_path(&key_dir().ok()?, service);
+        match std::fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Some(format!(
+                "the TPM key directory {} can't be read by this process: {e}",
+                path.parent().unwrap_or(&path).display()
+            )),
+            _ => None,
+        }
+    }
+
     fn claims_while_absent(&self, service: &str) -> Result<()> {
         match self.unreachable_for(service)? {
             Some(e) => Err(e),
@@ -3729,5 +3780,86 @@ mod tests {
             wrong[2] ^= 0xff; // corrupt the digest, keeping the alg prefix valid
             assert!(with_policy(&pin(&wrong), || prf_output(SERVICE, false, b"input")).is_err());
         });
+    }
+
+    // F3: a key directory this process can't look in, with the TPM gone:
+    // an unpinned service moves on to the next provider (D3), and the
+    // fallback record says why, naming the directory.
+    #[test]
+    #[serial]
+    #[cfg(feature = "external-secret")]
+    fn an_unreadable_key_directory_is_named_in_the_fallback_record() {
+        if crate::secure_file::skip_as_root() {
+            return;
+        }
+        const SERVICE: &str = "com.company.blindtpm";
+        with_key_dir(|dir| {
+            let mount = crate::secure_file::private_tempdir();
+            let secret = mount.path().join(SERVICE);
+            std::fs::write(&secret, crate::provider::random_kek_for_tests()).unwrap();
+            std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let doc = format!(
+                "preferred_order = [\"tpm2\", \"external-secret\"]\n[selection]\nmode = \"prefer\"\n[external_secret]\ndir = \"{}\"\n",
+                mount.path().display()
+            );
+            with_policy(&doc, || {
+                crate::provider::construct_seam::set(|t| (t == ProviderType::Tpm2).then(|| Some(Arc::new(no_device_provider()) as Arc<dyn KekProvider>)));
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+                let selected = crate::provider::select_existing(SERVICE).map(|(p, _)| p.provider_type());
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+                crate::provider::construct_seam::clear();
+                assert_eq!(selected.map_err(|e| e.to_string()), Ok(ProviderType::ExternalSecret));
+                let records = crate::audit::captured_containing(&format!("\"{SERVICE}\""));
+                let fallback: Vec<_> = records.iter().filter(|r| r.contains("event=1006 ")).collect();
+                assert_eq!(fallback.len(), 1, "{records:#?}");
+                assert!(fallback[0].contains(&dir.display().to_string()) && fallback[0].contains("can't be read"), "{}", fallback[0]);
+            });
+        });
+    }
+
+    // F3: the same with the service's TPM key pinned: the call fails, and
+    // nothing is used or created elsewhere.
+    #[test]
+    #[serial]
+    #[cfg(feature = "external-secret")]
+    fn an_unreadable_key_directory_stops_a_pinned_service() {
+        if crate::secure_file::skip_as_root() {
+            return;
+        }
+        const SERVICE: &str = "com.company.blindpinned";
+        with_key_dir(|dir| {
+            let mount = crate::secure_file::private_tempdir();
+            let secret = mount.path().join(SERVICE);
+            std::fs::write(&secret, crate::provider::random_kek_for_tests()).unwrap();
+            std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let doc = format!(
+                "preferred_order = [\"tpm2\", \"external-secret\"]\n[selection]\nmode = \"prefer\"\n[external_secret]\ndir = \"{}\"\n\
+                 [tpm.pinned_names]\n\"{SERVICE}\" = \"000b{}\"\n",
+                mount.path().display(),
+                "00".repeat(32)
+            );
+            with_policy(&doc, || {
+                crate::provider::construct_seam::set(|t| (t == ProviderType::Tpm2).then(|| Some(Arc::new(no_device_provider()) as Arc<dyn KekProvider>)));
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+                let selected = crate::provider::select_existing(SERVICE).map(|_| ());
+                let created = crate::provider::create_kek(SERVICE).map(|_| ());
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+                crate::provider::construct_seam::clear();
+                assert!(matches!(selected, Err(Error::Provider(_))), "{selected:?}");
+                assert!(matches!(created, Err(Error::Provider(_))), "{created:?}");
+            });
+        });
+    }
+
+    // N6: one TPM refusing AES-256 sessions brings only its own sessions
+    // down to AES-128, and is said once.
+    #[test]
+    fn an_aes_256_refusal_is_kept_per_tpm() {
+        let (a, b) = ("swtpm:host=aes-test-a".to_string(), "swtpm:host=aes-test-b".to_string());
+        assert!(!aes_256_refused_by(&a) && !aes_256_refused_by(&b));
+        assert!(record_aes_256_refused(a.clone()), "the first refusal is new");
+        assert!(!record_aes_256_refused(a.clone()), "and said once");
+        assert!(aes_256_refused_by(&a));
+        assert!(!aes_256_refused_by(&b), "another TPM still asks for AES-256");
     }
 }
