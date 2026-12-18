@@ -36,7 +36,8 @@ states the invariant it relies on, and each invariant was checked against
 the code that establishes it. Miri, Rust's undefined-behaviour checker,
 ran every test it can execute in the modules that hold pointer or memory
 logic. For 0.9.2 it found one aliasing error in a test's own call (see
-"Miri results"), since fixed, and nothing in the library.
+"Miri results"), since fixed, and nothing in the library. For 0.9.4 every
+module was run again, with three modules added; it found nothing.
 
 The 0.9.1 audit changed no behaviour. It added four missing safety
 comments, corrected one, and added `cfg(miri)` accommodations that exist
@@ -450,7 +451,8 @@ In tests only (`src/delivery/review.rs`), four more blocks: volatile
 writes and reads of the test thread's own stack, to scrub it and then
 scan its dead frames, and a `flock` on a descriptor the test owns.
 
-What was not done: the delivery tests were not run under Miri. They need
+What was not done: apart from `delivery::wiped_stack` (see "Miri
+results"), the delivery tests were not run under Miri. They need
 real files, locks and a clock, and an ML-DSA-87 signature takes Miri
 minutes; the new blocks are covered by the review above and, natively,
 by the tests in `src/delivery/tests.rs`, `src/delivery/wiped_stack.rs`
@@ -546,26 +548,33 @@ harness.
 
 ## Miri results
 
-For 0.9.3 (2026-12-14), the modules whose `unsafe` code is new or moved
-were run; for 0.9.2 (2026-11-19, nightly `rustc 1.102.0-nightly (65ce8611f
-2026-11-18)`), the modules whose `unsafe` code changed or which exercise
-it were run again; the others are as 0.9.1 left them. Miri found nothing
-in 0.9.3.
+For 0.9.4 (2026-12-18, nightly `rustc 1.102.0-nightly (995a63205
+2026-12-14)`), every module below was run again, with `key_dir`,
+`provider::external_secret` and `delivery::wiped_stack` run under Miri
+for the first time. Miri found nothing. Earlier runs: 0.9.3 (2026-12-14)
+the modules whose `unsafe` code was new or moved, 0.9.2 (2026-11-19) the
+modules whose `unsafe` code changed, and 0.9.1 the rest.
 
-| Module | Under Miri | Notes |
+| Module | Under Miri (0.9.4) | Notes |
 |---|---|---|
-| `secure_pages` | 1 passed (0.9.3) | 2026-12-14, nightly `cargo 1.102.0-nightly (f93c676e3 2026-11-15)`. The mapping, its zeroed start and `contains`; the 2 tests of advice, guard pages and locking need system calls Miri lacks and aren't built under it |
-| `provider::ephemeral` | 13 passed (0.9.3) | Again after its pages moved onto `secure_pages`: the mapping, `block()` and `slot()`, the marker check, and the forked-child store's `discard` |
-| `aead::keys` | 2 passed (0.9.3) | The budget counter and registry. `aead::format` has no `unsafe` code; the session tests (`aead::tests`) need `mlock`, `pthread_atfork`, `clock_gettime(CLOCK_BOOTTIME)`, threads and real key files, which Miri can't run: for `aead::cache` and `aead::slab` the review above is the check, with the fork, smaps and soak tests under the ordinary build |
-| C ABI (`ffi_tests`) | 65 passed (0.9.2) | 4 ignored under Miri: 3 assert wall-clock speed, 1 needs the passwd database. About 20 minutes. Includes the secret functions and their in-place unwrap |
-| `provider::ephemeral` | 13 passed (after 0.9.2) | Run again on 2026-11-20 (nightly `6905905bb 2026-11-19`) after the page marker and `block()` were added. Includes the `mmap` pages, `block()` and `slot()`, the marker check, and the forked-child store's `discard` |
-| `key_file` | 46 passed (0.9.2) | 3 ignored: 2 need the passwd database, 1 makes a FIFO. About 80 minutes |
-| `secure_file` | 25 passed (0.9.2) | 3 ignored: 1 makes a FIFO, 2 set a real ACL |
-| `security_model` | 8 passed (0.9.2) | 4 ignored: they need the passwd or group database. First run under Miri in 0.9.2 |
-| `payload` | 8 passed (0.9.1) | |
-| `crypto` | 31 passed (0.9.1) | About an hour: AES-GCM and HMAC fully interpreted. No `unsafe` code of its own |
-| `provider::tpm_key_file` | 7 passed (0.9.1) | |
-| `audit` | 10 passed (0.9.1) | 1 ignored: opens a Unix datagram socket |
+| C ABI (`ffi_tests`) | 66 passed | 4 ignored: 3 assert wall-clock speed, 1 needs the passwd database. About 15 minutes. Includes the secret functions and their in-place unwrap |
+| `key_file` | 47 passed | 4 ignored: 2 need the passwd database, 1 makes a FIFO, 1 reads `/proc` and `/dev`. About two hours |
+| `crypto` | 43 passed | 1 ignored: it prints the known-answer values and checks nothing. About two hours: AES-GCM and HMAC fully interpreted. No `unsafe` code of its own |
+| `provider::external_secret` | 33 passed | First run under Miri. About 13 minutes |
+| `secure_file` | 28 passed | 4 ignored: 2 set an extended attribute (a real ACL), 1 makes a FIFO, 1 needs real file ownership and the read-only-mount seam |
+| `audit` | 15 passed | 4 ignored: they open Unix datagram or stream sockets. About 5 minutes |
+| `provider::ephemeral` | 13 passed | The mapping, `block()` and `slot()`, the marker check, and the forked-child store's `discard`. About 5 minutes |
+| `payload` | 10 passed | |
+| `security_model` | 9 passed | 5 ignored: they look users or groups up through NSS |
+| `provider::tpm_key_file` | 7 passed | |
+| `aead::keys` | 2 passed | The budget counter and registry. `aead::format` has no `unsafe` code; the session tests (`aead::tests`) need `mlock`, `pthread_atfork`, `clock_gettime(CLOCK_BOOTTIME)`, threads and real key files, which Miri can't run: for `aead::cache` and `aead::slab` the review above is the check, with the fork, smaps and soak tests under the ordinary build |
+| `key_dir` | 2 passed | First run under Miri. 2 ignored: the lock opens with flags Miri doesn't support, and the writer `fsync`s a directory. For `flock` and the atomic write the review above is the check |
+| `delivery::wiped_stack` | 2 passed | First run under Miri: the closure's result and a panic come back. 4 ignored: 2 fork, and 2 test the protected stack failing, which under Miri `run` never builds (see "`cfg(miri)` accommodations") |
+| `secure_pages` | 1 passed | The mapping, its zeroed start and `contains`; the 2 tests of advice, guard pages and locking need system calls Miri lacks and aren't built under it |
+
+Six `cfg_attr(miri, ignore)` marks were added for this run, in
+`key_dir` and `delivery::wiped_stack`, so that each module runs to the
+end under Miri instead of stopping at the first unsupported call.
 
 **What the 0.9.2 run found.** One Stacked Borrows violation, in a test,
 not the library: `ffi_secret_round_trip_and_contract` passed one buffer
@@ -621,13 +630,16 @@ require (see `src/test_tmp.rs`):
 rustup component add miri --toolchain nightly
 export HKDFGUARD_TEST_TMPDIR=$HOME/.cache/hkdfguard-test-tmp   # 0700, private chain
 export MIRIFLAGS=-Zmiri-disable-isolation
-for m in ffi_tests payload:: crypto:: provider::ephemeral provider::tpm_key_file key_file:: secure_file:: security_model:: audit:: secure_pages:: aead::keys::; do
+for m in ffi_tests payload:: crypto:: provider::ephemeral provider::tpm_key_file key_file:: secure_file:: security_model:: audit:: secure_pages:: aead::keys:: key_dir:: provider::external_secret delivery::wiped_stack; do
     cargo +nightly miri test --lib "$m" -- --test-threads=1
 done
 ```
 
 One Miri process per module, because Miri stops the whole test binary at
-the first unsupported operation. A full pass takes several hours. Every
+the first unsupported operation. A full pass takes several hours run one
+after another. Modules can run in parallel, each with its own
+`CARGO_TARGET_DIR`; don't copy one target directory to make another,
+because build scripts record absolute paths in it. Every
 directory above `HKDFGUARD_TEST_TMPDIR` must be writable by its owner
 only (`~/.cache` included: a `002` umask leaves it group-writable, and
 the tests then refuse to start).

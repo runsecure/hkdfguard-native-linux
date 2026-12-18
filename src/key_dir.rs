@@ -443,6 +443,7 @@ mod tests {
 
     #[test]
     #[serial]
+    #[cfg_attr(miri, ignore = "opens with flags Miri doesn't support (0x900)")]
     fn the_lock_is_its_owner_s_file_and_the_wait_for_it_is_bounded() {
         let _policy = TestPolicy::minimal();
         let dir = crate::secure_file::private_tempdir();
@@ -473,6 +474,7 @@ mod tests {
 
     #[test]
     #[serial]
+    #[cfg_attr(miri, ignore = "fsyncs a directory, which Miri can't")]
     fn the_writer_never_leaves_a_partial_file_and_replaces_only_when_asked() {
         let _policy = TestPolicy::minimal();
         let dir = crate::secure_file::private_tempdir();
