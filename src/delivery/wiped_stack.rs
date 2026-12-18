@@ -250,6 +250,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg_attr(miri, ignore = "under Miri `run` calls the closure directly, so there is no protected stack to fail")]
     fn a_stack_that_cannot_be_used_fails_the_call_without_running_it() {
         for fault in [test_seams::Fault::ThreadNotStarted, test_seams::Fault::JobNotRun] {
             test_seams::fail_next(fault);
@@ -266,6 +267,7 @@ mod tests {
     // into RAM was used anyway, whatever the policy required.
     #[test]
     #[serial_test::serial]
+    #[cfg_attr(miri, ignore = "under Miri `run` calls the closure directly, so there is no protected stack to fail")]
     fn a_stack_that_cannot_be_locked_follows_require_locked_memory() {
         use crate::policy::test_support::TestPolicy;
         use crate::secure_pages::test_seams::set_mlock_fails;
@@ -318,6 +320,7 @@ mod tests {
     // process: glibc keeps a thread's control block at the top of a stack
     // it was given, and walks every thread's in the child of a fork.
     #[test]
+    #[cfg_attr(miri, ignore = "forks, which Miri can't")]
     fn a_fork_during_a_key_operation_leaves_a_working_child() {
         use std::sync::atomic::{AtomicBool, Ordering};
         static STOP: AtomicBool = AtomicBool::new(false);
@@ -349,6 +352,7 @@ mod tests {
     // The gate itself, shown directly: a fork taken while an operation is
     // on its stack returns only once the operation has finished.
     #[test]
+    #[cfg_attr(miri, ignore = "forks, which Miri can't")]
     fn a_fork_waits_for_a_key_operation_to_finish() {
         use std::sync::atomic::{AtomicBool, Ordering};
         static STARTED: AtomicBool = AtomicBool::new(false);
