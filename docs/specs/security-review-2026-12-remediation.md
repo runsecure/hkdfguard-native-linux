@@ -533,6 +533,13 @@ unaffected.
 
 **Tests.** The reproduction, then the refusal; a normal Secret-volume layout still opens.
 
+**Result: not reproduced; closed (§11 Q3).** With `fs.protected_hardlinks=1`, the
+default here and on every supported distribution, the kernel lets a user link only a
+file they own or can both read and write. A file they own fails the owner check, and
+one they can write fails the mode or ACL check, so no file that passes can be planted.
+On the test host `ln` of root's `0644` files on the same filesystem fails with `EPERM`.
+Turning the sysctl off, and making the two mounts, need root. No change was made.
+
 ### F14. The FUSE check covers the file but not its directories (not verified)
 
 **Where:** `src/secure_file.rs:573-612` (`check_filesystem`) and the directory walk in
@@ -546,6 +553,13 @@ all when no component is on FUSE.
 **Tests.** `fuse_server` already has table tests. Add a walk test with an injected
 `statfs` result for one ancestor. The real-mount test that exists for files (it needs
 `fusermount`) is extended to a directory where the host allows it.
+
+**Result: reproduced and fixed.** `judge_dir` never asked which filesystem a directory
+was on. With a seam reporting an ancestor as FUSE served by an untrusted uid, the walk
+accepted it. Every directory judged now gets the file rule first, as `DirProblem::Fuse`.
+`mountinfo` is read once per walk, and not at all off FUSE. The real-mount test also
+judges the mount's own directory; the test host has no readable FUSE file, so it skips
+there.
 
 ### F15. Deployer membership trusts the account databases unexamined (not verified)
 
@@ -567,6 +581,11 @@ trusted.
 **Tests.** With the three paths redirected through a test seam to files in a temp
 directory: a group-writable `passwd` makes `is_deployer` false for a uid it would
 otherwise accept.
+
+**Result: reproduced in those terms and fixed.** A group-writable `passwd` left the uid
+a deployer. The check runs once per `Trust`, the first time a deployer is asked about.
+While it fails, group-writer trust is withdrawn as well as owner trust, since group
+membership comes from the same files. The warning is logged once per process.
 
 ### F16. PKCS#11: a caller holding a stale PIN can clear the rejected-PIN latch
 
@@ -627,7 +646,7 @@ Changes:
 | N4 | `for_unwrap` constructs the provider before the policy refusals (`src/provider/mod.rs:788-802`). | Evaluate `allowed_types` and `bound_elsewhere` first; construct the provider only if they pass. |
 | N6 | The TPM session downgrade to AES-128 latches process-wide on one error (`src/provider/tpm2.rs:1649`, `:1688-1699`). | Key the latch by TCTI string, as the conformance verdict is. Log the downgrade once as a warning. |
 | N7 | `log_once` calls the host logger while holding its mutex (`src/provider/mod.rs:418-427`). | Record the message, release the mutex, then log. |
-| N8 | `remove_service_files` can unlink a per-service lock file that another process holds. | Take the lock before removing the service's files, and leave the lock file in place. |
+| N8 | `remove_service_files` can unlink a per-service lock file that another process holds. | Take the lock before removing the service's files, and leave the lock file in place. Done: the lock is taken without waiting, to keep the first review's R5 (no deployer can stall a retirement). While a delivery holds it, the `.state` file is left and reported; the `.dk` files are root's and are removed either way. |
 | N9 | `signer-key create` removes a failed signing-seed file with a plain unlink (`src/bin/hkdfguard.rs:3227`). | Use `remove_created_file`: overwrite, then remove, after checking it is the inode just created. |
 | N10 | `check_protections` re-checks fewer attributes than `generate_key` sets (`src/provider/pkcs11.rs:1528-1545`, `:1590-1609`). | Re-check `Verify`, `Encrypt`, `Decrypt`, `Wrap` and `Unwrap` are false, where the token reports them. |
 | N11 | The release workflow's attestation self-check omits `--source-ref`. | Add it, matching the README's consumer command. |
@@ -713,3 +732,5 @@ this document is Linux only.
 2. F15: whether any supported deployment resolves deployer groups from a directory
    service, where the three-file check says nothing about the real source.
 3. F13 and F14 may not reproduce. If they do not, record that here and close them.
+   Answer: F13 did not reproduce under `fs.protected_hardlinks=1` and is closed (see
+   F13). F14 did reproduce and is fixed. F12, N8 and F15 reproduced and are fixed.

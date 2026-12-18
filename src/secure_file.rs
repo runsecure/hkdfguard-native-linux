@@ -208,6 +208,7 @@ pub fn check_dir_chain_trusting(dir: &Path, trust: &dyn PrincipalTrust) -> io::R
                     format!("writable by group or others (mode {mode:o}{sticky}), so entries could be created or replaced in it")
                 }
                 DirProblem::Acl(problem) => format!("{problem}, so entries could be created or replaced in it"),
+                DirProblem::Fuse(problem) => problem,
             };
             Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("directory {}: {what}", d.display())))
         }
@@ -231,6 +232,10 @@ pub enum DirProblem {
     /// A POSIX ACL entry gives write access to someone `trust` doesn't
     /// accept; says whom.
     Acl(String),
+    /// It is on a FUSE filesystem whose server `trust` doesn't accept, or
+    /// whose server couldn't be identified: its owner, mode and entries are
+    /// whatever that server says. Says which.
+    Fuse(String),
 }
 
 /// Whether one directory is trustworthy under `trust`: a directory, owned
@@ -239,11 +244,22 @@ pub enum DirProblem {
 /// not, nor through a POSIX ACL entry -- unless it is sticky and on a
 /// read-only mount.
 /// The one rule every directory check in this crate, and the CLI's, applies.
+/// On a FUSE filesystem, its server is held to the owner rule first, as
+/// [`check_filesystem`] holds a file's (security review F14).
 pub fn judge_dir(dir: &Path, trust: &dyn PrincipalTrust) -> Result<(), DirProblem> {
+    judge_dir_with(dir, trust, &mut None)
+}
+
+// [`judge_dir`], with the `mountinfo` text read for an earlier directory
+// of the same walk, if any: read at most once per walk, and only once a
+// directory is found on FUSE.
+fn judge_dir_with(dir: &Path, trust: &dyn PrincipalTrust, mounts: &mut Option<String>) -> Result<(), DirProblem> {
     let meta = std::fs::metadata(dir).map_err(|e| DirProblem::Unexaminable(e.to_string()))?;
     if !meta.is_dir() {
         return Err(DirProblem::NotADirectory);
     }
+    // Before anything else the filesystem reports is believed.
+    check_dir_filesystem(dir, meta.dev(), trust, mounts)?;
     if !trust.trusts_owner(meta.uid()) {
         return Err(DirProblem::Owner(meta.uid()));
     }
@@ -268,7 +284,8 @@ pub fn judge_dir(dir: &Path, trust: &dyn PrincipalTrust) -> Result<(), DirProble
 /// The first of `dir` and its ancestors, up to `/`, that [`judge_dir`]
 /// refuses, and why; `None` if every one passes. `dir` must be canonical.
 pub fn first_untrusted_dir(dir: &Path, trust: &dyn PrincipalTrust) -> Option<(std::path::PathBuf, DirProblem)> {
-    dir.ancestors().find_map(|d| judge_dir(d, trust).err().map(|problem| (d.to_path_buf(), problem)))
+    let mut mounts = None;
+    dir.ancestors().find_map(|d| judge_dir_with(d, trust, &mut mounts).err().map(|problem| (d.to_path_buf(), problem)))
 }
 
 /// Most symbolic links [`resolve_trusted`] follows in one path: Linux's
@@ -588,27 +605,89 @@ pub fn check_filesystem(file: &File, trust: &dyn PrincipalTrust, proc_root: &Pat
             return Ok(());
         }
         let dev = file.metadata().map_err(|e| denied(format!("could not stat the opened file: {e}")))?.dev();
-        let mounts = std::fs::read_to_string(proc_root.join("self/mountinfo")).map_err(|e| {
-            denied(format!(
-                "it is on a FUSE filesystem, and who serves it could not be read from {}/self/mountinfo: {e}",
-                proc_root.display()
-            ))
-        })?;
-        match fuse_server(&mounts, dev) {
-            Some(FuseServer::Hypervisor) => Ok(()),
-            Some(FuseServer::Uid(uid)) if trust.trusts_owner(uid) => Ok(()),
-            Some(FuseServer::Uid(uid)) => Err(denied(format!(
-                "it is on a FUSE filesystem served by uid {uid}, which is not an allowed owner: its contents and its \
-                 reported owner and mode are whatever that user's process says they are"
-            ))),
-            None => Err(denied("it is on a FUSE filesystem whose mount, and so whose server, could not be identified".into())),
-        }
+        let mounts = read_mountinfo(proc_root).map_err(denied)?;
+        fuse_verdict(&mounts, dev, trust).map_err(denied)
     }
     #[cfg(not(all(target_os = "linux", not(miri))))]
     {
         // Elsewhere there is no FUSE to ask about; and Miri, which runs
         // the tests to check `unsafe` code, can't call fstatfs.
         let _ = (file, trust, proc_root);
+        Ok(())
+    }
+}
+
+// `<proc>/self/mountinfo`, or why it couldn't be read.
+#[cfg(all(target_os = "linux", not(miri)))]
+fn read_mountinfo(proc_root: &Path) -> Result<String, String> {
+    #[cfg(test)]
+    if let Some(text) = test_fuse::mountinfo() {
+        return Ok(text);
+    }
+    std::fs::read_to_string(proc_root.join("self/mountinfo")).map_err(|e| {
+        format!("it is on a FUSE filesystem, and who serves it could not be read from {}/self/mountinfo: {e}", proc_root.display())
+    })
+}
+
+// Whether `trust` accepts the server of the FUSE filesystem with device
+// number `dev`, as `mounts` (a `mountinfo` text) names it.
+#[cfg(all(target_os = "linux", not(miri)))]
+fn fuse_verdict(mounts: &str, dev: u64, trust: &dyn PrincipalTrust) -> Result<(), String> {
+    match fuse_server(mounts, dev) {
+        Some(FuseServer::Hypervisor) => Ok(()),
+        Some(FuseServer::Uid(uid)) if trust.trusts_owner(uid) => Ok(()),
+        Some(FuseServer::Uid(uid)) => Err(format!(
+            "it is on a FUSE filesystem served by uid {uid}, which is not an allowed owner: its contents and its \
+             reported owner and mode are whatever that user's process says they are"
+        )),
+        None => Err("it is on a FUSE filesystem whose mount, and so whose server, could not be identified".into()),
+    }
+}
+
+// [`check_filesystem`]'s rule for a directory, found by path: it is
+// canonical, and its ancestors are judged too. `mounts` is the walk's
+// `mountinfo`, read here the first time a directory is on FUSE.
+fn check_dir_filesystem(dir: &Path, dev: u64, trust: &dyn PrincipalTrust, mounts: &mut Option<String>) -> Result<(), DirProblem> {
+    #[cfg(all(target_os = "linux", not(miri)))]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let on_fuse = {
+            #[cfg(test)]
+            let seam = test_fuse::on_fuse(dir);
+            #[cfg(not(test))]
+            let seam = None;
+            match seam {
+                Some(on_fuse) => on_fuse,
+                None => {
+                    let c_path = std::ffi::CString::new(dir.as_os_str().as_bytes())
+                        .map_err(|_| DirProblem::Unexaminable("a NUL byte in its path".into()))?;
+                    // SAFETY: an all-zero `statfs` is a valid out-parameter (plain integers).
+                    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+                    // SAFETY: c_path is a valid NUL-terminated string; `st` is a
+                    // properly sized out-parameter that statfs fully initializes
+                    // on success, and is read only then.
+                    if unsafe { libc::statfs(c_path.as_ptr(), &mut st) } != 0 {
+                        let e = io::Error::last_os_error();
+                        return Err(DirProblem::Unexaminable(format!("could not tell which filesystem it is on: {e}")));
+                    }
+                    #[allow(clippy::unnecessary_cast)] // `f_type`'s width and sign differ by target
+                    let on_fuse = st.f_type as u64 == FUSE_SUPER_MAGIC;
+                    on_fuse
+                }
+            }
+        };
+        if !on_fuse {
+            return Ok(());
+        }
+        if mounts.is_none() {
+            *mounts = Some(read_mountinfo(Path::new("/proc")).map_err(DirProblem::Fuse)?);
+        }
+        fuse_verdict(mounts.as_deref().unwrap_or_default(), dev, trust).map_err(DirProblem::Fuse)
+    }
+    #[cfg(not(all(target_os = "linux", not(miri))))]
+    {
+        // As for files: no FUSE elsewhere, and no statfs under Miri.
+        let _ = (dir, dev, trust, mounts);
         Ok(())
     }
 }
@@ -683,6 +762,61 @@ fn on_read_only_mount(path: &Path) -> bool {
         return false;
     }
     st.f_flag & libc::ST_RDONLY != 0
+}
+
+/// Test-only: directories to treat as on a FUSE filesystem, and the
+/// `mountinfo` text naming its server, which a test can't otherwise arrange
+/// (a FUSE server that reports a directory as root's is the attack, and
+/// needs a FUSE library to write). Per thread, so no other test sees them.
+#[cfg(test)]
+pub(crate) mod test_fuse {
+    use std::cell::{Cell, RefCell};
+    use std::os::unix::fs::MetadataExt;
+    use std::path::{Path, PathBuf};
+
+    thread_local! {
+        static DIRS: RefCell<Option<(Vec<PathBuf>, String)>> = const { RefCell::new(None) };
+        static READS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Until the guard is dropped: `dirs` are on a FUSE filesystem (the
+    /// device of the first) served by `uid`.
+    pub(crate) fn serve(dirs: &[&Path], uid: u32) -> Guard {
+        let dev = std::fs::metadata(dirs[0]).unwrap().dev();
+        let (major, minor) = (((dev >> 32) & 0xffff_f000) | ((dev >> 8) & 0xfff), ((dev >> 12) & 0xffff_ff00) | (dev & 0xff));
+        let mountinfo = format!(
+            "36 25 {major}:{minor} / {} rw,nosuid,nodev - fuse.lies lies rw,user_id={uid},group_id={uid}\n",
+            dirs[0].display()
+        );
+        DIRS.with(|d| *d.borrow_mut() = Some((dirs.iter().map(|d| d.to_path_buf()).collect(), mountinfo)));
+        READS.with(|r| r.set(0));
+        Guard
+    }
+
+    pub(crate) struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            DIRS.with(|d| *d.borrow_mut() = None);
+        }
+    }
+
+    /// How many times `mountinfo` was read since [`serve`].
+    pub(crate) fn mountinfo_reads() -> usize {
+        READS.with(Cell::get)
+    }
+
+    /// `Some(on FUSE)` for a path while a [`serve`] guard is alive.
+    pub(super) fn on_fuse(dir: &Path) -> Option<bool> {
+        DIRS.with(|d| d.borrow().as_ref().map(|(dirs, _)| dirs.iter().any(|d| d == dir)))
+    }
+
+    pub(super) fn mountinfo() -> Option<String> {
+        let text = DIRS.with(|d| d.borrow().as_ref().map(|(_, m)| m.clone()));
+        if text.is_some() {
+            READS.with(|r| r.set(r.get() + 1));
+        }
+        text
+    }
 }
 
 /// Test-only: directories to treat as on a read-only mount, which a test
@@ -1480,6 +1614,45 @@ mod tests {
 
     #[test]
     #[cfg(all(target_os = "linux", not(miri)))]
+    fn a_directory_on_a_fuse_mount_is_judged_by_who_serves_it() {
+        // Security review F14: a FUSE server says what each directory's
+        // owner, mode and ACL are, so they mean nothing unless the server
+        // is trusted -- for every directory the walk judges, as for the
+        // file at its end.
+        let base = private_tempdir();
+        let dir = base.path().join("keys");
+        std::fs::create_dir(&dir).unwrap();
+        let me = unsafe { libc::geteuid() };
+        let stranger = me.wrapping_add(1).max(1);
+        let trust = Owner::RootOrCurrentUser;
+        check_dir_chain_trusting(&dir, &trust).expect("an ordinary private directory passes");
+
+        {
+            let _fuse = test_fuse::serve(&[base.path(), &dir], stranger);
+            let err = check_dir_chain_trusting(&dir, &trust).expect_err("served by a user the trust does not accept");
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+            assert!(err.raw_os_error().is_none(), "{err}");
+            assert!(err.to_string().contains(&format!("FUSE filesystem served by uid {stranger}")), "{err}");
+            assert_eq!(test_fuse::mountinfo_reads(), 1, "mountinfo is read once per walk");
+            assert!(matches!(judge_dir(base.path(), &trust), Err(DirProblem::Fuse(_))));
+            assert!(resolve_trusted(&dir.join("k"), &trust).is_err(), "nor is a path resolved through it");
+        }
+        {
+            let _fuse = test_fuse::serve(&[&dir], me);
+            check_dir_chain_trusting(&dir, &trust).expect("served by a user the trust accepts");
+        }
+        {
+            let _fuse = test_fuse::serve(&[&dir], 0);
+            check_dir_chain_trusting(&dir, &Owner::RootOrCurrentUser).expect("served by root");
+            let elsewhere = private_tempdir();
+            let _fuse = test_fuse::serve(&[elsewhere.path()], stranger);
+            check_dir_chain_trusting(&dir, &trust).unwrap();
+            assert_eq!(test_fuse::mountinfo_reads(), 0, "not read at all when nothing is on FUSE");
+        }
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", not(miri)))]
     fn a_file_on_a_fuse_mount_is_judged_by_who_serves_it() {
         // Whatever FUSE mount this host has that this user can read a
         // file on (a desktop's document portal, an sshfs or NTFS mount);
@@ -1517,6 +1690,10 @@ mod tests {
             assert!(err.raw_os_error().is_none() && err.to_string().contains("FUSE"), "{err}");
             let err = check_filesystem(&file, &Only(uid), Path::new("/nonexistent-hkdfguard-proc")).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "without /proc nobody can be shown to serve it");
+            // The mount's own directory, through the real statfs: refused
+            // for its server before its reported owner is even looked at.
+            let refused = judge_dir(Path::new(&mount_point), &Only(uid.wrapping_add(1)));
+            assert!(matches!(&refused, Err(DirProblem::Fuse(p)) if p.contains(&format!("served by uid {uid}"))), "{refused:?}");
             return;
         }
         eprintln!("skipping: no readable file on a FUSE mount on this host");

@@ -2021,7 +2021,12 @@ Once the KEK is retired, `retire` also removes the service's envelope
 delivery files (`<service>.dk`, `<service>.dk-prev` and
 `state/<service>.state` in the delivery directory): the delivery keys were
 sealed under that KEK and can never be opened again. A file that can't be
-removed is reported in the log, and does not undo the retirement.
+removed is reported in the log, and does not undo the retirement. The
+state file is removed only under the service's delivery lock, which
+`retire` does not wait for: while a delivery to the service holds it, the
+state file is left and reported, for you to delete once that delivery
+has finished. The lock file itself (`state/<service>.lock`) is never
+removed.
 
 `retire` exists only in the CLI. It is not part of the C API, so no
 application linking the library can delete a KEK. Under the production

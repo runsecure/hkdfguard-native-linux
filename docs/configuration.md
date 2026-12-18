@@ -124,9 +124,11 @@ policy, so a service kept in either needs its pin before it works (see
   serving it reports, and `fusermount` lets any user serve one. The
   library reads who serves the mount (`user_id=` in
   `/proc/self/mountinfo`) and requires root; virtiofs, which only root can
-  mount, passes. This applies to every file the library reads. For key
-  files under the developer security model, a mount served by the
-  process's own user passes too.
+  mount, passes. This applies to every file the library reads, and to
+  every directory deciding what its path names, since such a directory's
+  owner and mode are the server's to report as well. For key files under
+  the developer security model, a mount served by the process's own user
+  passes too.
 - A file that is missing, wrongly owned, too broadly writable, unreadable
   or malformed makes every operation fail, rather than falling back to the
   defaults. Deleting or breaking the policy can never switch it off.
@@ -820,6 +822,17 @@ Under **production**:
   over-broad -- `root`, `users`, `nogroup`, `nobody`, `wheel`, `sudo`,
   `adm`, `staff`, or gid 0 or 65534 -- fails every key-file read with
   `HKDFGUARD_ERR_LINUX_GROUP_INVALID` (-80), which refines -9.
+- **Deployers count only while the account databases are root's.**
+  Membership comes from `/etc/passwd` and `/etc/group`, and
+  `/etc/nsswitch.conf` decides where else it is looked up; whoever can
+  write them can make themselves a deployer. So each, and `/etc` and `/`,
+  must pass the policy file's rule: owned by root and writable by nobody
+  else, with no ACL entry granting write. If one doesn't (a container image
+  that makes `/etc/passwd` group-writable so an arbitrary uid can add
+  itself, say), nobody is a deployer: only root's key files are trusted,
+  and the library logs one warning naming the file. A directory service
+  `nsswitch.conf` names (LDAP, sssd) is trusted as the administrator's
+  choice: this check says nothing about it.
 - **Whose key files are trusted.** `hkdfguard_open_file` accepts a key
   file only if it, and every directory deciding what its path names, is
   owned by root or a deployer, and writable by nobody else: never by
@@ -1236,7 +1249,10 @@ being delivered again to put a retired DEK back. Three consequences:
   Someone who is neither root nor a deployer cannot change the file.
 
 `hkdfguard retire`, which deletes a service's KEK, also removes its `.dk`,
-`.dk-prev` and `.state` files.
+`.dk-prev` and `.state` files. It removes the `.state` file only if it can
+take the service's delivery lock at once; while a delivery holds it, the
+file is left and reported, so a deployer can't stall the retirement. The
+`.lock` file stays: a delivery could be holding a lock on it.
 
 ## Policy reference
 

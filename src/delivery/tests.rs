@@ -1035,6 +1035,34 @@ fn a_missing_delivery_directory_says_how_to_create_it() {
     assert!(e.message.contains("does not exist") && e.message.contains("install -d -m 0750"), "{}", e.message);
 }
 
+// F12 of the December 2026 review, for the delivery directory.
+#[test]
+#[serial]
+fn a_delivery_directory_reached_through_a_link_others_could_retarget_is_refused() {
+    let service = "com.company.dklinked";
+    let host = fresh_host(service);
+    let shared = crate::secure_file::private_tempdir();
+    let link = shared.path().join("delivery");
+    std::os::unix::fs::symlink(host.dir.path(), &link).unwrap();
+    let _policy = TestPolicy::write(&Host::policy_text(&link, "", &[]));
+    chmod(shared.path(), 0o777);
+    let e = create_delivery_key(service).map(|_| ());
+    chmod(shared.path(), 0o700);
+    let e = e.expect_err("a link in a directory others can write must be refused");
+    assert_eq!(e.status, status::FILE_UNTRUSTED, "{}", e.message);
+    assert!(e.message.starts_with("delivery directory") && e.message.contains("can't be trusted"), "{}", e.message);
+    assert!(!host.path(&format!("{service}.dk")).exists(), "nothing created");
+    // Nor does retiring the KEK remove anything through it.
+    let _real = TestPolicy::write(&Host::policy_text(host.dir.path(), "", &[]));
+    create_delivery_key(service).unwrap();
+    drop(_real);
+    chmod(shared.path(), 0o777);
+    let problems = host::remove_service_files(service);
+    chmod(shared.path(), 0o700);
+    assert!(problems.len() == 1 && problems[0].contains("can't be trusted"), "{problems:?}");
+    assert!(host.path(&format!("{service}.dk")).exists(), "untouched");
+}
+
 #[test]
 #[serial]
 fn retiring_the_kek_removes_the_service_s_delivery_files_and_no_other_service_s() {
@@ -1052,7 +1080,10 @@ fn retiring_the_kek_removes_the_service_s_delivery_files_and_no_other_service_s(
     assert!(files(service).iter().all(|f| host.path(f).exists()));
 
     assert_eq!(host::remove_service_files(service), Vec::<String>::new());
-    assert!(files(service).iter().all(|f| !host.path(f).exists()));
+    let all = files(service);
+    let (removed, lock) = all.split_at(3);
+    assert!(removed.iter().all(|f| !host.path(f).exists()));
+    assert!(host.path(&lock[0]).exists(), "the delivery lock is never removed (N8)");
     assert!(files(other).iter().all(|f| host.path(f).exists()), "another service's files are left alone");
     // Again, with nothing left: nothing to report.
     assert_eq!(host::remove_service_files(service), Vec::<String>::new());
@@ -1505,6 +1536,38 @@ fn a_delivery_waits_for_the_service_s_lock_and_then_gives_up() {
     assert!(e.message.contains(&format!("the delivery lock of service \"{ORDERS}\"")) && e.message.contains("still held"), "{}", e.message);
     drop(held);
     accept(ORDERS, &Sealed::new(ORDERS, 2).bytes());
+}
+
+// N8 of the December 2026 review: retiring a KEK unlinked the service's
+// delivery lock file while a delivery held the lock. The next delivery
+// then made a new file and took a lock of its own on it: two holders.
+#[test]
+#[serial]
+fn retiring_a_kek_leaves_the_delivery_lock_a_delivery_holds_and_its_state() {
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::io::AsRawFd;
+    let host = Host::with_vector_key(&[ORDERS]);
+    let _now = test_seams::set_now(vector_now());
+    accept(ORDERS, &Sealed::new(ORDERS, 1).bytes());
+    let (lock_path, state_path) = (host.path(&format!("state/{ORDERS}.lock")), host.path(&format!("state/{ORDERS}.state")));
+    let held = std::fs::File::open(&lock_path).unwrap();
+    // SAFETY (test only): a descriptor this test owns, and integer flags.
+    assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+
+    let started = std::time::Instant::now();
+    let problems = host::remove_service_files(ORDERS);
+    assert!(started.elapsed() < std::time::Duration::from_secs(1), "a held lock never stalls retirement: {:?}", started.elapsed());
+    let lock_now = std::fs::metadata(&lock_path).map(|m| m.ino());
+    assert_eq!(lock_now.ok(), Some(held.metadata().unwrap().ino()), "the held lock file is still the one at its name");
+    assert!(state_path.exists(), "the state a delivery may be about to record is left while it holds the lock");
+    assert!(problems.len() == 1 && problems[0].contains(".state") && problems[0].contains("delivery lock"), "{problems:?}");
+    assert!(!host.path(&format!("{ORDERS}.dk")).exists(), "the delivery key goes all the same");
+
+    // Released: the state goes, and the lock file stays.
+    drop(held);
+    assert_eq!(host::remove_service_files(ORDERS), Vec::<String>::new());
+    assert!(!state_path.exists());
+    assert!(lock_path.exists(), "the lock file is never removed");
 }
 
 #[test]

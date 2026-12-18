@@ -69,24 +69,10 @@ fn service_lock_file_name(service: &str) -> String {
 /// already exist, and nobody but whoever may create KEKs may be able to
 /// change it or anything above it (the TPM key directory's rule).
 fn checked_dir(configured: &Path) -> Result<PathBuf, AdminError> {
-    let dir = match std::fs::canonicalize(configured) {
-        Ok(dir) => dir,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(refusal(
-                status::PROVIDER_ERROR,
-                format!(
-                    "{} {} does not exist. {}",
-                    DELIVERY_DIR.noun,
-                    configured.display(),
-                    (DELIVERY_DIR.how_to_create)(configured)
-                ),
-            ));
-        }
-        Err(e) => return Err(refusal(status::PROVIDER_ERROR, format!("delivery directory {}: {e}", configured.display()))),
-    };
-    crate::secure_file::check_dir_chain(&dir, key_dir::key_owner()?)
-        .map_err(|e| refusal(status::FILE_UNTRUSTED, format!("delivery directory {} can't be trusted: {e}", dir.display())))?;
-    Ok(dir)
+    key_dir::resolve(&DELIVERY_DIR, configured, key_dir::key_owner()?).map_err(|r| match r {
+        key_dir::DirRefusal::Untrusted(m) => refusal(status::FILE_UNTRUSTED, m),
+        key_dir::DirRefusal::Missing(m) | key_dir::DirRefusal::Unresolvable(m) => refusal(status::PROVIDER_ERROR, m),
+    })
 }
 
 /// Reads and checks one delivery key file. `Ok(None)` only when there is
@@ -651,26 +637,18 @@ pub(crate) fn remove_service_files(service: &str) -> Vec<String> {
         Ok(settings) => settings,
         Err(e) => return vec![format!("the delivery directory could not be determined ({e})")],
     };
-    let dir = match std::fs::canonicalize(&settings.key_dir) {
-        Ok(dir) => dir,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return problems, // no delivery directory, so no delivery files
-        Err(e) => return vec![format!("delivery directory {}: {e}", settings.key_dir.display())],
+    // Resolved and judged as every other use of the directory is: never
+    // canonicalized first (security review F12).
+    let owner = match key_dir::key_owner() {
+        Ok(owner) => owner,
+        Err(e) => return vec![e.to_string()],
     };
-    let dir = match checked_dir(&dir) {
+    let dir = match key_dir::resolve(&DELIVERY_DIR, &settings.key_dir, owner) {
         Ok(dir) => dir,
-        Err(e) => return vec![e.message],
+        Err(key_dir::DirRefusal::Missing(_)) => return problems, // no delivery directory, so no delivery files
+        Err(refusal) => return vec![refusal.into_message()],
     };
-    // No lock is needed to remove them: a delivery that is half-way
-    // through has read what it needs or fails at the KEK, which is gone,
-    // and taking a lock a deployer may hold would let one stall a KEK's
-    // retirement.
-    let state_dir = dir.join(STATE_DIR_NAME);
-    for (folder, name) in [
-        (&dir, key_file_name(service)),
-        (&dir, previous_key_file_name(service)),
-        (&state_dir, state_file_name(service)),
-        (&state_dir, service_lock_file_name(service)),
-    ] {
+    let remove = |folder: &Path, name: String, problems: &mut Vec<String>| {
         let path = folder.join(name);
         match std::fs::remove_file(&path) {
             Ok(()) => {
@@ -679,7 +657,51 @@ pub(crate) fn remove_service_files(service: &str) -> Vec<String> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => problems.push(format!("{} could not be removed: {e}. Delete it by hand", path.display())),
         }
+    };
+    // The delivery keys, root's own: no lock. A delivery half-way through
+    // has read what it needs, or fails at the KEK, which is gone.
+    remove(&dir, key_file_name(service), &mut problems);
+    remove(&dir, previous_key_file_name(service), &mut problems);
+
+    // The replay state, under the service's delivery lock, so that it isn't
+    // removed under a delivery about to record an envelope in it. Taken
+    // without waiting: a deployer can hold that lock as long as they like,
+    // and must not be able to stall a KEK's retirement by it (the first
+    // December 2026 review's R5). Held, the state is left and reported.
+    // The lock file itself is never removed: a delivery holding it would
+    // keep its lock on the unlinked file while the next made a new one and
+    // locked that -- two holders (security review N8).
+    let state_dir = dir.join(STATE_DIR_NAME);
+    let state = state_dir.join(state_file_name(service));
+    if std::fs::symlink_metadata(&state).is_err() {
+        return problems; // nothing recorded (or nothing to look at)
     }
+    let lock_path = state_dir.join(service_lock_file_name(service));
+    let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC;
+    let _lock = match std::fs::OpenOptions::new().read(true).custom_flags(flags).open(&lock_path) {
+        Ok(file) => match key_dir::Lock::try_take(file) {
+            Ok(Some(lock)) => Some(lock),
+            Ok(None) => {
+                problems.push(format!(
+                    "{} was left: a delivery to the service holds its delivery lock ({}). Delete it by hand once that \
+                     delivery has finished",
+                    state.display(),
+                    lock_path.display()
+                ));
+                return problems;
+            }
+            Err(e) => {
+                problems.push(format!("{} was left: its delivery lock {} could not be taken ({e}). Delete it by hand", state.display(), lock_path.display()));
+                return problems;
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None, // never delivered to under a lock: nobody to wait for
+        Err(e) => {
+            problems.push(format!("{} was left: its delivery lock {} could not be opened ({e}). Delete it by hand", state.display(), lock_path.display()));
+            return problems;
+        }
+    };
+    remove(&state_dir, state_file_name(service), &mut problems);
     problems
 }
 

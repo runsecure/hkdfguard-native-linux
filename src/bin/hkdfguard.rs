@@ -1747,6 +1747,11 @@ fn require_unshared_folder(path: &Path, spelled: &Path, trust: &dyn admin::Princ
             dir.display(),
             path.display()
         ),
+        admin::DirProblem::Fuse(problem) => format!(
+            "{which}, {}: {problem}; the library would refuse to read a key file at {} (HKDFGUARD_ERR_FILE_UNTRUSTED)",
+            dir.display(),
+            path.display()
+        ),
         admin::DirProblem::NotADirectory => format!("failed to check folder {}: not a directory", dir.display()),
         admin::DirProblem::Unexaminable(e) => format!("failed to check folder {}: {e}", dir.display()),
     })
@@ -1791,6 +1796,7 @@ fn describe_input_folder_problem(flag: &str, what: &str, path: &str, dir: &Path,
              (setfacl -x), or keep the file elsewhere",
             dir.display()
         ),
+        admin::DirProblem::Fuse(problem) => format!("{flag} {path}: folder {}: {problem}, so it could serve any {what} file", dir.display()),
         admin::DirProblem::NotADirectory => format!("failed to check {flag} {path}'s folder {}: not a directory", dir.display()),
         admin::DirProblem::Unexaminable(e) => format!("failed to check {flag} {path}'s folder {}: {e}", dir.display()),
     }
