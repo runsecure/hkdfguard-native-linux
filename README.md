@@ -697,7 +697,7 @@ release build.
 The library writes one syslog record per security-relevant event, whatever
 the host does about logging. The records use facility `authpriv` and tag
 `hkdfguard`, sent straight to `/dev/log`: as a datagram, or, where
-`/dev/log` is a stream socket (rsyslog's or syslog-ng's `unix-stream`, some
+`/dev/log` is a stream socket (syslog-ng's `unix-stream()` source, some
 container log relays), over a new connection per record, NUL-terminated.
 On systemd hosts they land in the
 journal (`journalctl -t hkdfguard`); elsewhere in `/var/log/secure` or

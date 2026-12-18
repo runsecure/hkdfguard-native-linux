@@ -300,11 +300,41 @@ static PENDING_SECRETMEM_ADDR: std::sync::atomic::AtomicUsize = std::sync::atomi
 #[cfg(all(target_os = "linux", not(miri)))]
 static PENDING_SECRETMEM_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 // One secretmem mapping is made at a time, so one pending range is enough.
+// The lock is an atomic flag, not a `Mutex`: a child forked while it is
+// held gets a copy that is held by a thread the child doesn't have, and
+// only a flag can be set free again there, by the fork handler.
 #[cfg(all(target_os = "linux", not(miri)))]
-static SECRETMEM_MAPPING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static SECRETMEM_MAPPING: AtomicBool = AtomicBool::new(false);
+
+/// Holds [`SECRETMEM_MAPPING`] until dropped.
+#[cfg(all(target_os = "linux", not(miri)))]
+struct OneSecretmemMapping;
+
+#[cfg(all(target_os = "linux", not(miri)))]
+impl OneSecretmemMapping {
+    /// Waits for the flag. A mapping takes microseconds, so a yield loop
+    /// costs nothing a sleeping lock would save.
+    fn take() -> Self {
+        use std::sync::atomic::Ordering;
+        while SECRETMEM_MAPPING.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            std::thread::yield_now();
+        }
+        OneSecretmemMapping
+    }
+}
+
+#[cfg(all(target_os = "linux", not(miri)))]
+impl Drop for OneSecretmemMapping {
+    fn drop(&mut self) {
+        SECRETMEM_MAPPING.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
 
 /// Runs in a child created with `fork()`, before `fork` returns there.
-/// Async-signal-safe: two atomic loads and, at most, one `munmap`.
+/// Async-signal-safe: atomic loads and stores and, at most, one `munmap`.
+/// Leaves the child with nothing pending and the mapping lock free: the
+/// thread that held them is not in the child, and a child of this child
+/// must not unmap the same address again, by then perhaps something else.
 #[cfg(all(target_os = "linux", not(miri)))]
 extern "C" fn unmap_pending_secretmem_in_child() {
     use std::sync::atomic::Ordering;
@@ -317,6 +347,9 @@ extern "C" fn unmap_pending_secretmem_in_child() {
         // fails cleanly), or the secretmem mapping that must not be kept.
         unsafe { libc::munmap(addr as *mut libc::c_void, len) };
     }
+    PENDING_SECRETMEM_ADDR.store(0, Ordering::SeqCst);
+    PENDING_SECRETMEM_LEN.store(0, Ordering::SeqCst);
+    SECRETMEM_MAPPING.store(false, Ordering::SeqCst);
 }
 
 /// Maps secretmem over `base..base+len` and applies the required advice,
@@ -337,7 +370,7 @@ fn map_and_advise_secretmem(base: *mut u8, len: usize) -> Result<(), MapError> {
         // secretmem that can't be had always is.
         return Err(MapError::Secretmem(io::Error::from_raw_os_error(libc::ENOMEM)));
     }
-    let _one_at_a_time = SECRETMEM_MAPPING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _one_at_a_time = OneSecretmemMapping::take();
     PENDING_SECRETMEM_LEN.store(len, Ordering::SeqCst);
     PENDING_SECRETMEM_ADDR.store(base as usize, Ordering::SeqCst);
     let result = map_secretmem(base, len).and_then(|()| {
@@ -448,29 +481,99 @@ pub(crate) mod test_seams {
     /// mapped and before it is `MADV_DONTFORK`.
     #[cfg(test)]
     pub(crate) static FORK_IN_SECRETMEM_WINDOW: AtomicBool = AtomicBool::new(false);
-    /// What that child found: 0 if the range was not mapped in it, 1 if it
-    /// was, -1 if no child has reported.
+    /// What that child found, as the bits below: 0 if all was well,
+    /// -1 if no child has reported, -2 if it was killed (it hung, and its
+    /// alarm went off).
     #[cfg(test)]
-    pub(crate) static CHILD_HAD_THE_RANGE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+    pub(crate) static CHILD_REPORT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+    // The child's findings, one bit each.
+    /// The parent's secretmem range was still mapped in it.
+    #[cfg(all(test, target_os = "linux", not(miri)))]
+    pub(crate) const HAD_THE_RANGE: i32 = 1;
+    /// The pending range was still recorded after the fork handler ran.
+    #[cfg(all(test, target_os = "linux", not(miri)))]
+    pub(crate) const RANGE_STILL_PENDING: i32 = 2;
+    /// A secretmem mapping of its own failed.
+    #[cfg(all(test, target_os = "linux", not(miri)))]
+    pub(crate) const OWN_MAPPING_FAILED: i32 = 4;
+    /// A grandchild lost a mapping the child made at the old range's address.
+    #[cfg(all(test, target_os = "linux", not(miri)))]
+    pub(crate) const GRANDCHILD_LOST_A_MAPPING: i32 = 8;
+    /// The address could not be mapped again for that check.
+    #[cfg(all(test, target_os = "linux", not(miri)))]
+    pub(crate) const COULD_NOT_REMAP: i32 = 16;
 
     #[cfg(all(test, target_os = "linux", not(miri)))]
     pub(super) fn fork_in_secretmem_window(base: *mut u8, len: usize) {
         if !FORK_IN_SECRETMEM_WINDOW.swap(false, Ordering::SeqCst) {
             return;
         }
-        // SAFETY: the child calls only async-signal-safe functions (msync,
-        // _exit); the parent waits for it.
+        use super::{Options, SecurePages, PENDING_SECRETMEM_ADDR, PENDING_SECRETMEM_LEN};
+        // SAFETY (test only): the child goes on to make mappings of its
+        // own, which a child of a threaded process may do only because
+        // glibc's malloc resets its locks at fork; it reports through
+        // `_exit` and never returns into the test harness. A hang is cut
+        // short by `alarm`. The parent waits for it.
         unsafe {
             let pid = libc::fork();
             if pid == 0 {
                 // msync fails with ENOMEM on a range that isn't mapped,
                 // without touching it.
-                let mapped = libc::msync(base.cast(), len, libc::MS_ASYNC) == 0;
-                libc::_exit(i32::from(mapped));
+                let mut found = 0;
+                if libc::msync(base.cast(), len, libc::MS_ASYNC) == 0 {
+                    found |= HAD_THE_RANGE;
+                }
+                if PENDING_SECRETMEM_ADDR.load(Ordering::SeqCst) != 0 || PENDING_SECRETMEM_LEN.load(Ordering::SeqCst) != 0 {
+                    found |= RANGE_STILL_PENDING;
+                }
+                // First, something new at the old range's address. A grandchild's
+                // fork handler must leave it alone: the range it once
+                // named is gone.
+                let again = libc::mmap(
+                    base.cast(),
+                    len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE,
+                    -1,
+                    0,
+                );
+                if again == base.cast() {
+                    base.write(0x5a);
+                    let grandchild = libc::fork();
+                    if grandchild == 0 {
+                        let intact = libc::msync(base.cast(), len, libc::MS_ASYNC) == 0 && base.read() == 0x5a;
+                        libc::_exit(if intact { 0 } else { 1 });
+                    }
+                    let mut status = 0;
+                    if !(grandchild > 0
+                        && libc::waitpid(grandchild, &mut status, 0) == grandchild
+                        && libc::WIFEXITED(status)
+                        && libc::WEXITSTATUS(status) == 0)
+                    {
+                        found |= GRANDCHILD_LOST_A_MAPPING;
+                    }
+                } else {
+                    found |= COULD_NOT_REMAP;
+                }
+                // A secretmem mapping of its own: must not wait for ever on
+                // a lock the parent held at the fork. (After the grandchild:
+                // a mapping of its own would clear a stale pending range.)
+                libc::alarm(10);
+                match SecurePages::new(1, Options { guard_pages: true, secretmem: true }) {
+                    Ok(own) => drop(own),
+                    Err(_) => found |= OWN_MAPPING_FAILED,
+                }
+                libc::alarm(0);
+                libc::_exit(found);
             }
             let mut status = 0;
-            if pid > 0 && libc::waitpid(pid, &mut status, 0) == pid && libc::WIFEXITED(status) {
-                CHILD_HAD_THE_RANGE.store(libc::WEXITSTATUS(status), Ordering::SeqCst);
+            if pid > 0 && libc::waitpid(pid, &mut status, 0) == pid {
+                if libc::WIFEXITED(status) {
+                    CHILD_REPORT.store(libc::WEXITSTATUS(status), Ordering::SeqCst);
+                } else {
+                    CHILD_REPORT.store(-2, Ordering::SeqCst);
+                }
             }
         }
     }
@@ -514,10 +617,25 @@ mod tests {
             eprintln!("skipping: memfd_secret is not available here");
             return;
         }
-        test_seams::CHILD_HAD_THE_RANGE.store(-1, Ordering::SeqCst);
+        test_seams::CHILD_REPORT.store(-1, Ordering::SeqCst);
         test_seams::FORK_IN_SECRETMEM_WINDOW.store(true, Ordering::SeqCst);
         let pages = SecurePages::new(1, Options { guard_pages: true, secretmem: true }).unwrap();
-        assert_eq!(test_seams::CHILD_HAD_THE_RANGE.load(Ordering::SeqCst), 0, "the child must have no mapping of the range");
+        // F11 of the December 2026 review: the child must also be left
+        // with nothing pending, free to make secretmem mappings of its
+        // own, and with nothing a fork of its own would unmap.
+        let report = test_seams::CHILD_REPORT.load(Ordering::SeqCst);
+        assert_ne!(report, -1, "no child reported");
+        assert_ne!(report, -2, "the child hung making a secretmem mapping of its own (killed by its alarm)");
+        use test_seams::{COULD_NOT_REMAP, GRANDCHILD_LOST_A_MAPPING, HAD_THE_RANGE, OWN_MAPPING_FAILED, RANGE_STILL_PENDING};
+        for (bit, what) in [
+            (HAD_THE_RANGE, "the child must have no mapping of the range"),
+            (RANGE_STILL_PENDING, "the child must have no range pending"),
+            (OWN_MAPPING_FAILED, "the child's own secretmem mapping failed"),
+            (GRANDCHILD_LOST_A_MAPPING, "a grandchild lost a mapping at the old range's address"),
+            (COULD_NOT_REMAP, "the test could not map the old range's address again"),
+        ] {
+            assert_eq!(report & bit, 0, "{what} (report {report:#x})");
+        }
         // The parent's own mapping is untouched and usable.
         // SAFETY: the usable range of a live mapping.
         unsafe {

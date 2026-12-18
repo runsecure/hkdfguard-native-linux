@@ -668,6 +668,21 @@ fn parse_shared_latch(text: &str) -> Option<(FileIdentity, String)> {
     Some((identity, reason))
 }
 
+/// Re-reads the PIN file if what is at `path` now is not the version
+/// `identity` names, replacing `pin` (the old one is wiped as it drops) and
+/// `identity`. `Err` is the refusal for a file that can no longer be read.
+fn keep_pin_current(path: &Path, pin: &mut AuthPin, identity: &mut Option<FileIdentity>) -> std::result::Result<(), Backend<OpenSession>> {
+    if FileIdentity::of(path) == *identity {
+        return Ok(());
+    }
+    let (fresh, fresh_identity) = read_pin_file(path).map_err(|e| {
+        Backend::Refused(format!("PIN file {} changed while this call waited to log in, and can't be read now: {e}", path.display()))
+    })?;
+    *pin = fresh;
+    *identity = fresh_identity;
+    Ok(())
+}
+
 /// Why another process's login with this very version of the PIN file was
 /// rejected, if `dir` holds a record saying so. A record for any other
 /// version -- the file has changed since -- says nothing, and neither does
@@ -869,7 +884,7 @@ fn open_session() -> Backend<OpenSession> {
     };
 
     let pin_path = settings.pin_file.clone().unwrap_or_else(|| PathBuf::from(DEFAULT_PIN_FILE));
-    let (pin, pin_identity) = match read_pin_file(&pin_path) {
+    let (mut pin, mut pin_identity) = match read_pin_file(&pin_path) {
         Ok(read) => read,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             if matches!(crate::security_model::current(), Ok(crate::security_model::SecurityModel::Developer)) {
@@ -965,7 +980,17 @@ fn open_session() -> Backend<OpenSession> {
     // calls could lock a token that allows three. The latch is re-checked
     // under the gate, so a queued call sees a rejection the one ahead of it
     // just recorded.
+    #[cfg(test)]
+    login_seam::before_login_gate();
     let _login_gate = PIN_LOGIN_GATE.lock().unwrap_or_else(PoisonError::into_inner);
+    // The PIN this call holds may be one an operator has since replaced:
+    // if so, it is read again. Only then is the latch consulted, against
+    // the file as it is now. A stale identity would clear a latch recorded
+    // for the new file, and a stale PIN would spend an attempt the token
+    // rejects (security review F16).
+    if let Err(refusal) = keep_pin_current(&pin_path, &mut pin, &mut pin_identity) {
+        return refusal;
+    }
     if let Some(reason) = pin_login_blocked(&pin_path, pin_identity) {
         return login_disabled(reason);
     }
@@ -978,6 +1003,14 @@ fn open_session() -> Backend<OpenSession> {
                 Ok(lock) => lock,
                 Err(reason) => return Backend::Refused(reason),
             };
+            // The wait may have been long enough for the file to change
+            // again: the same check as under the gate, both latches.
+            if let Err(refusal) = keep_pin_current(&pin_path, &mut pin, &mut pin_identity) {
+                return refusal;
+            }
+            if let Some(reason) = pin_login_blocked(&pin_path, pin_identity) {
+                return login_disabled(reason);
+            }
             if let Some(reason) = read_shared_latch(dir, pin_identity) {
                 return shared_login_disabled(dir, reason);
             }
@@ -1026,6 +1059,8 @@ fn open_session() -> Backend<OpenSession> {
     // it is why no code here ever calls C_Logout, which would log the
     // other call out mid-operation; closing the last session ends the
     // login instead.
+    #[cfg(test)]
+    login_seam::LOGINS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     match session.login(UserType::User, Some(&pin)) {
         Ok(()) => set_pin_confirmed(Some((pin_path.clone(), pin_identity))),
         // Says nothing about this PIN: another call's login is in effect.
@@ -1544,6 +1579,19 @@ fn required_protections() -> Vec<Attribute> {
     ]
 }
 
+/// The uses `generate_key` turns off besides `Derive` (which is required,
+/// above): a key that can verify, encrypt, decrypt, wrap or unwrap is not
+/// one hkdfguard made, and may be in use for something else.
+fn forbidden_uses() -> Vec<Attribute> {
+    vec![
+        Attribute::Verify(false),
+        Attribute::Encrypt(false),
+        Attribute::Decrypt(false),
+        Attribute::Wrap(false),
+        Attribute::Unwrap(false),
+    ]
+}
+
 // Refuses an object under the service's label that lacks the protections
 // hkdfguard generates its keys with -- see `required_protections`.
 //
@@ -1556,15 +1604,22 @@ fn required_protections() -> Vec<Attribute> {
 // keeps "the key never leaves the HSM" true.
 fn check_protections(session: &Session, handle: ObjectHandle) -> Result<()> {
     let required = required_protections();
-    let types: Vec<AttributeType> = required.iter().map(Attribute::attribute_type).collect();
+    let where_reported = forbidden_uses();
+    let types: Vec<AttributeType> = required.iter().chain(&where_reported).map(Attribute::attribute_type).collect();
     let present = session
         .get_attributes(handle, &types)
         .map_err(|e| Error::Provider(format!("PKCS#11 get_attributes (protections) failed: {e}")))?;
     // An attribute the token won't report is left out of `present` (cryptoki
-    // drops what C_GetAttributeValue marks unavailable): a failure too.
+    // drops what C_GetAttributeValue marks unavailable): a failure too, for
+    // the required ones. The other uses are refused only where the token
+    // reports them on: a token that has no such attribute for this kind of
+    // key can't use it that way.
     let failing: Vec<String> = required
         .iter()
         .filter(|want| !present.contains(want))
+        .chain(where_reported.iter().filter(|want| {
+            present.iter().any(|got| got.attribute_type() == want.attribute_type() && got != *want)
+        }))
         .map(|want| format!("{:?}", want.attribute_type()))
         .collect();
     if !failing.is_empty() {
@@ -1662,6 +1717,37 @@ fn count_labelled(session: &Session, service: &str) -> Result<usize> {
         .find_objects(&labelled_template(service))
         .map(|found| found.len())
         .map_err(|e| Error::Provider(format!("PKCS#11 find_objects failed: {e}")))
+}
+
+/// A hook between reading the PIN file and the login gate, and a count of
+/// `C_Login` calls. Test builds only.
+#[cfg(test)]
+mod login_seam {
+    use std::cell::RefCell;
+    use std::sync::atomic::AtomicUsize;
+
+    pub(super) static LOGINS: AtomicUsize = AtomicUsize::new(0);
+
+    type Hook = Box<dyn FnMut()>;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Hook>> = RefCell::new(None);
+    }
+
+    pub(super) fn set(f: impl FnMut() + 'static) {
+        HOOK.with(|h| *h.borrow_mut() = Some(Box::new(f)));
+    }
+
+    pub(super) fn clear() {
+        HOOK.with(|h| *h.borrow_mut() = None);
+    }
+
+    pub(super) fn before_login_gate() {
+        let hook = HOOK.with(|h| h.borrow_mut().take());
+        if let Some(mut f) = hook {
+            f();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2551,6 +2637,51 @@ mod tests {
         with_open(&provider, |open| destroy_all_for(open, service));
     }
 
+    // F16 of the December 2026 review: a call that read the PIN file just
+    // before an operator replaced it reaches the login gate holding the
+    // old PIN. The latch recorded against the new file must neither be
+    // cleared by it nor let the old PIN reach C_Login.
+    #[test]
+    #[ignore = "requires a configured SoftHSM2 (or other PKCS#11) module + token"]
+    #[serial_test::serial]
+    fn a_caller_holding_a_replaced_pin_neither_clears_the_latch_nor_logs_in_with_it() {
+        use crate::policy::test_support::TestPolicy;
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::Ordering;
+        let dir = crate::secure_file::private_tempdir();
+        let pin_path = dir.path().join("pkcs11.pin");
+        // Each version a new file renamed into place, as an operator's tools do.
+        let replace = {
+            let (dir, pin_path) = (dir.path().to_path_buf(), pin_path.clone());
+            move |pin: &str| {
+                let tmp = dir.join("pkcs11.pin.new");
+                std::fs::write(&tmp, pin).unwrap();
+                std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).unwrap();
+                std::fs::rename(&tmp, &pin_path).unwrap();
+            }
+        };
+        replace("0000\n"); // v1, which the stalled call reads
+        let _policy = TestPolicy::write(&format!("[pkcs11]\npin_file = \"{}\"\n", pin_path.display()));
+        {
+            let (replace, pin_path) = (replace.clone(), pin_path.clone());
+            login_seam::set(move || {
+                // Meanwhile: v2 goes in, and another call's login with it is rejected.
+                replace("9999\n");
+                latch_pin_login(&pin_path, FileIdentity::of(&pin_path), "test: the token rejected v2".into());
+            });
+        }
+        let logins = login_seam::LOGINS.load(Ordering::SeqCst);
+        let provider = Pkcs11Provider::new();
+        login_seam::clear();
+        let latched_now = pin_login_blocked(&pin_path, FileIdentity::of(&pin_path));
+        PIN_LATCHES.lock().unwrap().retain(|(path, _, _)| *path != pin_path);
+
+        assert_eq!(login_seam::LOGINS.load(Ordering::SeqCst), logins, "no C_Login with the replaced PIN");
+        let refused = provider.refused.clone().expect("refused");
+        assert!(refused.contains("login disabled in this process"), "{refused}");
+        assert!(latched_now.is_some(), "the latch on the file as it is now still stands");
+    }
+
     #[test]
     #[ignore = "requires a configured SoftHSM2 (or other PKCS#11) module + token"]
     #[serial_test::serial]
@@ -2689,6 +2820,54 @@ mod tests {
         with_open(&provider, |open| destroy_all_for(open, service));
     }
 
+    // N10 of the December 2026 review: a key with every protection the
+    // check looked at, but usable for something other than signing.
+    #[test]
+    #[ignore = "requires a configured SoftHSM2 (or other PKCS#11) module + token"]
+    #[serial_test::serial]
+    fn a_key_usable_for_anything_but_signing_is_refused() {
+        let service = "com.hkdfguard.test.otheruse";
+        let provider = Pkcs11Provider::new();
+        assert!(provider.probe(), "no PKCS#11 session available");
+        let uses = [
+            (Attribute::Verify(true), Attribute::Verify(false), "Verify"),
+            (Attribute::Encrypt(true), Attribute::Encrypt(false), "Encrypt"),
+            (Attribute::Decrypt(true), Attribute::Decrypt(false), "Decrypt"),
+            (Attribute::Wrap(true), Attribute::Wrap(false), "Wrap"),
+            (Attribute::Unwrap(true), Attribute::Unwrap(false), "Unwrap"),
+        ];
+        let locked = [
+            Attribute::Sensitive(true),
+            Attribute::Extractable(false),
+            Attribute::Derive(false),
+            Attribute::Modifiable(false),
+            Attribute::Copyable(false),
+        ];
+        for (_, _, name) in &uses {
+            with_open(&provider, |open| {
+                destroy_all_for(open, service);
+                let mut extra = locked.to_vec();
+                // Every other use off, this one on.
+                extra.extend(uses.iter().map(|(on_, off, other)| if other == name { on_.clone() } else { off.clone() }));
+                plant_key_with(open, service, key_id(service), &extra);
+            });
+            let msg = match provider.load_kek(service, true) {
+                Ok(_) => panic!("{name}: a key that can {name} must be refused"),
+                Err(e) => e.to_string(),
+            };
+            assert!(msg.contains("lacks the protections") && msg.contains(name), "{name}: {msg}");
+        }
+        // With every use but signing off, it is accepted.
+        with_open(&provider, |open| {
+            destroy_all_for(open, service);
+            let mut extra = locked.to_vec();
+            extra.extend(uses.iter().map(|(_, off, _)| off.clone()));
+            plant_key_with(open, service, key_id(service), &extra);
+        });
+        assert!(provider.load_kek(service, false).is_ok(), "a key with only Sign on is used");
+        with_open(&provider, |open| destroy_all_for(open, service));
+    }
+
     #[test]
     #[ignore = "requires a configured SoftHSM2 (or other PKCS#11) module + token"]
     #[serial_test::serial]
@@ -2756,6 +2935,11 @@ mod tests {
                 Attribute::Sensitive(true),
                 Attribute::Extractable(false),
                 Attribute::Sign(true),
+                Attribute::Verify(false),
+                Attribute::Encrypt(false),
+                Attribute::Decrypt(false),
+                Attribute::Wrap(false),
+                Attribute::Unwrap(false),
                 Attribute::Label(key_label(service).into_bytes()),
                 Attribute::Id(key_id(service)),
             ];

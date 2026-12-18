@@ -396,7 +396,8 @@ token_label = "hkdfguard-prod"                   # and/or token_serial
   present.
 - **A rejected PIN stops further logins** from that process until the PIN
   file changes, so one process can't run the token's retry counter down to
-  a lockout. That is per process: each worker of a prefork server, and each
+  a lockout. Only the file's current PIN is ever tried: a call that read
+  the file just before it was replaced reads it again before it logs in. That is per process: each worker of a prefork server, and each
   start of a service in a restart loop, spends one attempt of its own on a
   stale PIN file, and a token that allows three is locked by three of them.
   Set `pin_state_dir` to close that:
@@ -445,7 +446,8 @@ encrypt, decrypt, wrap or unwrap), and neither modifiable nor copyable, so
 none of that can be relaxed later. Only private objects are ever looked up,
 so nothing someone creates on the token without the PIN is ever used. A key
 found under a service's label is used only if it still has all of these
-protections, and also `CKA_ALWAYS_SENSITIVE`, `CKA_NEVER_EXTRACTABLE` and
+protections (the uses other than signing are checked wherever the token
+reports them), and also `CKA_ALWAYS_SENSITIVE`, `CKA_NEVER_EXTRACTABLE` and
 `CKA_LOCAL`, which a token sets only on a key it generated itself: an
 imported key, whose value someone may know, or one derived from another
 key, is refused. Only secret keys are looked up, so an

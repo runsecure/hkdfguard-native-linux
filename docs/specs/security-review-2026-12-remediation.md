@@ -489,6 +489,15 @@ statics are zero, makes a secretmem mapping of its own with a timeout, and forks
 the grandchild's mappings are intact. Run only where `memfd_secret` is available; skip
 with a message otherwise.
 
+**Reproduction result (2026-12-17).** The test failed on the old code, and `memfd_secret`
+is available on this host. The child hung on the mapping lock it inherited held, and its
+10-second alarm killed it. A second check proved that the pending-range clearing is also
+required, not only the lock reset. With the lock reset but the range left pending, the
+child reported the range still pending, and a grandchild's fork handler unmapped a
+mapping the child had made at that address (report `0xa`). The grandchild check runs
+before the child's own secretmem mapping, which would otherwise clear the stale range
+and hide it.
+
 ### F12. Key and delivery directories are canonicalized, then checked
 
 **Where:** `src/key_dir.rs:69-86` (`checked`); callers in `src/provider/tpm2.rs:463` and
@@ -574,6 +583,14 @@ one, and a latch is cleared only by the file as it is now.
 latches the new identity: the stalled caller performs no `C_Login` with the old PIN
 (count logins against SoftHSM, or through the login seam).
 
+**Reproduction result (2026-12-17).** On the old code, the stalled caller cleared the
+latch on the new file and made one `C_Login` with the old PIN. The fix re-reads the PIN
+file when its identity has changed, under the gate and again under the shared lock,
+before either latch is consulted. The library's SoftHSM tests need a harness policy
+(`HKDFGUARD_POLICY_FILE`) naming the module, PIN file and token. Without one they fail
+before reaching the token, so these tests had not run against SoftHSM in groups A to D.
+With one, all 50 `provider::pkcs11` tests pass.
+
 ### F17. Developer model: root publishes into an application-owned folder by path
 
 **Where:** `src/bin/hkdfguard.rs:2613-2631` (`publish_key_file`), `:2663-2670`.
@@ -642,6 +659,11 @@ Group D results (2026-12-17):
 - N3 failed first: the probe found the new seed sealed at a stack address outside the
   delivery mapping. `wrap_delivery_seed` now seals in place in the mapping, as
   `rewrap_seal` does.
+
+Group E, N10 (2026-12-17): failed first. A key planted with every protection checked
+before, but with `CKA_VERIFY` on, was used. Verify, Encrypt, Decrypt, Wrap and Unwrap are
+now refused where the token reports them on. The derived-key test's template gained the
+five, so that it still isolates `CKA_LOCAL`.
 
 ---
 

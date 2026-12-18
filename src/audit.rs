@@ -1201,7 +1201,7 @@ static LOG_SOCKET_IS_STREAM: std::sync::atomic::AtomicBool = std::sync::atomic::
 
 // Whether the record was handed to the socket. `/dev/log` is a datagram
 // socket under journald and most syslog daemons, and a stream socket under
-// some configurations (rsyslog's and syslog-ng's `unix-stream`, some
+// some configurations (syslog-ng's `unix-stream()` source, some
 // container log relays), which refuse a datagram with EPROTOTYPE.
 fn send_to(socket: &Path, record: &str) -> bool {
     use std::sync::atomic::Ordering;
@@ -1625,7 +1625,7 @@ mod tests {
     }
 
     // F10 of the December 2026 review: a log socket that is a stream
-    // socket (rsyslog's or syslog-ng's `unix-stream`, some containers'
+    // socket (syslog-ng's `unix-stream()` source, some containers'
     // log relays) refuses a datagram with EPROTOTYPE, and every record was
     // lost.
     #[test]
