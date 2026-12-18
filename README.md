@@ -428,6 +428,17 @@ While either is set, a payload dated more than 300 seconds ahead is refused
 as expired. Refusals are audited as event 2014. Secret payloads are never
 limited.
 
+**What the limits bind, and what they don't.** They bind payloads: a key
+file or wrapped key past its limit can't be used through the library, so
+an application that keeps its DEKs wrapped, as it should, is held to them.
+They don't bind a process holding the plaintext DEK. Any process that may
+unwrap under the service's KEK can call `hkdfguard_unwrap_dek` (before
+`max_age_seconds`, or at any age under `encrypt_max_age_seconds` alone)
+and hand the DEK to `hkdfguard_wrap_dek`, which stamps a new
+`dek_created_at` as every first wrap does. So the limits are a rotation
+schedule that cooperating applications follow, not a control against the
+application the KEK serves.
+
 **Rotating or moving a KEK.** `hkdfguard_rewrap_dek`, and the CLI's
 `hkdfguard rewrap` for a key file, unwrap a payload and wrap the same DEK
 under the KEK the service resolves to now, without the DEK leaving the
@@ -521,6 +532,9 @@ HKDFGuard can't place or wipe. These are all of them:
 |---|---|---|---|---|
 | TPM | tss-esapi `Digest` | the `TPM2_HMAC` output (the wrapping key) | until it is copied into staging, within the call | Yes: tss-esapi 7's `Digest` is a zeroizing buffer, dropped at once |
 | TPM | tss-esapi and libtss2 (tpm2-tss) | the same output in the response buffer and the unmarshalled `TPM2B_DIGEST` | until the allocator reuses the memory | No. Session parameter encryption keeps it off the bus; process memory is the libraries' |
+| TPM | tss-esapi `Auth` | the key's authValue, read from its authValue file | the call | Yes: read into a zeroizing buffer, and `Auth` is one too |
+| TPM | tss-esapi | the authValue converted to a `TPM2B_AUTH`, passed by value to `Esys_TR_SetAuth` | the call | No: a plain C struct in tss-esapi's frames |
+| TPM | libtss2 ESAPI (tpm2-tss) | the authValue stored with the key's object handle, and the session keys and HMACs it computes from it for the authorization session | until the per-call ESAPI context is closed, then until the allocator reuses the memory | Not by HKDFGuard: ESAPI owns that memory and frees it with the context |
 | PKCS#11 | cryptoki | the `C_Sign` output in a heap `Vec` | until it is copied into staging, within the call | Yes: wrapped in a zeroizing buffer as it is returned, and wiped as it drops |
 | PKCS#11 | the PKCS#11 module | whatever the module keeps of the `C_Sign` output | the module's choice | Unknown: the module is opaque |
 | External secret, ephemeral | RustCrypto `hmac` | the HMAC pad blocks derived from the KEK, on the stack | the PRF call | No: `hmac` 0.13 has no zeroize support (the SHA-256 states keyed with them are wiped by `sha2`) |
@@ -2400,6 +2414,11 @@ on) rather than its default.
   life of the process; each call's copy still zeroizes on drop
   (`Zeroizing<[u8; 32]>`), and the keys themselves sit in locked,
   dump-excluded pages, but by definition can't be stack-only across calls.
+- **DEK age limits bind payloads and cooperating callers, not a process
+  holding the DEK.** A process that may unwrap can unwrap a DEK and wrap it
+  again with `hkdfguard_wrap_dek`, which records a new creation time (see
+  "DEK age and re-wrapping"). The limits make applications rotate; they
+  don't stop the application itself keeping a DEK.
 - **Logging** comes in two kinds. The audit trail (see "Audit trail") is
   syslog `authpriv` records, written whatever the host does. Diagnostics go
   through the `log` crate: provider selection, provider initialization,

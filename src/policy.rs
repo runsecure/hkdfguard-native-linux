@@ -1,5 +1,5 @@
 //! Linux administrative key-selection policy: `/etc/hkdfguard/policy.toml`
-//! (overridable with `HKDFGUARD_POLICY_FILE`), giving system administrators
+//! (only test builds read `HKDFGUARD_POLICY_FILE` instead), giving system administrators
 //! control over which KEK providers this crate may use and how the
 //! provider chain is selected -- functionally equivalent to HKDFGuard's
 //! Windows registry-based policy, extended to Linux-specific providers

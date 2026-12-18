@@ -651,7 +651,7 @@ pub(crate) fn operation_failed(op: Op, service: &str, code: i32) {
 /// `op` -- one of the calls that take no service name: the two that open a
 /// key file, hkdfguard_security_model, hkdfguard_key_file_principal_trusted
 /// -- failed with `code` because the policy, or a deployer group it names,
-/// can't be used. Event 2002, as [`operation_failed`] writes for the calls
+/// can't be used. Event 2004, as [`operation_failed`] writes for the calls
 /// that do take a service; any other code writes nothing. `path` is the
 /// key file the call was for, where it was for one.
 pub(crate) fn policy_refused(op: Op, code: i32, path: Option<&Path>) {

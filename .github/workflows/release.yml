@@ -174,7 +174,8 @@ jobs:
             gh attestation verify "$lib" \
               --bundle release/sigstore/libhkdfguard.so.1.sigstore.json \
               --repo "$GITHUB_REPOSITORY" \
-              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml"
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+              --source-ref "$GITHUB_REF"
           done
 
       - name: Log in to ghcr.io

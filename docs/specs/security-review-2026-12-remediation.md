@@ -704,6 +704,17 @@ Change the canonical copy first, then copy it to the Mac and Windows repositorie
 The Mac and Windows libraries need F5, F6, F7 and F8 as behaviour changes. The rest of
 this document is Linux only.
 
+**Done (2026-12-18).** Every amendment above is made in the canonical copies. §17.6 and
+§17.8 also no longer promise that a re-wrapped key file's budget count always carries
+on: the session ends at the refresh, so the count carries on only from 2^16 (F5).
+ADR-0005 decision 12 records the 1016 changes, and decision 11 and the Consequences the
+N1 limits. The amended `aead-sessions-v1.md` is copied to the Mac and Windows
+repositories. The Windows copy was the canonical text as of `e36006e`, with no text of
+its own, and is now current. The amended `dek-delivery-v1.md` is copied to Windows,
+which keeps an identical copy. The Mac repository's `dek-delivery-v1.md` is its own
+macOS specification, sharing §4, §6, §10 and §11 only, so its §5.3 changes with the Mac
+port of F8.
+
 ---
 
 ## 10. Test conventions on this host
