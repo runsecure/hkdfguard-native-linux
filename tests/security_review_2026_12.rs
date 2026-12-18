@@ -44,10 +44,10 @@ fn setup(dir: &Path, service: &str, kek: &[u8], head: &str, selection: &str, ses
     let policy = dir.join("policy.toml");
     std::fs::write(
         &policy,
-        format!(
+        test_tmp::with_key_roots(&format!(
             "security_model = \"developer\"\n{head}\n[selection]\n{selection}\n[external_secret]\ndir = \"{}\"\n[session]\n{session}\n",
             mount.display()
-        ),
+        )),
     )
     .unwrap();
     std::fs::set_permissions(&policy, std::fs::Permissions::from_mode(0o644)).unwrap();

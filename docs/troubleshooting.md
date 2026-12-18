@@ -9,6 +9,7 @@
 - [Unwrap fails authentication (-11)](#unwrap-fails-authentication--11)
 - [Unwrap says the payload is malformed or unsupported (-10, -12)](#unwrap-says-the-payload-is-malformed-or-unsupported--10--12)
 - [The key file is refused as untrusted (-39)](#the-key-file-is-refused-as-untrusted--39)
+- [The key file is outside the allowed folders (-40)](#the-key-file-is-outside-the-allowed-folders--40)
 - [Envelope delivery (-128 to -138)](#envelope-delivery--128-to--138)
 - [Other problems](#other-problems)
 
@@ -297,7 +298,7 @@ with no group write. Find which with `namei -l <path>` (and
 | The file is group- or other-writable | `chmod 0600` (or `0640`/`0644`: read access is fine, it is ciphertext) |
 | The file, or a directory above it, is owned by another non-root user | Own it by root or a deployer (production), or by the service's user or root (developer) |
 | A directory above it is group- or other-writable | `chmod go-w <directory>`, or move the key file |
-| The key file is under `/tmp`, `/var/tmp`, `/dev/shm` or another **sticky**, world-writable directory, even inside a private `mktemp -d` directory there | Move it to a directory only the service or root can write, all the way up to `/` (for example `/var/lib/<app>/`, `0700` or `0755`). Sticky directories are never trusted, for key files or anything else the library reads. |
+| The key file is under `/tmp`, `/var/tmp`, `/dev/shm` or another **sticky**, world-writable directory, even inside a private `mktemp -d` directory there | Move it to a directory only the service or root can write, all the way up to `/`, and beneath one of the policy's `key_files.roots` (for example `/var/lib/hkdfguard/keys/<app>/`, `0700` or `0755`). Sticky directories are never trusted, for key files or anything else the library reads. |
 
 `hkdfguard wrap` applies the same mode rule to its `--key-file-path` up
 front, before the DEK is read, and stops with
@@ -308,6 +309,31 @@ root into a folder the service's account owns. Under production it asks the
 library about each folder's owner and group, and stops with
 `... is owned by uid ..., whom the library does not trust with key files under the production security model ...`
 for a folder owned by someone other than root or a deployer.
+
+## The key file is outside the allowed folders (-40)
+
+`HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS` from `hkdfguard_open_file`,
+`hkdfguard_open_secret_file`, `hkdfguard_encrypt` or `hkdfguard_decrypt`
+means the key file's real path is not beneath any folder the policy allows
+key files in. Those are `key_files.roots`, or, when the policy doesn't set
+it, `/etc/hkdfguard/keys` and `/var/lib/hkdfguard/keys`. The file was not
+opened. Audit event 2003 names the path.
+
+The comparison uses the real path, with every symbolic link resolved
+(`readlink -f <path>`), and goes folder by folder: `/srv/keys` allows
+`/srv/keys/a.key` and `/srv/keys/orders/a.key`, not `/srv/keys-old/a.key`.
+
+| Cause | Fix |
+|---|---|
+| The key file is somewhere the deployment never listed, such as `/var/lib/<app>/` or the application's own folder | Move it beneath a root (`/var/lib/hkdfguard/keys/<app>/`, say, `root:root 0755` or `root:hkdfguard-deployers 2775`), or add its folder to `key_files.roots` |
+| A symbolic link inside a root points at a file outside every root | Move the file itself under a root; the link alone doesn't count |
+| A root is listed through a symbolic link, such as `/var/run/...` instead of `/run/...` | List the real folder: roots are compared as written, never resolved |
+| The policy was edited and a root left out, while a session was open | A session re-reads its key file at every refresh: the refresh fails, and after `max_refresh_failures` the session is suspended. Put the folder back, or move the key file |
+
+`hkdfguard wrap`, `rewrap` and `protect --key-file-path` check the same
+rule before the DEK or secret is read, and stop with
+`... is not under a folder the policy allows key files in (...)`, listing
+the allowed folders. Nothing is written.
 
 ## `wrap` says this account "may not persist key files"
 

@@ -58,7 +58,8 @@ fn with_policy<F: FnOnce()>(doc: &str, f: F) {
     // These tests run as an ordinary user, provisioning and writing key
     // files of their own: the developer model, unless `doc` names one.
     let doc = if doc.contains("security_model") { doc.to_string() } else { format!("security_model = \"developer\"\n{doc}") };
-    fs::write(&path, doc).unwrap();
+    // Key files are made under the test root (`key_files.roots`).
+    fs::write(&path, test_tmp::with_key_roots(&doc)).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap(); // not the umask: a group-writable policy is refused
     let saved = std::env::var_os("HKDFGUARD_POLICY_FILE");
     std::env::set_var("HKDFGUARD_POLICY_FILE", &path);
@@ -91,6 +92,62 @@ fn with_provisioned_external_secret<F: FnOnce()>(service: &str, f: F) {
     fs::write(&secret_path, secret_key).unwrap();
     fs::set_permissions(&secret_path, fs::Permissions::from_mode(0o600)).unwrap(); // owner-only, as the provider requires of a KEK file
     with_policy(&external_secret_policy(dir.path()), f);
+}
+
+// key_files.roots: `wrap` writes a key file only beneath a root, and
+// refuses anywhere else before the DEK is read or a provider reached --
+// the library would never open what it wrote there.
+#[test]
+#[serial]
+#[cfg_attr(not(hkdfguard_test_paths), ignore = "needs a library that reads its own policy: RUSTFLAGS=\"--cfg hkdfguard_test_paths\" (the test scripts set it)")]
+fn cli_writes_key_files_only_beneath_the_policys_roots() {
+    let service = "com.example.cli.roots";
+    let secrets = tempdir().unwrap();
+    let mut kek = [0u8; 32];
+    getrandom::fill(&mut kek).unwrap();
+    fs::write(secrets.path().join(service), kek).unwrap();
+    fs::set_permissions(secrets.path().join(service), fs::Permissions::from_mode(0o600)).unwrap();
+    let (allowed, outside) = (tempdir().unwrap(), tempdir().unwrap());
+    let policy = format!(
+        "{}[key_files]\nroots = [\"{}\"]\n",
+        external_secret_policy(secrets.path()),
+        fs::canonicalize(allowed.path()).unwrap().display()
+    );
+    with_policy(&policy, || {
+        // Refused before the DEK is read: this DEK file doesn't exist.
+        let refused = outside.path().join("refused.key");
+        let output = run_wrap_dek_file(&refused, service, &outside.path().join("no-such-dek.b64"));
+        let stderr = stderr_of(&output);
+        assert!(!output.status.success());
+        assert!(
+            stderr.contains("not under a folder the policy allows key files in")
+                && stderr.contains("HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS")
+                && !stderr.contains("--dek-file"),
+            "{stderr}"
+        );
+        let output = run_wrap_stdin(&refused, service, &[0x11; 32], &[]);
+        assert!(!output.status.success(), "{}", stderr_of(&output));
+        assert!(!refused.exists(), "nothing was written");
+
+        // Beneath the root, it is written, and the library opens it.
+        let written = allowed.path().join("orders.key");
+        let output = run_wrap_stdin(&written, service, &[0x11; 32], &[]);
+        assert!(output.status.success(), "{}", stderr_of(&output));
+        let c_path = CString::new(written.to_str().unwrap()).unwrap();
+        let mut out = [0u8; 512];
+        let mut out_len = out.len() as c_int;
+        assert_eq!(hkdfguard_open_file(c_path.as_ptr(), out.as_mut_ptr(), &mut out_len), status::OK);
+
+        // The same file moved out of the root: the library refuses it, and
+        // `rewrap` with it.
+        fs::rename(&written, &refused).unwrap();
+        let c_path = CString::new(refused.to_str().unwrap()).unwrap();
+        let mut out_len = out.len() as c_int;
+        assert_eq!(hkdfguard_open_file(c_path.as_ptr(), out.as_mut_ptr(), &mut out_len), status::FILE_OUTSIDE_ROOTS);
+        let output = cli().args(["rewrap", "--key-file-path", refused.to_str().unwrap(), "--service-name", service]).output().unwrap();
+        assert!(!output.status.success());
+        assert!(stderr_of(&output).contains("not under a folder the policy allows key files in"), "{}", stderr_of(&output));
+    });
 }
 
 // HKDFGUARD_TEST_CLI: the CLI to drive instead of the one cargo built
@@ -424,16 +481,18 @@ fn cli_refuses_a_shared_key_folder_up_front_under_the_developer_model() {
 fn cli_checks_the_key_folder_mode_not_its_owner() {
     // Under the production model (the default) an ordinary account is
     // refused before any of this is reached: these are the developer
-    // model's checks.
-    with_policy("[selection]\nmode = \"prefer\"\n", cli_checks_the_key_folder_mode_not_its_owner_under_the_developer_model);
+    // model's checks. As a non-root run, the folder owned by someone else
+    // is /usr, which key_files.roots must then allow beside the test root.
+    let roots = format!("[key_files]\nroots = [\"{}\", \"/usr\"]\n", fs::canonicalize(test_tmp::root()).unwrap().display());
+    with_policy(&format!("[selection]\nmode = \"prefer\"\n{roots}"), cli_checks_the_key_folder_mode_not_its_owner_under_the_developer_model);
 }
 
 fn cli_checks_the_key_folder_mode_not_its_owner_under_the_developer_model() {
     // wrap often runs as root into a folder the application's account
     // owns. Only the mode is checked: a folder owned by someone else that
     // nobody else can write to gets past the check (to the missing DEK
-    // file here). As a non-root run, `/` is such a folder (root's, 0755);
-    // as root, a 0700 and a 0755 folder owned by `nobody`.
+    // file here). As a non-root run, `/usr` is such a folder (root's,
+    // 0755); as root, a 0700 and a 0755 folder owned by `nobody`.
     let dir = tempdir().unwrap();
     let base = fs::canonicalize(dir.path()).unwrap();
     let missing_dek = base.join("no-such-dek.b64");
@@ -448,7 +507,7 @@ fn cli_checks_the_key_folder_mode_not_its_owner_under_the_developer_model() {
             folders.push(theirs);
         }
     } else {
-        folders.push(Path::new("/").to_path_buf());
+        folders.push(Path::new("/usr").to_path_buf());
     }
     for folder in folders {
         let key_path = folder.join("hkdfguard-test-never-written.key");

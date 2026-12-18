@@ -215,6 +215,11 @@ provider = "pkcs11"
 module = "$SOFTHSM_MODULE"
 pin_file = "/etc/hkdfguard/pkcs11.pin"
 token_label = "hkdfguard-test"
+
+# Key files go in \$KEYS, not the built-in /etc/hkdfguard/keys or
+# /var/lib/hkdfguard/keys.
+[key_files]
+roots = ["$(realpath "$KEYS")"]
 TOML
 chmod 0644 /etc/hkdfguard/policy.toml
 

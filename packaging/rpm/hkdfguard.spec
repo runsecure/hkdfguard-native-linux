@@ -285,6 +285,13 @@ fi
   a DEK to the service's current KEK without it leaving the library, for
   KEK rotation and provider migration. Audit event 1016.
 - Four new symbols: the wrapped-key functions and hkdfguard_rewrap_dek.
+- Key files are read only beneath an allow list of folders: the new
+  [key_files] policy table's roots, by default /etc/hkdfguard/keys and
+  /var/lib/hkdfguard/keys. A key file anywhere else is refused with status
+  code -40 (FILE_OUTSIDE_ROOTS, audit event 2003) without being opened, and
+  wrap, rewrap and protect refuse to write one there. On top of the
+  ownership and permission checks, not instead of them. Move key files kept
+  elsewhere, or list their folders in key_files.roots.
 
 * Mon Dec 14 2026 runsecure <torin@torinblair.com> - 0.9.3-1
 - Encrypt and decrypt: hkdfguard_encrypt and hkdfguard_decrypt encrypt

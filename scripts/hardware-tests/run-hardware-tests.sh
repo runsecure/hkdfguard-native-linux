@@ -146,7 +146,9 @@ require_private_chain() { # require_private_chain <dir> <what to set instead>
 # [tpm] keys in $2, further tables in $3 -- and making it the one every
 # test executable reads. allow_unpinned_provisioning: the suite provisions
 # before it can learn the storage root key's Name, which the library
-# otherwise refuses; a deployment pins the Name instead.
+# otherwise refuses; a deployment pins the Name instead. Key files are
+# written under $WORK (and, for the reboot test, its state directory), so
+# key_files.roots names those folders, every link resolved.
 policy() { # policy <selection...> [extra [tpm] keys] [more tables]
     printf 'security_model = "developer"\n%s\n\n[tpm]\ntcti = "%s"\nkey_dir = "%s"\nallow_unpinned_provisioning = true\n' "$1" "$TCTI" "$KEY_DIR"
     [ -n "${HKDFGUARD_TPM_OWNER_AUTH_FILE:-}" ] && printf 'owner_auth_file = "%s"\n' "$HKDFGUARD_TPM_OWNER_AUTH_FILE"
@@ -154,6 +156,7 @@ policy() { # policy <selection...> [extra [tpm] keys] [more tables]
     if [ -n "$SOFTHSM_MODULE" ]; then
         printf '\n[pkcs11]\nmodule = "%s"\npin_file = "%s"\ntoken_label = "hkdfguard-test"\n' "$SOFTHSM_MODULE" "$WORK/pkcs11.pin"
     fi
+    printf '\n[key_files]\nroots = ["%s"%s]\n' "$(realpath -m "$WORK")" "${KEY_STATE_ROOT:+, \"$KEY_STATE_ROOT\"}"
     printf '%s\n' "${3:-}"
 }
 use_policy() {
@@ -285,6 +288,7 @@ reboot_mode() {
     # The key file must be the same before and after: keep the key
     # directory with the rest of the captured state.
     KEY_DIR="$state/tpm-keys"
+    KEY_STATE_ROOT=$(realpath -m "$state")
     use_policy $'[selection]\nmode = "require"\nprovider = "tpm2"'
     local state_files=(dek.bin wrapped.key srk-name.hex "tpm-keys/$service.tpmkey" "tpm-keys/$service.tpmauth")
 

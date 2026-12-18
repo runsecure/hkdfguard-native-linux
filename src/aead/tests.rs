@@ -553,6 +553,28 @@ fn key_file_refusals_carry_open_files_codes_and_audits() {
 
 #[test]
 #[serial]
+fn a_session_is_opened_only_for_a_key_file_beneath_a_root() {
+    let e = env("");
+    let service = e.service("aead.test.roots");
+    let path = e.key_file(&service, &[8; 32], "rooted.key");
+    let elsewhere = secure_file::private_tempdir();
+    {
+        let roots = std::fs::canonicalize(elsewhere.path()).unwrap();
+        let _narrowed = TestPolicy::write(&format!("[key_files]\nroots = [\"{}\"]\n", roots.display()));
+        assert_eq!(encrypt(&service, &path, AES, b"", b"x"), Err(status::FILE_OUTSIDE_ROOTS));
+        let well_formed = [b'A'; 40]; // 30 bytes: a value's shape, so the refusal is the key file's
+        assert_eq!(decrypt(&service, &path, AES, b"", &well_formed), Err(status::FILE_OUTSIDE_ROOTS));
+        assert!(cache::cache().peek_for_tests("aead.test.roots", path.as_bytes()).is_none(), "no session was opened");
+    }
+    let records = captured_containing("rooted.key");
+    assert!(records.iter().any(|r| r.contains("event=2003 op=hkdfguard_encrypt result=FILE_OUTSIDE_ROOTS(-40)")), "{records:?}");
+    // Back under the test root: the same file opens.
+    let value = encrypt(&service, &path, AES, b"", b"rooted").unwrap();
+    assert_eq!(decrypt(&service, &path, AES, b"", value.as_bytes()).unwrap(), b"rooted");
+}
+
+#[test]
+#[serial]
 fn a_session_is_its_identitys_and_refreshes_only_while_the_process_runs_as_it() {
     // (tests/aead_identity.rs does this with real credentials, as root.)
     let e = env("refresh_seconds = 10\nmax_refresh_failures = 2\nidle_seconds = 3600\n");

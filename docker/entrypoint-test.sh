@@ -199,7 +199,9 @@ fi
 grep -q 'a policy file is required' <<<"$OUT" \
     || { echo "FAIL: with no policy file, provision failed for another reason: $OUT" >&2; exit 1; }
 echo "no policy file: refused, saying one is required."
-printf 'security_model = "developer"\n[selection]\nmode = "prefer"\n' > /etc/hkdfguard/policy.toml
+# Key files go in $KEYS (key_files.roots, every link resolved), not the
+# built-in /etc/hkdfguard/keys or /var/lib/hkdfguard/keys.
+printf 'security_model = "developer"\n[selection]\nmode = "prefer"\n[key_files]\nroots = ["%s"]\n' "$(realpath "$KEYS")" > /etc/hkdfguard/policy.toml
 chmod 0644 /etc/hkdfguard/policy.toml
 SECRET_MOUNT=/run/secrets/hkdfguard
 mkdir -p "$SECRET_MOUNT"
@@ -290,6 +292,24 @@ fi
 grep -q -- '-39' "$KEYS/tmp.err" || { echo "FAIL: expected HKDFGUARD_ERR_FILE_UNTRUSTED (-39):" >&2; cat "$KEYS/tmp.err" >&2; exit 1; }
 rm -rf "$TMP_KEYS"
 echo "a key file under /tmp: wrap refuses to write it, hkdfguard_open_file refuses to read it (-39)."
+
+# A key file in a private folder the policy doesn't list in key_files.roots
+# is refused the same two ways, with its own code (-40).
+OUTSIDE_KEYS=$(as_ci mktemp -d /work/outside-keys.XXXXXX)
+if printf '%s' "$(base64 -w0 < "$DEK_FILE")" | as_ci target/release/hkdfguard wrap \
+        --key-file-path "$OUTSIDE_KEYS/wrapped.key" --service-name "$CLISO_SERVICE" --dek-stdin 2>"$KEYS/outside.err"; then
+    echo "FAIL: wrap wrote a key file outside key_files.roots" >&2; exit 1
+fi
+grep -q 'not under a folder the policy allows key files in' "$KEYS/outside.err" \
+    || { echo "FAIL: unexpected refusal for a key file outside key_files.roots:" >&2; cat "$KEYS/outside.err" >&2; exit 1; }
+[ ! -e "$OUTSIDE_KEYS/wrapped.key" ] || { echo "FAIL: a refused wrap wrote a key file outside key_files.roots" >&2; exit 1; }
+as_ci cp "$WRAPPED_FILE" "$OUTSIDE_KEYS/wrapped.key"
+if as_ci env LD_LIBRARY_PATH=target/release /tmp/cli_unwrap_check "$OUTSIDE_KEYS/wrapped.key" "$CLISO_SERVICE" "$DEK_FILE" 2>"$KEYS/outside.err"; then
+    echo "FAIL: hkdfguard_open_file accepted a key file outside key_files.roots" >&2; exit 1
+fi
+grep -q -- '-40' "$KEYS/outside.err" || { echo "FAIL: expected HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS (-40):" >&2; cat "$KEYS/outside.err" >&2; exit 1; }
+rm -rf "$OUTSIDE_KEYS" "$KEYS/outside.err"
+echo "a key file outside key_files.roots: wrap refuses to write it, hkdfguard_open_file refuses to read it (-40)."
 
 # A --dek-file under /tmp -- owner-only, in ci's own 0700 directory there --
 # is refused too, before it is read: the library's rule for what it reads.

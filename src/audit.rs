@@ -689,7 +689,10 @@ pub(crate) fn plaintext_key_file(op: Op, path: &Path) {
 /// replaced it -- an untrusted owner, a writable file or directory, a
 /// symlink in a directory others control, or a swap mid-open) or a file
 /// that isn't a well-formed payload (`FILE_MALFORMED`, `FILE_TOO_SHORT`,
-/// `FILE_TOO_LONG`). Event 2003, as for a payload that fails at unwrap.
+/// `FILE_TOO_LONG`), or a path outside every folder the policy allows key
+/// files in (`FILE_OUTSIDE_ROOTS`: a caller steered at a file it shouldn't
+/// read, or a key file put somewhere the deployment never meant). Event
+/// 2003, as for a payload that fails at unwrap.
 /// Anything else -- missing, unreadable, not a regular file -- isn't
 /// audited, and `FILE_PLAINTEXT_KEY` has its own event
 /// ([`plaintext_key_file`]). Names the file; none of its contents are logged.
@@ -701,6 +704,9 @@ pub(crate) fn key_file_refused(op: Op, path: &Path, code: i32) {
         }
         status::FILE_MALFORMED | status::FILE_TOO_SHORT | status::FILE_TOO_LONG => {
             "the key file is not a well-formed wrapped payload (truncated, corrupted, or tampered with)"
+        }
+        status::FILE_OUTSIDE_ROOTS => {
+            "the key file is not under a folder the policy allows key files in (key_files.roots); it was not opened"
         }
         _ => return,
     };
@@ -1329,6 +1335,7 @@ pub(crate) fn code_name(code: i32) -> &'static str {
         status::FILE_IO => "FILE_IO",
         status::FILE_PLAINTEXT_KEY => "FILE_PLAINTEXT_KEY",
         status::FILE_UNTRUSTED => "FILE_UNTRUSTED",
+        status::FILE_OUTSIDE_ROOTS => "FILE_OUTSIDE_ROOTS",
         status::FILE_MALFORMED => "FILE_MALFORMED",
         status::FILE_TOO_SHORT => "FILE_TOO_SHORT",
         status::FILE_TOO_LONG => "FILE_TOO_LONG",
@@ -1563,6 +1570,7 @@ mod tests {
             (status::FILE_MALFORMED, "FILE_MALFORMED", "not a well-formed wrapped payload"),
             (status::FILE_TOO_SHORT, "FILE_TOO_SHORT", "not a well-formed wrapped payload"),
             (status::FILE_TOO_LONG, "FILE_TOO_LONG", "not a well-formed wrapped payload"),
+            (status::FILE_OUTSIDE_ROOTS, "FILE_OUTSIDE_ROOTS", "not under a folder the policy allows"),
         ] {
             let path = format!("/srv/audit-test/refused-{name}.key");
             key_file_refused(Op::OpenFile, Path::new(&path), code);

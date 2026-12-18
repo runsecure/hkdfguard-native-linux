@@ -29,6 +29,11 @@ module = "/usr/lib/softhsm/libsofthsm2.so"   # Debian/Ubuntu softhsm2 package
 pin_file = "/etc/hkdfguard/pkcs11.pin"
 token_label = "hkdfguard"
 
+# Where key files may be (docs/configuration.md "Where key files may be").
+# The defaults, shown for reference: a key file anywhere else is refused.
+#[key_files]
+#roots = ["/etc/hkdfguard/keys", "/var/lib/hkdfguard/keys"]
+
 # Encrypt and decrypt sessions (docs/configuration.md "Encrypt and decrypt
 # sessions"). The defaults, shown for reference:
 #[session]

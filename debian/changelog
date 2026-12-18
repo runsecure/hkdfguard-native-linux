@@ -59,6 +59,16 @@ hkdfguard (0.9.4-1) trixie; urgency=medium
     1016.
   * New symbols: hkdfguard_encrypt_wrapped, hkdfguard_decrypt_wrapped,
     hkdfguard_wrapped_key_release and hkdfguard_rewrap_dek.
+  * Key files are read only beneath an allow list of folders: the new
+    [key_files] policy table's roots, by default /etc/hkdfguard/keys and
+    /var/lib/hkdfguard/keys. A key file whose real path is anywhere else is
+    refused with the new status code -40 (FILE_OUTSIDE_ROOTS, audit event
+    2003) without being opened, and wrap, rewrap and protect refuse to
+    write one there. On top of the ownership and permission checks, not
+    instead of them. Key files kept elsewhere must be moved, or their
+    folders listed in key_files.roots. The packages don't create the
+    default folders. A library older than this refuses a policy with the
+    table.
 
  -- runsecure <torin@torinblair.com>  Wed, 16 Dec 2026 12:00:00 +0000
 

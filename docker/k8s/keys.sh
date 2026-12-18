@@ -53,6 +53,8 @@ write_policy() {
             done
             printf '[external_secret.pinned_keys]\n"%s" = [%s]\n' "$SERVICE" "$fps"
         fi
+        # pod-test.sh writes its key files under /var/lib/hkdfguard-test.
+        printf '[key_files]\nroots = ["/var/lib/hkdfguard-test"]\n'
     } > "$file"
 }
 

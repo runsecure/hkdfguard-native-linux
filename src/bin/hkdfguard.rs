@@ -1403,6 +1403,11 @@ fn describe_status(code: c_int) -> String {
              writable by someone else (sticky /tmp-style directories included)"
                 .to_string()
         }
+        status::FILE_OUTSIDE_ROOTS => {
+            "the key file is not under a folder the policy allows key files in (key_files.roots; by default \
+             /etc/hkdfguard/keys and /var/lib/hkdfguard/keys)"
+                .to_string()
+        }
         status::SESSION_SUSPENDED => {
             "the key file's session is suspended: its DEK could not be revealed again from the key file and KEK \
              (see the audit log); retry later"
@@ -1673,6 +1678,25 @@ fn require_real_folder(path: &Path) -> Result<PathBuf, String> {
         ));
     }
     Ok(spelled)
+}
+
+// The key file `wrap`, `rewrap` or `protect` is about to write must be
+// beneath a folder the policy allows key files in (`key_files.roots`, by
+// default /etc/hkdfguard/keys and /var/lib/hkdfguard/keys): the library
+// refuses to open one anywhere else (HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS).
+// Asked before the DEK is read or a provider reached. `checked` is what
+// `require_real_folder` returned: its folder is a real one, so the path
+// is the file's real path and compares as the library will compare it.
+fn require_within_key_file_roots(shown: &str, checked: &Path) -> Result<(), String> {
+    match admin::key_file_roots_refusal(checked) {
+        Ok(None) => Ok(()),
+        Ok(Some(roots)) => Err(format!(
+            "{shown} is not under a folder the policy allows key files in ({roots}; key_files.roots); the library \
+             would refuse to open it (HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS). Write it under one of those folders, or add \
+             its folder to key_files.roots. Nothing was written"
+        )),
+        Err(e) => Err(format!("{}; nothing was written", e.message)),
+    }
 }
 
 // What the library's security model says about the key file `wrap` is
@@ -2123,6 +2147,11 @@ fn prepare_key_file_target(key_file_path: String, force: bool, group: Option<Str
     // file there, so refuse to write it (see require_unshared_folder).
     let trust = admin::key_file_writer_trust().map_err(|e| e.message)?;
     require_unshared_folder(Path::new(&key_file_path), &checked, &*trust)?;
+    // And beneath a folder the policy allows key files in (key_files.roots):
+    // the library opens no key file anywhere else. Asked after the folder
+    // checks, in the library's order: a key file someone else could
+    // replace is that first, wherever it is.
+    require_within_key_file_roots(&key_file_path, &checked)?;
 
     // Fast, friendly pre-check: fail before reading the DEK or touching
     // the provider if the output path obviously already exists and --force
@@ -3624,6 +3653,7 @@ fn status_name(code: c_int) -> &'static str {
         status::FILE_PLAINTEXT_KEY => "FILE_PLAINTEXT_KEY",
         status::FILE_MALFORMED => "FILE_MALFORMED",
         status::FILE_UNTRUSTED => "FILE_UNTRUSTED",
+        status::FILE_OUTSIDE_ROOTS => "FILE_OUTSIDE_ROOTS",
         status::LINUX_GROUP_INVALID => "LINUX_GROUP_INVALID",
         status::SESSION_SUSPENDED => "SESSION_SUSPENDED",
         status::SESSION_LIMIT_REACHED => "SESSION_LIMIT_REACHED",
@@ -4894,11 +4924,13 @@ mod tests {
         let err = run_protect("svc".into(), "vault.password".into(), source(), false, output, None).unwrap_err();
         // An existing file without --force -- or, in a build that reads the
         // host's real policy (a package build: no policy file, or production,
-        // run by an account that is neither root nor a deployer), the
-        // security-model check just before it.
+        // run by an account that is neither root nor a deployer, or a
+        // key_files.roots that doesn't include the test's temp folder), the
+        // policy check just before it.
         assert!(
             err.contains("already exists")
                 || err.contains("--force")
+                || err.contains("not under a folder the policy allows key files in")
                 || err.contains("hkdfguard_security_model")
                 || err.contains("under the production security model this account"),
             "{err}"
@@ -5154,7 +5186,7 @@ mod tests {
     fn with_policy<F: FnOnce()>(doc: &str, f: F) {
         let dir = private_tempdir();
         let policy = dir.path().join("policy.toml");
-        fs::write(&policy, doc).unwrap();
+        fs::write(&policy, test_tmp::with_key_roots(doc)).unwrap(); // key files under the test root
         fs::set_permissions(&policy, fs::Permissions::from_mode(0o644)).unwrap(); // not the umask: some distros default to 002 (group-writable), which the policy loader correctly refuses
         std::env::set_var("HKDFGUARD_POLICY_FILE", &policy);
         f();

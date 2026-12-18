@@ -12,6 +12,7 @@ is read from environment variables.
 - [Example policies](#example-policies)
 - [Security model: who may provision, wrap and unwrap](#security-model-who-may-provision-wrap-and-unwrap)
 - [Who can use the keys](#who-can-use-the-keys)
+- [Where key files may be](#where-key-files-may-be)
 - [Envelope delivery](#envelope-delivery): [the delivery directory](#the-delivery-directory)
 - [Policy reference](#policy-reference)
 
@@ -860,13 +861,13 @@ A deployment, as root:
 sudo usermod -aG hkdfguard-deployers alice
 
 # A folder the deployers share; setgid, so new files keep the group.
-sudo install -d -o root -g hkdfguard-deployers -m 2775 /etc/orders/keys
+sudo install -d -o root -g hkdfguard-deployers -m 2775 /etc/hkdfguard/keys/orders
 
 # Security admin: provision the KEK, once. Record the fingerprint.
 sudo hkdfguard provision -sn com.company.orders
 
 # Deployment admin (alice, or root): wrap, readable by the service's group.
-printf '%s' "$DEK_B64" | hkdfguard wrap -kf /etc/orders/keys/orders.key \
+printf '%s' "$DEK_B64" | hkdfguard wrap -kf /etc/hkdfguard/keys/orders/orders.key \
     -sn com.company.orders --dek-stdin -g orders -fp <fingerprint>
 
 # The service (user orders, not a deployer) only opens and unwraps it.
@@ -923,7 +924,8 @@ permissions so that only the service's own account can do both.
 | `/etc/hkdfguard/pkcs11.pin` | `root:<key-users> 0440` | As above |
 | External secret `<dir>/<service>` | root, `0400`; or `root:<group> 0440`; the service's user only under the developer model or with a pinned key | Only that service (or the pod's `fsGroup`) |
 | Wrapped key files (CLI output) | root or a deployer, `:<service-group> 0640` | Only that service can read its wrapped DEK; under the production model, only root's and deployers' are trusted |
-| Folder holding key files | root or a deployer; `root:hkdfguard-deployers 2775` to share it | Nobody untrusted can replace a key file |
+| Folder holding key files | root or a deployer; `root:hkdfguard-deployers 2775` to share it; beneath a [key file root](#where-key-files-may-be) | Nobody untrusted can replace a key file |
+| `/etc/hkdfguard/keys/`, `/var/lib/hkdfguard/keys/` (the default key file roots; the packages don't create them) | `root:root 0755`, or `root:hkdfguard-deployers 2775` for deployers to share | Key files anywhere else are refused unless the policy lists their folder in `key_files.roots` |
 | `/var/lib/hkdfguard/delivery/` | `root:hkdfguard-deployers 0750` (the packages create it) | Envelope delivery: only root may add or replace a delivery key; its group is whoever delivers envelopes. See [The delivery directory](#the-delivery-directory) |
 | `/var/lib/hkdfguard/delivery/<service>.dk`, `<service>.dk-prev` | `root:<directory's group> 0440` (`delivery-key create` and `rotate` set it) | The service's current and previous delivery keys: the public key, and the private half sealed under the service's KEK |
 | `/var/lib/hkdfguard/delivery/.lock` | `root:root 0600` (created with the first delivery key) | Empty; held while a delivery key is created, rotated or retired. Only root can open it, so no deployer can hold up key management |
@@ -962,6 +964,56 @@ indefinitely. A `root:<group> 0440` external secret makes every account in
 that group (or every container in the pod's `fsGroup`) a holder of that
 service's KEK. Give each service its own group, or deliver the secret
 uid-scoped (`0400`, for example through systemd `LoadCredential=`).
+
+## Where key files may be
+
+The library opens a key file only if its real path is beneath a folder the
+policy allows. "Real" means every symbolic link is resolved first. This
+applies to `hkdfguard_open_file`, `hkdfguard_open_secret_file` and the
+encrypt and decrypt sessions. The CLI's `wrap`, `rewrap` and
+`protect --key-file-path` won't write a key file anywhere else either.
+
+The `[key_files]` table sets the folders:
+
+```toml
+[key_files]
+roots = ["/etc/hkdfguard/keys", "/var/lib/hkdfguard/keys"]   # the default
+```
+
+- **Default.** Without `roots`, the two folders above. The packages don't
+  create them: make the one you use `root:root 0755`, or
+  `root:hkdfguard-deployers 2775` for deployers to share.
+- **Listing roots replaces the defaults.** To keep them, list them too.
+- **Any depth.** `/var/lib/hkdfguard/keys` allows
+  `/var/lib/hkdfguard/keys/orders/dek.wrapped`. A root itself is not a key
+  file.
+- **Compared folder by folder**, not as text: `/srv/keys` does not allow
+  `/srv/keys-old/a.key`.
+- **Symbolic links are judged by where they lead.** A link inside a root
+  that points outside every root is refused. A link elsewhere that points
+  into a root is accepted.
+- **Roots are compared as written, never resolved.** Name each folder by
+  its real path (`/run/...`, not `/var/run/...`), or nothing will ever be
+  found inside it.
+- **Invalid policies.** An empty list, a relative path, a path with `..`,
+  `/` itself, a duplicate, or more than 64 roots makes the whole policy
+  invalid (`POLICY_INVALID`, `-9`). An allow list that allows nothing, or
+  everything, is almost certainly a mistake.
+
+A key file outside every root gets `HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS`
+(`-40`). It is never opened, not even to see what it is, and audit event
+2003 records the refusal with the path.
+
+The roots are an allow list **on top of** the ownership and permission
+checks in [Who can use the keys](#who-can-use-the-keys), never instead of
+them. A file someone else could have replaced is refused as `-39` wherever
+it is, so a root listed by mistake (`/tmp`, say) still admits nothing
+untrusted.
+
+A session re-reads its key file at every refresh (`refresh_seconds`),
+with the policy as it is then. A key file whose folder is removed from the
+roots fails each refresh, and after `max_refresh_failures` its session is
+suspended, as for any key file that stops passing its checks.
 
 ## Encrypt and decrypt sessions
 
@@ -1292,6 +1344,9 @@ max_sessions = 8                  # 1..64
 max_wrapped_sessions = 16         # 1..256
 require_locked_memory = true
 use_secretmem = false
+
+[key_files]                       # where key files may be; see "Where key files may be"
+roots = ["/etc/hkdfguard/keys", "/var/lib/hkdfguard/keys"]   # 1..64 absolute real paths, not "/"; listing any replaces these
 
 [payloads]                        # DEK age limits; see "DEK age limits". Default: none
 encrypt_max_age_seconds = 7776000 # 60..315360000; at most max_age_seconds

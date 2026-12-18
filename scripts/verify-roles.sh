@@ -102,6 +102,10 @@ cat > "$POLICY" <<TOML
 mode = "require"
 provider = "external-secret"
 
+# Key files, and the DEK the check compares against, are under \$BASE.
+[key_files]
+roots = ["$(realpath "$BASE")"]
+
 [external_secret]
 dir = "$BASE/secrets"
 TOML
