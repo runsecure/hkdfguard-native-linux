@@ -313,10 +313,15 @@ the library's own threads run its code, so `libhkdfguard.so` is linked with
 **Encryption budget.** Both algorithms use random 96-bit nonces, so a key
 may encrypt at most 2^31 values per process (event 1011 at 2^28, then
 `HKDFGUARD_ERR_ENCRYPTION_LIMIT_REACHED` and event 2010). The count is per
-key and algorithm, shared by every session with that DEK and kept across
-idle evictions; decryption never uses it. It is not counted across
-processes or hosts: rotate the DEK well before the total gets near the
-limit.
+key and algorithm, and shared by every session with that DEK. It starts at
+the key's first encryption, so decryption never uses it. Once it reaches
+2^16, it is kept for the life of the process, across idle evictions and
+releases. Below that it ends with the key's last session, so that a process
+using one key per object doesn't accumulate a count for every key it has
+seen. Each time that happens, fewer than 2^16 encryptions go uncounted.
+Losing 2^31 that way would take more than 2^15 sessions for one key, each
+ended just under 2^16. The count is not kept across processes or hosts:
+rotate the DEK well before the total gets near the limit.
 
 ### Encrypt and decrypt with a wrapped key
 
@@ -466,7 +471,8 @@ removing that takes the provider's own tools, once every payload under it
 has been re-wrapped.
 
 **Re-wrapping is not DEK rotation.** The DEK is the same: values encrypted
-before still decrypt, the encryption budget carries on, and the age limits
+before still decrypt, the encryption budget carries on (once it has
+counted 2^16; see "Encryption budget"), and the age limits
 still count from the DEK's first wrap. To rotate the DEK, wrap a new one
 and encrypt with it.
 

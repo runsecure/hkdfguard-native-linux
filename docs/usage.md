@@ -201,8 +201,9 @@ new KEK fingerprints, and `dek_created_at` in RFC 3339 UTC. Audit event
 1016 records it, with the key file, once the file has been replaced; a
 re-wrap whose file could not be written is recorded as event 2005 naming
 the file instead. A process with a session on the file picks up the new
-payload at its next refresh, to the same DEK, and its encryption budget
-carries on. The two fingerprints must differ before the old KEK is
+payload at its next refresh, to the same DEK. Its encryption budget
+carries on once it has counted 2^16 encryptions; below that, the count
+starts again (README, "Encryption budget"). The two fingerprints must differ before the old KEK is
 deleted: deleting a KEK makes every payload still under it unrecoverable.
 README, "Rotating or moving a KEK", gives the procedure.
 

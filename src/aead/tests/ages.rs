@@ -244,3 +244,63 @@ fn session_records_carry_dek_created_at() {
     assert_eq!(opened.len(), 2);
     assert!(opened.iter().all(|r| r.contains(&format!(" dek_created_at={CREATED} "))), "{opened:?}");
 }
+
+// F6 of the December 2026 review: a refresh that read the policy but
+// then failed still applies its age limits. A fail-open session whose
+// provider is down would otherwise keep its old limits for ever.
+
+#[test]
+#[serial]
+fn a_failing_refresh_still_applies_a_lowered_max_age() {
+    let mut e = env("max_refresh_failures = 0\nallow_fail_open = true\nrefresh_seconds = 10\nidle_seconds = 86400\n");
+    let _clock = wall_clock::seam::freeze(CREATED);
+    let service = e.service("aead.age.failing.max");
+    let payload = e.wrapped(&service, &[12; 32]);
+    let path = e.key_file(&service, &[13; 32], "failing-max.key");
+    let wv = enc(&service, &payload, AES, b"", b"w").unwrap();
+    let fv = encrypt(&service, &path, AES, b"", b"f").unwrap();
+    let (ws, fs) = (wsession(&service, &payload), session_of(&service, &path));
+    wall_clock::seam::set(Some(CREATED + 120));
+
+    refresh::seam::fail_with(status::PROVIDER_ERROR);
+    e.policy("[payloads]\nmax_age_seconds = 60\n");
+    refresh_after(10);
+    // The attempt failed, but it read the policy: the DEK is past the
+    // limit it read, so the session ends there, without a call.
+    for s in [&ws, &fs] {
+        assert_eq!(s.keys.read().unwrap().status, Status::Ended, "ended at the refresh");
+        assert!(keys_wiped(s));
+    }
+    let ended: Vec<_> = age_events("aead.age.failing.max").into_iter().filter(|r| r.contains("op=session_refresh")).collect();
+    assert_eq!(ended.len(), 2, "{ended:?}");
+    assert!(ended.iter().all(|r| r.contains("limit=max") && r.contains("its session was ended")), "{ended:?}");
+    assert_eq!(dec(&service, &payload, AES, b"", wv.as_bytes()), Err(status::PAYLOAD_EXPIRED));
+    assert_eq!(enc(&service, &payload, AES, b"", b"x"), Err(status::PAYLOAD_EXPIRED));
+    assert_eq!(decrypt(&service, &path, AES, b"", fv.as_bytes()), Err(status::PAYLOAD_EXPIRED));
+    assert_eq!(encrypt(&service, &path, AES, b"", b"x"), Err(status::PAYLOAD_EXPIRED));
+}
+
+#[test]
+#[serial]
+fn a_failing_refresh_still_applies_a_lowered_encrypt_age() {
+    let mut e = env("max_refresh_failures = 0\nallow_fail_open = true\nrefresh_seconds = 10\nidle_seconds = 86400\n");
+    let _clock = wall_clock::seam::freeze(CREATED);
+    let service = e.service("aead.age.failing.encrypt");
+    let payload = e.wrapped(&service, &[14; 32]);
+    let path = e.key_file(&service, &[15; 32], "failing-encrypt.key");
+    let wv = enc(&service, &payload, AES, b"", b"w").unwrap();
+    let fv = encrypt(&service, &path, AES, b"", b"f").unwrap();
+    let (ws, fs) = (wsession(&service, &payload), session_of(&service, &path));
+    wall_clock::seam::set(Some(CREATED + 120));
+
+    refresh::seam::fail_with(status::PROVIDER_ERROR);
+    e.policy("[payloads]\nencrypt_max_age_seconds = 60\n");
+    refresh_after(10);
+    for s in [&ws, &fs] {
+        assert_eq!(s.keys.read().unwrap().status, Status::Active, "fail-open: kept");
+    }
+    assert_eq!(enc(&service, &payload, AES, b"", b"x"), Err(status::KEY_ROTATION_REQUIRED));
+    assert_eq!(encrypt(&service, &path, AES, b"", b"x"), Err(status::KEY_ROTATION_REQUIRED));
+    assert_eq!(dec(&service, &payload, AES, b"", wv.as_bytes()).unwrap(), b"w", "decrypt still works");
+    assert_eq!(decrypt(&service, &path, AES, b"", fv.as_bytes()).unwrap(), b"f");
+}

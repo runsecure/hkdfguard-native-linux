@@ -211,19 +211,53 @@ fn reveal_again(s: &Session, settings: &SessionSettings) -> Outcome {
     }
 }
 
+/// Whether the session's DEK is past the `max_age_seconds` (or the future
+/// skew) of the policy a failed attempt read: if so, said as a refresh
+/// that revealed it would say it (event 2014), and the caller ends the
+/// session. The encrypt limit needs nothing here: every encrypt checks
+/// the session's limits.
+fn dek_past_max_age(s: &Session, settings: &SessionSettings) -> bool {
+    let Err(refusal) = crate::dek_age::check(&settings.ages, s.dek_created_at, crate::wall_clock::now_secs(), false) else {
+        return false;
+    };
+    crate::dek_age::refuse(
+        &crate::dek_age::Refused {
+            op: Op::SessionRefresh,
+            service: &s.service,
+            source: Some(s.source.audit()),
+            payload: s.payload.as_slice(),
+            dek_created_at: s.dek_created_at,
+            session_ended: true,
+        },
+        &settings.ages,
+        refusal,
+    );
+    true
+}
+
 /// §5.4 step 3: what an attempt's result does.
 fn finish(cache: &'static Cache, s: &Arc<Session>, start: u64, settings: Option<SessionSettings>, outcome: Outcome) {
     let mut sc = s.sched.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     sc.in_flight = false;
     let staging = 1 - s.keys.read().unwrap_or_else(std::sync::PoisonError::into_inner).active;
-    // The policy read by this attempt governs the session from now on.
+    // The policy read by this attempt governs the session from now on,
+    // whatever the attempt's outcome: its age limits too, or a session
+    // whose refreshes fail (fail-open, say) would keep its old ones for ever.
+    let mut past_max_age = false;
     if let Some(st) = settings {
         sc.refresh_ns = u64::from(st.refresh_seconds) * NS_PER_SEC;
         s.idle_ns.store(u64::from(st.idle_seconds) * NS_PER_SEC, Ordering::Release);
         let mut k = s.keys.write().unwrap_or_else(std::sync::PoisonError::into_inner);
         k.refresh_ns = sc.refresh_ns;
+        k.ages = st.ages; // (§17.4)
         let was = std::mem::replace(&mut k.max_failures, st.max_refresh_failures);
         drop(k);
+        // An attempt that revealed has checked the DEK's age already
+        // (`Expired` if past); one that failed has not. A changed key file
+        // ends the session anyway.
+        if matches!(outcome, Outcome::Failed(_)) && !sc.ended {
+            past_max_age = dek_past_max_age(s, &st);
+        }
         if was != 0 && st.max_refresh_failures == 0 && !sc.ended {
             // From here on it never suspends or expires: said as opening
             // it fail-open would have been (event 1010).
@@ -232,7 +266,7 @@ fn finish(cache: &'static Cache, s: &Arc<Session>, start: u64, settings: Option<
     }
     // An expired DEK ends the session however late the attempt finished:
     // ending is never unsafe, and its keys must not be used again.
-    if matches!(outcome, Outcome::Expired) {
+    if past_max_age || matches!(outcome, Outcome::Expired) {
         s.slot.wipe_region(staging);
         drop(sc);
         cache.end(s);
@@ -278,9 +312,6 @@ fn finish(cache: &'static Cache, s: &Arc<Session>, start: u64, settings: Option<
             k.active = staging;
             s.slot.wipe_region(old);
             k.last_reveal = start;
-            if let Some(st) = settings {
-                k.ages = st.ages; // the limits this successful refresh read (§17.4)
-            }
             let resumed = k.status == Status::Suspended;
             k.status = Status::Active;
             drop(k);

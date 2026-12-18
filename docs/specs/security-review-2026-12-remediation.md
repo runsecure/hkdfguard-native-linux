@@ -344,6 +344,15 @@ two below the SP 800-38D bound. `aead-sessions-v1.md` §8 is amended to say this
   count carries on.
 - Two sessions sharing a DEK, one ended: the entry stays.
 
+**Reproduction result (2026-12-17).** Both size tests failed on the old code. 10,000
+wrapped keys, decrypted or encrypted once and released, left 20,000 entries: two per
+session, from the open. The tests now use 2,000 keys rather than 100,000. The test
+build's audit capture keeps every record in memory, and 100,000 keys made the four tests
+take 50 seconds; any growth shows as well with 2,000. The keep threshold is lowered
+through a new seam (`keys::seam::set_keep_at`). Two older tests relied on a small count
+outliving its session, and now set it explicitly. The tests are in
+`src/aead/tests/budgets.rs`.
+
 ### F6. A tightened age limit never reaches a session whose refresh is failing
 
 **Where:** `src/aead/refresh.rs:215-290` (`finish`).
@@ -367,6 +376,12 @@ for ever.
 below the DEK's age, step the refresher once, and the next encrypt and decrypt return
 `PAYLOAD_EXPIRED`. The same for `encrypt_max_age_seconds` and `KEY_ROTATION_REQUIRED`,
 with decrypt still working.
+
+**Reproduction result (2026-12-17).** Both failed on the old code. After the failed
+refresh, the session was still active and its encrypt succeeded. With the fix, the
+lowered `max_age_seconds` ends the session at the refresh, with event 2014
+`op=session_refresh`. The encrypt path was confirmed to read `k.ages` on every call
+(`src/aead/mod.rs`, `with_key`). The tests are in `src/aead/tests/ages.rs`.
 
 ### F7. Re-wrapping can make a forged lower-provider payload genuine
 
@@ -614,6 +629,7 @@ Change the canonical copy first, then copy it to the Mac and Windows repositorie
 |---|---|---|
 | `aead-sessions-v1.md` | §8 | Entries are created at first encryption and may be dropped under 2^16 when the last session ends; state the bound given under F5 here. |
 | `aead-sessions-v1.md` | §16.9 | Point to the amended §8. |
+| ADR-0005 | Decision 8; the re-wrap consequences | A payload's count survives release and reopening only once it reaches 2^16 (F5). ADR-0003's per-process note is unaffected. |
 | `aead-sessions-v1.md` | §17.4 | Age limits from every policy read by a refresh attempt apply at once, whatever the attempt's outcome (F6). |
 | `aead-sessions-v1.md` | §17.6 | `--fingerprint`; the no-op rule; the owner check before provider calls; the mode rule; event 1016 after the file is replaced (F1, F9, N5). |
 | `aead-sessions-v1.md` | §17.7 | `old_provider` in event 1016 and its severity (F7). |

@@ -251,6 +251,7 @@ fn a_rewrap_moves_a_dek_to_the_services_current_kek() {
 fn a_session_on_a_rewrapped_key_file_reopens_at_its_refresh_and_its_budget_carries_on() {
     let e = env("refresh_seconds = 10\nidle_seconds = 3600\n");
     keys::seam::set(Some((100, 5)));
+    keys::seam::set_keep_at(Some(1)); // any count outlives the session, as one past 2^16 does
     let service = e.service("aead.rewrap.session");
     let path = e.key_file(&service, &[26; 32], "session.key");
     let values: Vec<String> = (0..3).map(|i| encrypt(&service, &path, AES, b"", &[i]).unwrap()).collect();

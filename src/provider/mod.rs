@@ -372,6 +372,7 @@ fn construct_provider(provider_type: ProviderType) -> Option<Arc<dyn KekProvider
 /// real provider -- a TPM provider in a chosen state, without the host's
 /// TPM. Per thread.
 #[cfg(test)]
+#[cfg_attr(not(all(feature = "tpm2", feature = "external-secret")), allow(dead_code))] // used by the TPM tests
 pub(crate) mod construct_seam {
     use super::{KekProvider, ProviderType};
     use std::cell::RefCell;

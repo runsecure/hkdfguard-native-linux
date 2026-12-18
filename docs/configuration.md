@@ -1050,7 +1050,13 @@ invalid (`HKDFGUARD_ERR_POLICY_INVALID`).
   unwrapped DEK must apply its own encrypt limit.
 - **Policy changes.** These settings are read on every unwrap and every
   session open. They reach an already open session at its next refresh
-  (within `refresh_seconds`), as every `[session]` setting does.
+  attempt (within `refresh_seconds`), as every `[session]` setting does,
+  whether or not the attempt succeeds. An attempt that reads the policy but
+  can't reach the provider still applies the new limits, and ends a
+  session whose DEK is past the new `max_age_seconds`. This matters most
+  for a fail-open session (`max_refresh_failures = 0`), which is never
+  suspended however long its provider is down. Only an attempt that can't
+  read the policy keeps the old limits.
 - **Audit.** Each refusal, and each session ended by a limit, writes event
   2014 (warning) with the payload's `dek_created_at` and the limit
   (`limit=encrypt` or `limit=max`, with `future=true` for a future-dated
