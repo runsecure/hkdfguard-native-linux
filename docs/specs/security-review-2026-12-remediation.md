@@ -95,6 +95,8 @@ reproduction that fails on the current code (§1, §10).
 | D5 | Should the delivery replay check also refuse an envelope older than the newest one accepted (F8)? A sender whose clock runs ahead, within S, would then shut out correctly dated envelopes for at most S seconds. `dek-delivery-v1.md` §5.3 chose the current rule to avoid exactly that. | Yes. The lockout is bounded by S and ends by itself; the alternative is that an older, never-delivered envelope can replace a newer DEK. If declined, document the exception in §5.3 instead. |
 | D6 | Should the policy file require an end marker so that a truncated file cannot parse (F4)? | No. Require a stable read (F4) and document atomic replacement. An end marker in a hand-edited file causes more outages than it prevents. |
 
+Group B went ahead on the recommendations for D3 and D6.
+
 ---
 
 ## 4. The `rewrap` command (group A)
@@ -237,6 +239,12 @@ moves the walk on. F2 and F3 are places where an error is read as "holds no key"
   (injected through a seam; a real dead FUSE mount is not available on this host):
   `Refused`.
 
+**Reproduction result (2026-12-17).** All four failed on the old code. With the target
+swapped between resolution and open, `read_key` said the service had no key. A dangling
+entry was `Ok(None)`, and `create_kek` then made a key on Ephemeral. `EIO` on a
+conventional mount was skipped as absent. The tests are in
+`src/provider/external_secret.rs`.
+
 ### F3. TPM: a key directory that can't be seen reads as "not this service's"
 
 **Where:** `src/provider/tpm2.rs:167-178`, `:888-899`.
@@ -254,6 +262,13 @@ moves the walk on. F2 and F3 are places where an error is read as "holds no key"
 **Tests.** Key directory removed, service unpinned: the wrap uses the next provider and
 the fallback event is written. Same with the service pinned: the call fails and nothing
 is created elsewhere. (Both exist in part; extend them to assert the audit record.)
+
+**Reproduction result (2026-12-17).** The tests make the key directory unreadable
+(`EACCES`) rather than removing it, because that is the case D3 keeps as absent. In the
+unpinned case, the old fallback record said only `TPM2: not present`; it now names the
+directory and the error. The pinned case already failed closed, as expected, and is kept
+as a regression test. Both tests use the no-device TPM provider, so they never open the
+host's TPM.
 
 ### F4. A policy file caught mid-write can parse as a weaker policy
 
@@ -276,6 +291,10 @@ file without its pins or age limits.
 
 **Tests.** A seam that appends to the file during the read: the first read is rejected
 and the second accepted. A seam that changes it on every read: `POLICY_INVALID`.
+
+**Reproduction result (2026-12-17).** Both failed on the old code. The appended-to file
+was parsed from its prefix, without its age limit (1 s where the whole file says 7 ms).
+The file that changed on every read was accepted.
 
 ---
 
@@ -373,6 +392,10 @@ a record and a warning.
 
 **Tests.** A re-wrap across providers writes 1016 with both fields at Warning; one on the
 same provider writes it at Info.
+
+**Reproduction result (2026-12-17).** On the old code, 1016 had no `old_provider` and was
+Info on a move, and no warning was logged when the flag let a lower-provider payload
+through. A third test checks that the warning is logged once, not once per payload.
 
 ---
 
@@ -571,6 +594,15 @@ No change:
 |---|---|---|
 | N13 | `execute_with_nullauth_session` drops a successful result if its trailing flush fails. | Upstream tss-esapi behaviour; the context is per call and its drop flushes everything. |
 | N14 | Packages are not GPG-signed; the wrapped-session limit of 16 can block opens; sessions use a DEK up to the hard expiry after a KEK is revoked; `parse_secret_key` accepts some degenerate keys; the conformance verdict is cached per process. | Documented design, or a provisioning mistake with no attacker. Revisit packaging signatures at release. |
+
+Group B results (2026-12-17):
+
+- N4 failed first: a refused payload constructed a provider (32 against 31 expected).
+- N7 failed first: a logger that logs again deadlocked `log_once`. Run that test on its
+  own, because on the old code it leaves the mutex held.
+- N6 could not be made to fail without a TPM that refuses AES-256. It was confirmed by
+  reading the code (one process-wide flag). The fix has a unit test showing that one
+  TPM's refusal does not apply to another.
 
 ---
 

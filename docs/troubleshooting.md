@@ -97,8 +97,10 @@ when the PIN file (default `/etc/hkdfguard/pkcs11.pin`) doesn't exist.
 
 **External secret.** It counts as absent when none of the
 [conventional mounts](configuration.md#external-secret-file) exist and
-`external_secret.dir` isn't set. A configured `dir` that's missing is an
-error instead (-4).
+`external_secret.dir` isn't set. A conventional mount this process isn't
+allowed to look into is skipped, with a warning logged once; one that
+can't be examined for any other reason (an I/O error, say) is an error. A
+configured `dir` that's missing is an error instead (-4).
 
 **Ephemeral.** It's never used unless the policy names it.
 
@@ -190,7 +192,9 @@ KEK** than the one the service resolves to now. Something changed the key:
   can't tell such a payload from one made by someone holding only the
   weaker provider's key, and refuses it. If it is left over from before
   the move, set `allow_unwrap_from_lower_provider = true` under
-  `[selection]`, re-wrap it, and remove the setting.
+  `[selection]`, re-wrap it, and remove the setting. While it is set, the
+  first payload it lets through logs a warning, and each re-wrap that
+  moves a payload between providers is a warning-level event 1016.
 
 To recover:
 - **The key file or secret was changed:** restore the original from your

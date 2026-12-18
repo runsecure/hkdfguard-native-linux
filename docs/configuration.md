@@ -49,7 +49,9 @@ lost its `tss` and `hkdfguard` group memberships. The library treats the
 TPM as not that service's and moves on, since failing would break every
 non-TPM service on a host that has a TPM. If the service also has a key in
 a later provider, or the policy allows `ephemeral`, new DEKs are then
-wrapped there, with event 1006 as the only sign.
+wrapped there. The signs are event 1006 and, when it was the key directory
+that couldn't be read, a warning naming the directory (logged once per
+process); 1006's `passed_over` then gives that reason for the TPM too.
 
 To rule that out for a TPM-backed service, pin it in `[tpm.pinned_names]`
 (see [Pin each service's key](#tpm-20), step 4). A service pinned to the
@@ -146,6 +148,19 @@ of being ignored.
 
 **Changes take effect immediately.** The library re-reads the policy on every
 call, so there is nothing to restart.
+
+**Replace the file; don't edit it in place.** A running service can read
+the policy while it is half-written. Write the new version beside the old
+one and rename it over it, so every read sees one or the other whole:
+
+```sh
+sudo install -m 0644 -o root -g root policy.toml /etc/hkdfguard/policy.toml.new
+sudo mv /etc/hkdfguard/policy.toml.new /etc/hkdfguard/policy.toml
+```
+
+The library notices a file that changes while it is being read, and reads
+it again. A file that changes during each of three reads fails the call as
+an invalid policy (`-9`).
 
 ## Setting up each provider
 
@@ -1232,7 +1247,8 @@ mode = "prefer"          # prefer | require | require-level
 provider = "tpm2"        # with "require": tpm2 | pkcs11 | external-secret | ephemeral
 level = "hardware"       # with "require-level": ephemeral | software | external | hardware
 allow_unwrap_from_lower_provider = false   # true: unwrap payloads wrapped under a provider later in the order than
-                                           # one holding the service's KEK now. Only while those are re-wrapped.
+                                           # one holding the service's KEK now. Only while those are re-wrapped:
+                                           # it logs a warning the first time it lets one through.
 
 [key_requirements]
 minimum_protection = "external"   # exclude providers below this level, whatever the mode (default: no minimum)

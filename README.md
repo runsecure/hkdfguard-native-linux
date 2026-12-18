@@ -439,13 +439,19 @@ moving a service to a new KEK on another provider:
    `provider = "<new>"`). Record the fingerprint it prints.
 2. Put the new provider first in `preferred_order`, and set
    `selection.allow_unwrap_from_lower_provider = true` so that payloads
-   under the old KEK can still be unwrapped.
+   under the old KEK can still be unwrapped. The setting is for this
+   migration only. It lets through any payload under the old provider,
+   including one made by someone who holds only that provider's key. The
+   first payload it lets through logs a warning.
 3. Re-wrap every key file, naming the new KEK, and every payload stored
    elsewhere with `hkdfguard_rewrap_dek`. With `--fingerprint`, a file
    already moved is reported unchanged and the command can be run again;
    without it, a file already under the current KEK is an error, which is
    what a new KEK that was never created looks like.
-4. Turn `allow_unwrap_from_lower_provider` off again.
+4. Review the 1016 events: each re-wrap that moved a payload between
+   providers is logged as a warning, with `old_provider` and `provider`.
+   Every one should be a payload you meant to move.
+5. Turn `allow_unwrap_from_lower_provider` off again.
 
 ```sh
 sudo hkdfguard rewrap -kf /var/lib/orders/key.bin -sn com.company.orders -fp <new fingerprint>
@@ -715,7 +721,7 @@ same IDs, meanings and severities (1004, 1006 and 1007 aside), so one set of ale
 | 1015 | info | A DEK was wrapped from an envelope, written once the key file is written and the envelope recorded: `delivery=envelope`, `envelope_id`, `signer` (the signer's fingerprint), `delivery_key_id`, `created_at`, `expires_at`, then `provider`, `kek_fingerprint` and `payload_sha256` as 1002 has them. An envelope delivery writes this and not 1002. |
 | 2012 | warning or error | An envelope was refused: `reason` (the reason code's name) and every public field that parsed: `envelope_service`, `envelope_id`, `signer`, `delivery_key_id`, `created_at`, `expires_at`. Error for `ENVELOPE_SIGNER_UNTRUSTED`, `ENVELOPE_SIGNATURE_INVALID`, `ENVELOPE_REPLAYED` and `ENVELOPE_AUTH_FAILED`; warning for the other reasons. It carries the signer's fingerprint even when that signer is not pinned, so an attempt by an unknown signer is visible. Until the signature has verified, these fields are whatever the sender wrote. |
 | 2013 | warning | `hkdfguard wrap` refused a plaintext DEK because the policy's `require_signed_delivery` covers the service (`SIGNED_DELIVERY_REQUIRED`). The DEK was not read. |
-| 1016 | info | A DEK was re-wrapped under its service's current KEK (`hkdfguard_rewrap_dek`, or `hkdfguard rewrap`): `old_payload_sha256`, `payload_sha256`, `old_kek_fingerprint`, `kek_fingerprint`, `provider`, `dek_created_at` (unchanged), and `key_file` when the CLI re-wrapped one. |
+| 1016 | info; warning on a move | A DEK was re-wrapped under its service's current KEK (`hkdfguard_rewrap_dek`, or `hkdfguard rewrap`): `old_payload_sha256`, `payload_sha256`, `old_kek_fingerprint`, `kek_fingerprint`, `old_provider`, `provider`, `dek_created_at` (unchanged), and `key_file` when the CLI re-wrapped one. Logged as a warning when `old_provider` and `provider` differ: a payload moved between providers, which only `selection.allow_unwrap_from_lower_provider` allows. Check that each was meant to move. |
 | 2014 | warning | A DEK refused, or an open session ended, by a `[payloads]` age limit (docs/configuration.md "DEK age limits"): `result` (`PAYLOAD_EXPIRED` or `KEY_ROTATION_REQUIRED`), `dek_created_at`, `limit=max` or `limit=encrypt`, `future=true` for a payload dated ahead, and the key file or `payload_sha256`. Once per payload and limit per process. |
 
 Each record is `key=value` fields followed by a sentence:
@@ -1553,7 +1559,10 @@ held to the same standard as the PKCS#11 PIN and the TPM owner password.
 A file that is present but fails a check is reported as an **error**,
 never as "not provisioned": a misconfigured mount must not silently fall
 through to a weaker provider. `hkdfguard_kek_exists` surfaces it the same
-way.
+way. So is a name that is there but leads to nothing. A Secret volume
+being updated briefly looks like that, as `..data` moves to the new
+version, so the library opens the name again, up to three times, before
+reporting the error.
 
 Every common mechanism meets the mode requirement with one setting:
 
@@ -2250,7 +2259,8 @@ on) rather than its default.
   every call and dropped after it; there are no standing TPM or PKCS#11
   sessions, no memoized provider selection, and the policy file is re-read
   from disk each time. The only per-process state is a handful of facts
-  about the *hardware* (the TPM conformance verdict)
+  about the *hardware* (each TPM's conformance verdict, and whether it
+  refused AES-256 session encryption, both kept per TCTI)
   that cannot change underneath a
   running process, and the PKCS#11 module's library handle: `C_Initialize`
   and `C_Finalize` act on the whole process, and finalizing while another

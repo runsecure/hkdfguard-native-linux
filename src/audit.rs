@@ -336,20 +336,34 @@ pub(crate) fn dek_operation(op: Op, service: &str, payload: &[u8]) {
 /// `key_file` is the file the CLI's `rewrap` replaced, if it was one.
 pub(crate) fn dek_rewrapped(service: &str, old: &[u8], new: &[u8], key_file: Option<&Path>) {
     let old_fingerprint = Payload::from_bytes(old).map(|p| hex(&p.fingerprint)).unwrap_or_else(|_| "(unavailable)".to_string());
+    let (old_provider, _, _) = payload_fields(old);
     let (provider, fingerprint, created) = payload_fields(new);
+    // From another provider: under `allow_unwrap_from_lower_provider`, a
+    // payload made with only the lower provider's key is accepted, and
+    // re-wrapping it makes it genuine under the stronger KEK for good. A
+    // Warning, so each one is checked against the files meant to move.
+    let (severity, meaning) = if old_provider == provider {
+        (Severity::Info, "DEK re-wrapped under the service's current KEK: the same DEK, with the same creation time, in a new payload")
+    } else {
+        (
+            Severity::Warning,
+            "DEK re-wrapped from a payload under another provider to the service's current KEK: the same DEK, with the \
+             same creation time. Check that this payload was one meant to move",
+        )
+    };
     emit_labelled(
-        Severity::Info,
+        severity,
         DEK_REWRAPPED,
         &format!(
             "op={} result=OK service={} old_payload_sha256={} payload_sha256={} old_kek_fingerprint={old_fingerprint} \
-             kek_fingerprint={fingerprint} provider={provider}{created}",
+             kek_fingerprint={fingerprint} old_provider={old_provider} provider={provider}{created}",
             Op::RewrapDek.name(),
             quote(service.as_bytes()),
             hex(&Sha256::digest(old)),
             hex(&Sha256::digest(new)),
         ),
         key_file.map(|p| ("key_file", p)),
-        "DEK re-wrapped under the service's current KEK: the same DEK, with the same creation time, in a new payload",
+        meaning,
     );
 }
 

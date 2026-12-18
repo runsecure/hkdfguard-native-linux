@@ -73,11 +73,13 @@ fn a_rewrap_keeps_the_dek_and_its_age_and_changes_everything_else() {
         format!(" payload_sha256={}", sha_hex(&new)),
         format!("old_kek_fingerprint={}", hex(&o.fingerprint)),
         format!(" kek_fingerprint={}", hex(&n.fingerprint)),
-        "provider=EXTERNAL_SECRET".to_string(),
+        "old_provider=EXTERNAL_SECRET".to_string(),
+        " provider=EXTERNAL_SECRET".to_string(),
         format!("dek_created_at={CREATED}"),
     ] {
         assert!(r.contains(&field), "{field} missing: {r}");
     }
+    assert!(r.starts_with("<86>"), "the same provider: Info (F7): {r}");
     assert!(!r.contains("key_file="), "{r}");
     assert!(!r.contains("212121") && !r.contains(&hex(&[21; 32])), "never the DEK");
 }
@@ -236,7 +238,12 @@ fn a_rewrap_moves_a_dek_to_the_services_current_kek() {
     assert_eq!(unwrap_dek(&service, &new), Ok([25; 32]));
     assert_eq!(unwrap_dek(&service, &old), Err(status::KEK_FINGERPRINT_MISMATCH));
     let r = &events("aead.rewrap.moves", 1016)[0];
-    assert!(r.contains(&format!("old_kek_fingerprint={} ", hex(&o.fingerprint))) && r.contains("provider=EXTERNAL_SECRET"), "{r}");
+    assert!(r.contains(&format!("old_kek_fingerprint={} ", hex(&o.fingerprint))) && r.contains(" provider=EXTERNAL_SECRET"), "{r}");
+    // F7: where the DEK came from, and a Warning: a payload from a lower
+    // provider, accepted under the migration flag, is now under the
+    // stronger KEK for good.
+    assert!(r.contains("old_provider=EPHEMERAL"), "{r}");
+    assert!(r.starts_with("<84>"), "another provider: Warning: {r}");
 }
 
 #[test]

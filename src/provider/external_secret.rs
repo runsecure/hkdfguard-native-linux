@@ -274,15 +274,16 @@ fn read_key(mount: &Path, service: &str, pins: &Pins) -> Result<Option<crate::pr
     // nobody but root and this process's user could have written here.
     // That is what decides "nothing provisioned" -- a mount the service's
     // own user owns, with no file for this service, is exactly that.
-    let mut file = match open_secret_within_mount(mount, service, Owner::RootOrCurrentUser) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+    let mut file = match open_provisioned_secret(mount, service, Owner::RootOrCurrentUser) {
+        Ok(Some(f)) => f,
+        Ok(None) => return Ok(None),
         Err(e) => return Err(Error::Provider(rejected(e))),
     };
     // Then, for a file that is there, under the rule of who may have
     // provisioned it (see `secret_owner`).
     if secret_owner(pins)? == Owner::Root {
-        file = open_secret_within_mount(mount, service, Owner::Root).map_err(|e| {
+        let vanished = || std::io::Error::other("it was removed while it was being read");
+        file = open_provisioned_secret(mount, service, Owner::Root).and_then(|f| f.ok_or_else(vanished)).map_err(|e| {
             Error::Provider(format!(
                 "{}. Under the production security model an external secret, its mount and every directory above \
                  them must be owned by root, unless policy pins the service's key (external_secret.pinned_keys)",
@@ -299,6 +300,45 @@ fn read_key(mount: &Path, service: &str, pins: &Pins) -> Result<Option<crate::pr
     let parsed = parse_secret_key(bytes.as_slice());
     bytes.wipe(); // the raw bytes have served their only purpose -- clear them now, on success *and* failure, before propagating anything
     parsed.map(Some)
+}
+
+/// How many times [`open_provisioned_secret`] resolves and opens an entry
+/// that is there but names nothing.
+const SECRET_OPEN_ATTEMPTS: usize = 3;
+
+/// [`open_secret_within_mount`], with "nothing provisioned" (`Ok(None)`)
+/// decided by the entry `<mount>/<service>` alone: only when it is not
+/// there. An entry that is there but names nothing -- its link dangles,
+/// or the file it resolved to was gone by the open -- is resolved and
+/// checked again from the start, up to [`SECRET_OPEN_ATTEMPTS`] times in
+/// all: a Kubernetes Secret update swaps `..data` to a new `..<timestamp>`
+/// directory and then removes the old one, which a read can fall between.
+/// Still naming nothing after that is an error, never "not provisioned":
+/// a mount caught mid-update, or broken, must not hand the service to the
+/// next provider in the order.
+fn open_provisioned_secret(mount: &Path, service: &str, owner: Owner) -> std::io::Result<Option<File>> {
+    let entry = mount.join(service);
+    let mut last = None;
+    for _ in 0..SECRET_OPEN_ATTEMPTS {
+        match open_secret_within_mount(mount, service, owner) {
+            Ok(file) => return Ok(Some(file)),
+            // `resolve_trusted` has already checked the directory the
+            // missing name was looked up in, so whoever could create it
+            // there is trusted.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => match std::fs::symlink_metadata(&entry) {
+                Err(gone) if matches!(gone.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) => return Ok(None),
+                Err(other) => return Err(other),
+                Ok(_) => last = Some(e),
+            },
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::other(format!(
+        "{} is there, but what it names could not be found in {SECRET_OPEN_ATTEMPTS} attempts ({}): a dangling link, \
+         or a secret mount being updated",
+        entry.display(),
+        last.map(|e| e.to_string()).unwrap_or_default()
+    )))
 }
 
 /// What policy accepts as `service`'s key.
@@ -461,6 +501,8 @@ fn open_secret_within_mount(mount: &Path, service: &str, owner: Owner) -> std::i
         crate::secure_file::check_dir_chain(target_dir, owner)?;
     }
 
+    #[cfg(test)]
+    seam::between_resolution_and_open(&target_real);
     let file = open_checked(&target_real, &secret_file_requirements(owner)).map_err(|e| {
         if e.raw_os_error() == Some(libc::ELOOP) {
             IoError::new(ErrorKind::PermissionDenied, "changed to a symlink between resolution and open")
@@ -549,11 +591,75 @@ fn resolve_dir() -> Backend<PathBuf> {
         Ok(None) => {}
         Err(e) => return Backend::Refused(e.to_string()),
     }
-    CANDIDATE_MOUNTS
-        .iter()
-        .map(Path::new)
-        .find(|p| p.is_dir()) // first one that actually exists on this host
-        .map_or(Backend::Absent, |p| Backend::Ready(p.to_path_buf()))
+    conventional_mount(CANDIDATE_MOUNTS, &|p: &Path| std::fs::metadata(p))
+}
+
+// The first of `candidates` that is a directory on this host, `stat`
+// saying what each one is. One is passed over only when it isn't there
+// (`ENOENT`, `ENOTDIR`), or this process may not look (`EACCES`: said once,
+// as a warning). Any other error -- a dead FUSE or NFS mount (`ENOTCONN`,
+// `ESTALE`, `EIO`) -- is an outage, `Refused`: the mount may hold this
+// service's KEK, and a weaker provider must not stand in for it.
+fn conventional_mount(candidates: &[&str], stat: &dyn Fn(&Path) -> std::io::Result<std::fs::Metadata>) -> Backend<PathBuf> {
+    for candidate in candidates.iter().map(Path::new) {
+        match stat(candidate) {
+            Ok(meta) if meta.is_dir() => return Backend::Ready(candidate.to_path_buf()),
+            Ok(_) => {}
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) => {}
+            Err(e) if e.raw_os_error() == Some(libc::EACCES) => crate::provider::log_once(
+                log::Level::Warn,
+                format!(
+                    "hkdfguard: the secret mount {} can't be examined by this process ({e}); treating it as absent \
+                     (logged once per process)",
+                    candidate.display()
+                ),
+            ),
+            Err(e) => {
+                return Backend::Refused(format!(
+                    "the secret mount {} can't be examined ({e}); refusing rather than treating it as absent",
+                    candidate.display()
+                ))
+            }
+        }
+    }
+    Backend::Absent
+}
+
+/// A point where a test acts as a concurrent writer to the mount would.
+/// Per thread, so parallel tests don't see each other's.
+#[cfg(test)]
+mod seam {
+    use std::cell::RefCell;
+    use std::path::Path;
+
+    type Hook = Box<dyn FnMut(&Path)>;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Hook>> = RefCell::new(None);
+    }
+
+    /// Runs `hook` with the resolved target, between its resolution and its
+    /// open, on every read on this thread until [`clear`].
+    pub(super) fn set(hook: impl FnMut(&Path) + 'static) {
+        HOOK.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(super) fn clear() {
+        HOOK.with(|h| *h.borrow_mut() = None);
+    }
+
+    pub(super) fn between_resolution_and_open(target: &Path) {
+        let hook = HOOK.with(|h| h.borrow_mut().take());
+        if let Some(mut hook) = hook {
+            hook(target);
+            HOOK.with(|h| {
+                let mut slot = h.borrow_mut();
+                if slot.is_none() {
+                    *slot = Some(hook);
+                }
+            });
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1275,5 +1381,103 @@ mod tests {
             let handle = provider.load_kek("com.company.orders", true).unwrap();
             assert_eq!(handle.key_id(), b"external:com.company.orders");
         });
+    }
+
+    // A Kubernetes Secret volume as kubelet lays it out, holding `key`
+    // for `service` in `..<stamp>`.
+    fn secret_volume(dir: &Path, stamp: &str, service: &str, key: [u8; KEK_LEN]) -> PathBuf {
+        let versioned = dir.join(format!("..{stamp}"));
+        std::fs::create_dir(&versioned).unwrap();
+        std::fs::set_permissions(&versioned, std::fs::Permissions::from_mode(0o755)).unwrap();
+        provision(&versioned, service, key);
+        versioned
+    }
+
+    // F2: kubelet updates a Secret by writing a new `..<stamp>` directory,
+    // swapping `..data` to it, and removing the old one. A read that
+    // resolved through the old one meanwhile reads again, rather than
+    // calling the service unprovisioned.
+    #[test]
+    #[serial]
+    fn a_secret_updated_between_resolution_and_open_is_read_again() {
+        with_dir(|provider, dir| {
+            let (old, new) = (random_key(), random_key());
+            let first = secret_volume(dir, "2026_12_17_00_00_00.1", "com.company.orders", old);
+            std::os::unix::fs::symlink(&first, dir.join("..data")).unwrap();
+            std::os::unix::fs::symlink(Path::new("..data").join("com.company.orders"), dir.join("com.company.orders")).unwrap();
+            let mount = dir.to_path_buf();
+            let mut updated = false;
+            seam::set(move |_| {
+                if std::mem::replace(&mut updated, true) {
+                    return;
+                }
+                let second = secret_volume(&mount, "2026_12_17_00_01_00.2", "com.company.orders", new);
+                std::os::unix::fs::symlink(&second, mount.join("..data_tmp")).unwrap();
+                std::fs::rename(mount.join("..data_tmp"), mount.join("..data")).unwrap();
+                std::fs::remove_dir_all(&first).unwrap();
+            });
+            let loaded = provider.load_kek("com.company.orders", false).map(|h| loaded_fingerprint(&*h));
+            seam::clear();
+            assert_eq!(loaded.map_err(|e| e.to_string()), Ok(software_kek_fingerprint(&new)));
+        });
+    }
+
+    // F2: an entry for the service that names nothing is not "nothing
+    // provisioned": it is a mount mid-update, or broken, and the chain must
+    // not move on to a weaker provider.
+    #[test]
+    #[serial]
+    fn a_secret_entry_that_names_nothing_is_an_error_not_absent() {
+        with_dir(|provider, dir| {
+            std::os::unix::fs::symlink(Path::new("..data").join("com.company.orders"), dir.join("com.company.orders")).unwrap();
+            for result in [provider.kek_exists("com.company.orders").map(|_| ()), provider.load_kek("com.company.orders", false).map(|_| ())] {
+                match result {
+                    Err(Error::Provider(msg)) => assert!(msg.contains("com.company.orders"), "{msg}"),
+                    other => panic!("expected a provider error, got {:?}", other.map_err(|e| e.to_string())),
+                }
+            }
+            // No entry at all is still "not provisioned".
+            assert!(!provider.kek_exists("com.company.billing").unwrap());
+        });
+    }
+
+    // F2, through the chain: nothing is created on a later provider for a
+    // service whose secret entry names nothing.
+    #[test]
+    #[serial]
+    #[cfg(feature = "ephemeral")]
+    fn a_dangling_secret_creates_nothing_on_a_later_provider() {
+        use crate::policy::test_support::TestPolicy;
+        let _order = TestPolicy::write("preferred_order = [\"external-secret\", \"ephemeral\"]\n[selection]\nmode = \"prefer\"\n");
+        with_dir(|_, dir| {
+            let service = "com.company.dangling";
+            std::os::unix::fs::symlink(Path::new("..data").join(service), dir.join(service)).unwrap();
+            assert!(matches!(crate::provider::create_kek(service).map(|_| ()), Err(Error::Provider(_))));
+            let ephemeral = crate::provider::ephemeral::EphemeralProvider::new();
+            assert!(!ephemeral.kek_exists(service).unwrap(), "no key was made on Ephemeral");
+        });
+    }
+
+    // F2: a conventional mount is passed over only when it isn't there
+    // (or, D3, can't be looked at). Any other error -- a dead FUSE or NFS
+    // mount -- is an outage, not an absence.
+    #[test]
+    fn a_conventional_mount_that_cannot_be_examined_is_refused() {
+        let here = crate::secure_file::private_tempdir();
+        let real = here.path().to_str().unwrap().to_string();
+        let stat = |errno: i32| {
+            let real = real.clone();
+            move |p: &Path| if p == Path::new(&real) { std::fs::metadata(p) } else { Err(std::io::Error::from_raw_os_error(errno)) }
+        };
+        for errno in [libc::ENOENT, libc::ENOTDIR, libc::EACCES] {
+            assert!(matches!(conventional_mount(&["/x/first", &real], &stat(errno)), Backend::Ready(p) if p == Path::new(&real)), "errno {errno}: passed over");
+        }
+        for errno in [libc::EIO, libc::ENOTCONN, libc::ESTALE] {
+            match conventional_mount(&["/x/first", &real], &stat(errno)) {
+                Backend::Refused(msg) => assert!(msg.contains("/x/first"), "{msg}"),
+                _ => panic!("errno {errno}: expected Refused"),
+            }
+        }
+        assert!(matches!(conventional_mount(&["/x/first"], &stat(libc::ENOENT)), Backend::Absent));
     }
 }

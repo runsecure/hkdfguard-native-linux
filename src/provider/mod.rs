@@ -255,6 +255,16 @@ pub trait KekProvider: Send + Sync {
         Ok(())
     }
 
+    /// For a provider the chain passes over for `service` -- not present,
+    /// or holding no key -- anything this process can't see that might
+    /// have changed that: a TPM key directory it may not read. Written into
+    /// the fallback record (event 1006) beside the provider's name. Must
+    /// not create or persist anything.
+    fn passed_over_because(&self, service: &str) -> Option<String> {
+        let _ = service;
+        None
+    }
+
     /// Whether a persistent KEK already exists for `service`, without
     /// creating one. Must be side-effect-free.
     fn kek_exists(&self, service: &str) -> Result<bool>;
@@ -340,6 +350,10 @@ fn compiled_provider_types() -> Vec<ProviderType> {
 fn construct_provider(provider_type: ProviderType) -> Option<Arc<dyn KekProvider>> {
     #[cfg(test)]
     PROVIDERS_CONSTRUCTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    if let Some(provider) = construct_seam::constructed(provider_type) {
+        return provider;
+    }
     match provider_type {
         #[cfg(feature = "tpm2")]
         ProviderType::Tpm2 => Some(Arc::new(tpm2::Tpm2Provider::new())),
@@ -351,6 +365,36 @@ fn construct_provider(provider_type: ProviderType) -> Option<Arc<dyn KekProvider
         ProviderType::Ephemeral => Some(Arc::new(ephemeral::EphemeralProvider::new())),
         #[allow(unreachable_patterns)] // only reachable for a type whose feature is compiled out
         _ => None,
+    }
+}
+
+/// Test-only: what [`construct_provider`] returns for a type, in place of a
+/// real provider -- a TPM provider in a chosen state, without the host's
+/// TPM. Per thread.
+#[cfg(test)]
+pub(crate) mod construct_seam {
+    use super::{KekProvider, ProviderType};
+    use std::cell::RefCell;
+    use std::sync::Arc;
+
+    type Override = Box<dyn Fn(ProviderType) -> Option<Option<Arc<dyn KekProvider>>>>;
+
+    thread_local! {
+        static OVERRIDE: RefCell<Option<Override>> = RefCell::new(None);
+    }
+
+    /// `f(type)`: `Some(result)` to construct `result` instead, `None` to
+    /// construct the real provider. Until [`clear`].
+    pub(crate) fn set(f: impl Fn(ProviderType) -> Option<Option<Arc<dyn KekProvider>>> + 'static) {
+        OVERRIDE.with(|o| *o.borrow_mut() = Some(Box::new(f)));
+    }
+
+    pub(crate) fn clear() {
+        OVERRIDE.with(|o| *o.borrow_mut() = None);
+    }
+
+    pub(super) fn constructed(provider_type: ProviderType) -> Option<Option<Arc<dyn KekProvider>>> {
+        OVERRIDE.with(|o| o.borrow().as_ref().and_then(|f| f(provider_type)))
     }
 }
 
@@ -416,13 +460,23 @@ fn warn_once(message: String) {
 /// C ABI's own per-call failure line still carries the reason each time,
 /// so logging it once more here adds nothing after the first.
 pub(crate) fn log_once(level: log::Level, message: String) {
-    let mut warned = WARNED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if !warned.contains(&message) {
-        log::log!(level, "{message}");
-        if warned.len() >= crate::audit::ONCE_LIST_LIMIT {
-            warned.clear(); // bounded: see `ONCE_LIST_LIMIT`
+    // Recorded, and the list let go, before the host's logger runs: a
+    // logger that logs again from inside its own `log` would otherwise
+    // wait for this lock forever.
+    let first = {
+        let mut warned = WARNED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if warned.contains(&message) {
+            false
+        } else {
+            if warned.len() >= crate::audit::ONCE_LIST_LIMIT {
+                warned.clear(); // bounded: see `ONCE_LIST_LIMIT`
+            }
+            warned.push(message.clone());
+            true
         }
-        warned.push(message);
+    };
+    if first {
+        log::log!(level, "{message}");
     }
 }
 
@@ -430,6 +484,7 @@ pub(crate) fn log_once(level: log::Level, message: String) {
 /// Gated like its one caller.
 #[cfg(all(test, feature = "external-secret", feature = "ephemeral"))]
 fn reset_warn_once() {
+    LOWER_PAYLOAD_WARNED.store(false, std::sync::atomic::Ordering::Relaxed);
     WARNED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
 }
 
@@ -539,7 +594,8 @@ fn walk_chain(
             // Gone, but this service's key lives there: stop, don't skip.
             provider.claims_while_absent(service).map_err(|e| attribute(provider_type, e))?;
             log::debug!("hkdfguard: provider {} not present, trying next", provider_type.as_str());
-            passed_over.push(format!("{}: not present", provider_type.as_str()));
+            let because = provider.passed_over_because(service).map(|why| format!(" ({why})")).unwrap_or_default();
+            passed_over.push(format!("{}: not present{because}", provider_type.as_str()));
             continue;
         }
 
@@ -573,7 +629,8 @@ fn walk_chain(
                     "hkdfguard: provider {} has no key for this service ({msg}), trying next",
                     provider_type.as_str()
                 );
-                passed_over.push(format!("{}: {msg}", provider_type.as_str()));
+                let because = provider.passed_over_because(service).map(|why| format!(" ({why})")).unwrap_or_default();
+                passed_over.push(format!("{}: {msg}{because}", provider_type.as_str()));
             }
             Err(e) => return Err(attribute(provider_type, e)),
         }
@@ -786,8 +843,13 @@ pub fn get_by_type(provider_type: ProviderType) -> Result<Arc<dyn KekProvider>> 
 /// to live there -- fails the unwrap with its own error, as it would fail
 /// a wrap ([`walk_chain`]).
 pub fn for_unwrap(service: &str, provider_type: ProviderType) -> Result<Arc<dyn KekProvider>> {
-    let provider = get_by_type(provider_type)?;
+    // Every refusal policy alone decides comes before the payload's own
+    // provider is constructed: a payload refused anyway opens no TPM and
+    // logs in to no token.
     let allowed = allowed_types()?;
+    if !allowed.contains(&provider_type) {
+        return Err(Error::NoProviderAvailable); // not compiled into this build, or excluded by the current policy
+    }
     if let Some(home) = bound_elsewhere(service, provider_type, &allowed)? {
         log::error!(
             "hkdfguard: refusing a payload wrapped under {}: policy pins this service's key in {}, so no wrap for it \
@@ -800,8 +862,14 @@ pub fn for_unwrap(service: &str, provider_type: ProviderType) -> Result<Arc<dyn 
         );
         return Err(Error::KekFingerprintMismatch);
     }
-    if crate::policy::allow_unwrap_from_lower_provider() {
-        return Ok(provider);
+    // With the migration flag on, a payload from below is let through; the
+    // providers above are still asked, until one is found holding the
+    // service's key, so the first such payload can be said once (F7). An
+    // answer they can't give is ignored then: the flag lets the payload
+    // through whatever it would have been.
+    let migrating = crate::policy::allow_unwrap_from_lower_provider();
+    if migrating && LOWER_PAYLOAD_WARNED.load(std::sync::atomic::Ordering::Relaxed) {
+        return get_by_type(provider_type);
     }
     for earlier in allowed.iter().copied().take_while(|t| *t != provider_type) {
         if bound_elsewhere(service, earlier, &allowed)?.is_some() {
@@ -815,6 +883,21 @@ pub fn for_unwrap(service: &str, provider_type: ProviderType) -> Result<Arc<dyn 
         } else {
             stronger.claims_while_absent(service).map(|()| false)
         };
+        if migrating {
+            if matches!(holds_key, Ok(true)) && !LOWER_PAYLOAD_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                log::warn!(
+                    "hkdfguard: selection.allow_unwrap_from_lower_provider let through a payload wrapped under {}, for \
+                     a service whose KEK is now in {}. The setting is a migration aid: re-wrap what is left under \
+                     {}, check each re-wrap's event 1016 against the key files meant to move, then turn the setting \
+                     off (logged once per process)",
+                    provider_type.as_str(),
+                    earlier.as_str(),
+                    provider_type.as_str()
+                );
+                break;
+            }
+            continue;
+        }
         if holds_key.map_err(|e| attribute(earlier, e))? {
             log::error!(
                 "hkdfguard: refusing a payload wrapped under {}: {} is earlier in the policy order and holds a KEK \
@@ -830,8 +913,12 @@ pub fn for_unwrap(service: &str, provider_type: ProviderType) -> Result<Arc<dyn 
             return Err(Error::KekFingerprintMismatch);
         }
     }
-    Ok(provider)
+    get_by_type(provider_type)
 }
+
+/// Whether the migration flag's warning has been logged in this process
+/// (see [`for_unwrap`]).
+static LOWER_PAYLOAD_WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(test)]
 mod tests {
@@ -1356,6 +1443,11 @@ mod tests {
         fn log(&self, record: &log::Record) {
             if self.enabled(record.metadata()) {
                 self.0.lock().unwrap().push(format!("{}", record.args()));
+                // A host logger that logs again from inside its own `log`
+                // (an error reporter, a bridge into another framework).
+                if LOG_AGAIN.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    super::warn_once("hkdfguard: n7 logged from inside the logger".to_string());
+                }
             }
         }
         fn flush(&self) {}
@@ -1363,6 +1455,11 @@ mod tests {
 
     #[cfg(feature = "external-secret")]
     static CAPTURED: CapturingLogger = CapturingLogger(std::sync::Mutex::new(Vec::new()));
+
+    // Set: the next line the capturing logger takes, it logs another
+    // through `warn_once` before returning.
+    #[cfg(feature = "external-secret")]
+    static LOG_AGAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
     // Runs `f` and returns every warn/error line it logged that contains
     // `marker`. `#[serial]` callers keep other tests' lines out.
@@ -1601,5 +1698,76 @@ mod tests {
         let err = expect_err(create_kek("com.company.orders"));
         assert!(matches!(err, Error::Policy(_)), "a malformed policy must fail closed, not fall back to the default chain");
 
+    }
+
+    // N7: `warn_once` doesn't hold its list while the host's logger runs:
+    // a logger that logs again from inside `log` must not deadlock it.
+    #[test]
+    #[serial]
+    #[cfg(feature = "external-secret")]
+    fn warn_once_survives_a_logger_that_logs_again() {
+        let lines = logged_lines_containing("hkdfguard: n7", || {
+            LOG_AGAIN.store(true, std::sync::atomic::Ordering::SeqCst);
+            let (done, finished) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                warn_once("hkdfguard: n7 outer line".to_string());
+                let _ = done.send(());
+            });
+            assert!(
+                finished.recv_timeout(std::time::Duration::from_secs(10)).is_ok(),
+                "warn_once deadlocked (or panicked) when the logger logged again"
+            );
+        });
+        assert_eq!(lines.len(), 2, "{lines:?}");
+    }
+
+    // N4: a payload whose provider policy refuses (pinned away from it)
+    // is refused before that provider is constructed: no TPM opened, no
+    // token logged in to, for a payload that is refused anyway.
+    #[test]
+    #[serial]
+    #[cfg(all(feature = "external-secret", feature = "ephemeral"))]
+    fn a_refused_payload_constructs_no_provider() {
+        use std::sync::atomic::Ordering;
+        const ORDER: &str = "preferred_order = [\"ephemeral\", \"external-secret\"]\n[selection]\nmode = \"prefer\"\n";
+        let service = "com.company.pinnedaway";
+        let fingerprint = "ab".repeat(32);
+        let _pinned = write_policy(&format!("{ORDER}[external_secret.pinned_keys]\n\"{service}\" = \"{fingerprint}\"\n"));
+        let before = PROVIDERS_CONSTRUCTED.load(Ordering::SeqCst);
+        assert!(matches!(for_unwrap(service, ProviderType::Ephemeral).map(|_| ()), Err(Error::KekFingerprintMismatch)));
+        assert_eq!(PROVIDERS_CONSTRUCTED.load(Ordering::SeqCst), before, "a provider was constructed for a refused payload");
+    }
+
+    // F7: while `allow_unwrap_from_lower_provider` is on, the first payload
+    // from below the service's provider that is unwrapped says, once per
+    // process, that the flag is a migration aid to turn off.
+    #[test]
+    #[serial]
+    #[cfg(all(feature = "external-secret", feature = "ephemeral"))]
+    fn the_migration_flag_warns_once_when_it_lets_a_lower_payload_through() {
+        use crate::policy::test_support::TestPolicy;
+        const ORDER: &str = "preferred_order = [\"external-secret\", \"ephemeral\"]\n[selection]\nmode = \"prefer\"\n";
+        let _policy = TestPolicy::write(ORDER);
+        let mount = crate::secure_file::private_tempdir();
+        let _secret_mount = crate::policy::test_support::secret_mount(mount.path());
+        let service = "com.company.migrating";
+        let dek = [9u8; crate::crypto::DEK_LEN];
+        create_kek(service).unwrap();
+        let below = crate::crypto::wrap(service, &dek).unwrap();
+        let secret = mount.path().join(service);
+        std::fs::write(&secret, random_kek_for_tests()).unwrap();
+        std::fs::set_permissions(&secret, <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o600)).unwrap();
+        reset_warn_once();
+        let lines = logged_lines_containing("allow_unwrap_from_lower_provider", || {
+            let _allowed = TestPolicy::write(&format!("{ORDER}allow_unwrap_from_lower_provider = true\n"));
+            // A payload under the service's own provider says nothing.
+            let current = crate::crypto::wrap(service, &dek).unwrap();
+            assert_eq!(*crate::crypto::unwrap(service, &current).unwrap(), dek);
+            for _ in 0..2 {
+                assert_eq!(*crate::crypto::unwrap(service, &below).unwrap(), dek);
+            }
+        });
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("migration") && lines[0].contains("turn"), "{}", lines[0]);
     }
 }
