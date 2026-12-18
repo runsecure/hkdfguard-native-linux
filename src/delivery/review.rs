@@ -207,7 +207,7 @@ fn r1_a_whole_delivery_leaves_nothing_in_dead_stack_frames() {
         let file = super::files::DeliveryKeyFile {
             created_at: 1,
             ek: Box::new(s.ek.clone().try_into().unwrap()),
-            wrapped_seed: crypto::wrap_delivery_seed(service, &seed).unwrap(),
+            wrapped_seed: crypto::wrap_delivery_seed(service, &mut (*seed).clone(), &mut [[0; 32]; 2]).unwrap(),
         };
         let path = dir.path().join(format!("{service}.dk"));
         std::fs::write(&path, file.to_bytes()).unwrap();
@@ -332,7 +332,7 @@ fn vector_host() -> Host {
     let file = super::files::DeliveryKeyFile {
         created_at: 1,
         ek: Box::new(seal::delivery_ek_from_seed(&seed)),
-        wrapped_seed: crypto::wrap_delivery_seed(SERVICE, &seed).unwrap(),
+        wrapped_seed: crypto::wrap_delivery_seed(SERVICE, &mut seed.clone(), &mut [[0; 32]; 2]).unwrap(),
     };
     let path = dir.path().join(format!("{SERVICE}.dk"));
     std::fs::write(&path, file.to_bytes()).unwrap();
@@ -407,31 +407,38 @@ fn r3_a_planted_replay_state_is_recognised_not_obeyed() {
     wrap_from_envelope(SERVICE, &envelope(3, now - 10, now + 600)).unwrap().1.commit().unwrap();
 }
 
-/// R4 (fixed). A pinned signer whose clock ran ahead, within the allowed
-/// skew, shut out every correctly-timed envelope for that long: its
-/// envelope moved the service's latest `created_at` into the future. The
-/// floor is now raised only to the earlier of an envelope's `created_at`
-/// and the time it was accepted, and an envelope dated past the floor is
-/// remembered by ID, so it is still never accepted twice.
+/// R4, as revised by F8 of the second December 2026 review (D5). A
+/// pinned signer whose clock ran ahead, within the allowed skew, used to
+/// raise the floor into the future. The floor is now raised only to the
+/// earlier of an envelope's `created_at` and the time it was accepted, and
+/// an envelope dated past the floor is remembered by ID, so it is never
+/// accepted twice. R4's fix also let an envelope older than the fast one,
+/// never delivered, through afterwards, replacing the newer DEK with an
+/// older one. So an envelope created before one already accepted is
+/// refused too. Correctly timed envelopes are then shut out until the
+/// host's clock reaches the fast one's time: at most the skew, and over by
+/// itself.
 #[test]
 #[serial]
-fn r4_an_envelope_from_a_fast_clock_no_longer_shuts_out_correct_ones() {
+fn r4_an_envelope_from_a_fast_clock_shuts_out_older_ones_only_until_its_time() {
     let host = vector_host();
     let now = vectors()["host"]["now"].as_i64() as u64;
     let _now = test_seams::set_now(now);
     let fast = envelope(1, now + 300, now + 900);
     wrap_from_envelope(SERVICE, &fast).unwrap().1.commit().unwrap();
-    // Sealed now, by a correct clock: accepted.
-    wrap_from_envelope(SERVICE, &envelope(2, now, now + 600)).unwrap().1.commit().unwrap();
-    let state = ReplayState::from_bytes(&std::fs::read(host.dir.path().join(format!("state/{SERVICE}.state"))).unwrap()).unwrap();
-    assert_eq!(state, ReplayState { floor: now, entries: vec![(now + 300, [1; 16]), (now, [2; 16])] });
-    // The fast envelope is never accepted twice: now, when its own time
-    // comes, or after the floor has passed it.
+    let state_path = host.dir.path().join(format!("state/{SERVICE}.state"));
+    let state = ReplayState::from_bytes(&std::fs::read(&state_path).unwrap()).unwrap();
+    assert_eq!(state, ReplayState { floor: now, entries: vec![(now + 300, [1; 16])] }, "the floor stops at the clock");
+    // Sealed now, by a correct clock: refused, as older than the fast one.
+    let refused = wrap_from_envelope(SERVICE, &envelope(2, now, now + 600)).expect_err("older than one accepted");
+    assert_eq!(refused.status, status::ENVELOPE_REPLAYED);
+    assert!(refused.message.contains(&format!("once this host's clock reaches {}", now + 300)), "{}", refused.message);
+    // The fast envelope is never accepted twice: now, or when its own time comes.
     assert_eq!(wrap_from_envelope(SERVICE, &fast).expect_err("replay").status, status::ENVELOPE_REPLAYED);
-    {
-        let _later = test_seams::set_now(now + 300);
-        assert_eq!(wrap_from_envelope(SERVICE, &fast).expect_err("replay").status, status::ENVELOPE_REPLAYED);
-    }
+    let _at = test_seams::set_now(now + 300);
+    assert_eq!(wrap_from_envelope(SERVICE, &fast).expect_err("replay").status, status::ENVELOPE_REPLAYED);
+    // Once the clock reaches its time, correctly timed envelopes are accepted again.
+    wrap_from_envelope(SERVICE, &envelope(3, now + 300, now + 900)).unwrap().1.commit().unwrap();
     let _later = test_seams::set_now(now + 500);
     wrap_from_envelope(SERVICE, &envelope(4, now + 450, now + 950)).unwrap().1.commit().unwrap();
     assert_eq!(wrap_from_envelope(SERVICE, &fast).expect_err("replay").status, status::ENVELOPE_REPLAYED);

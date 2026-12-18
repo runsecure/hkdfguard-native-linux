@@ -419,19 +419,25 @@ fn advise(base: *mut u8, len: usize, secretmem: bool) -> Result<(), MapError> {
 pub(crate) mod test_seams {
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    static MLOCK_FAILS: AtomicBool = AtomicBool::new(false);
+    std::thread_local! {
+        /// Per thread: every lock the tests make fail is taken on the
+        /// calling thread, and a process-wide switch reached tests running
+        /// in parallel (their protected stacks, say) and failed them.
+        static MLOCK_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
     static SECRETMEM_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
 
     pub(crate) fn mlock_fails() -> bool {
-        MLOCK_FAILS.load(Ordering::SeqCst)
+        MLOCK_FAILS.with(std::cell::Cell::get)
     }
 
     pub(crate) fn secretmem_unavailable() -> bool {
         SECRETMEM_UNAVAILABLE.load(Ordering::SeqCst)
     }
 
+    /// Makes every `mlock` on this thread fail (or not) from now on.
     pub(crate) fn set_mlock_fails(on: bool) {
-        MLOCK_FAILS.store(on, Ordering::SeqCst);
+        MLOCK_FAILS.with(|f| f.set(on));
     }
 
     pub(crate) fn set_secretmem_unavailable(on: bool) {

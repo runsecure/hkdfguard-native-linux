@@ -471,6 +471,22 @@ The same fixes removed by-value returns of key material (`crypto::unwrap`
 and its relatives are now test-only); that code has no `unsafe` in it, and
 its check is the stack scan in `tests/security_review_2026_12.rs`.
 
+### The audit trail's stream socket (December 2026 review, F10)
+
+`send_stream` (`src/audit.rs`) sends a record over a new connection when
+`/dev/log` is a stream socket, which `std` can't do without blocking.
+
+| Invariant | Why it holds |
+|---|---|
+| **A zeroed `sockaddr_un` is a valid value**, and the path copied into `sun_path` leaves its terminating NUL. | The struct is integers and a byte array. Paths that are empty, hold a NUL, or don't fit with a terminator are refused before the copy. |
+| **The descriptor from `socket(2)` is owned once.** | It is wrapped in an `OwnedFd` at once, after the error check, and closed when that drops, on every path. |
+| **`connect(2)` reads only the address it is given.** | A live local, with its own size as the length. |
+| **`send(2)` reads only the record.** | A live `Vec` and its length. `MSG_NOSIGNAL`: a peer that has gone raises no `SIGPIPE` in the host. |
+
+The socket is `SOCK_NONBLOCK | SOCK_CLOEXEC`, so the call never waits,
+and a forked or exec'd child inherits nothing. The tests (`audit::tests`)
+call `listen(2)` again on a listener they own, to shrink its backlog.
+
 ### Calls with no preconditions
 
 `geteuid`, `getuid`, `getegid`, `getpid` and `sysconf` take no pointers

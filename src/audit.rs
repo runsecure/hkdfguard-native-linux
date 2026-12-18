@@ -8,7 +8,8 @@
 //! severities, and the same content, so one set of alerts reads both.
 //!
 //! - **Where.** Facility `authpriv`, tag `hkdfguard`, sent as a datagram to
-//!   `/dev/log` -- journald on systemd hosts, rsyslog/syslog-ng elsewhere
+//!   `/dev/log` (or over a stream connection, where it is a stream socket) --
+//!   journald on systemd hosts, rsyslog/syslog-ng elsewhere
 //!   (`/var/log/secure` or `/var/log/auth.log`). The socket is written
 //!   directly, not through `openlog(3)`/`syslog(3)`: those set process-wide
 //!   state (the tag, the facility) that belongs to the host.
@@ -1193,13 +1194,96 @@ fn deliver(socket: &Path, severity: Severity, line: &str) {
     }
 }
 
-// Whether the record was handed to the socket.
+/// Set once the log socket has taken a record over a stream connection and
+/// refused a datagram, so later records try a stream first. A socket of
+/// the other type at the path is found again by the fallback either way.
+static LOG_SOCKET_IS_STREAM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+// Whether the record was handed to the socket. `/dev/log` is a datagram
+// socket under journald and most syslog daemons, and a stream socket under
+// some configurations (rsyslog's and syslog-ng's `unix-stream`, some
+// container log relays), which refuse a datagram with EPROTOTYPE.
 fn send_to(socket: &Path, record: &str) -> bool {
-    let Ok(sock) = UnixDatagram::unbound() else { return false };
-    if sock.set_nonblocking(true).is_err() {
-        return false; // never risk blocking the call being audited
+    use std::sync::atomic::Ordering;
+    if LOG_SOCKET_IS_STREAM.load(Ordering::Relaxed) {
+        match send_stream(socket, record) {
+            Ok(()) => return true,
+            Err(e) if e.raw_os_error() == Some(libc::EPROTOTYPE) => {}
+            Err(_) => return false,
+        }
+        LOG_SOCKET_IS_STREAM.store(false, Ordering::Relaxed);
     }
-    sock.send_to(record.as_bytes(), socket).is_ok()
+    match send_datagram(socket, record) {
+        Ok(()) => true,
+        Err(e) if e.raw_os_error() == Some(libc::EPROTOTYPE) => {
+            let sent = send_stream(socket, record).is_ok();
+            if sent {
+                LOG_SOCKET_IS_STREAM.store(true, Ordering::Relaxed);
+            }
+            sent
+        }
+        Err(_) => false,
+    }
+}
+
+fn send_datagram(socket: &Path, record: &str) -> std::io::Result<()> {
+    let sock = UnixDatagram::unbound()?;
+    sock.set_nonblocking(true)?; // never risk blocking the call being audited
+    sock.send_to(record.as_bytes(), socket).map(drop)
+}
+
+// One record over a new stream connection: a non-blocking connect, one
+// send of the record and a NUL (the record separator syslog daemons take
+// on a stream), then close. Nothing is kept between records, so nothing is
+// inherited across fork. A connect or send that would block -- a full
+// backlog, a full buffer -- fails, and the record counts as dropped; a
+// short send does too. MSG_NOSIGNAL: a peer that went away must not raise
+// SIGPIPE in a host that never asked for it.
+fn send_stream(socket: &Path, record: &str) -> std::io::Result<()> {
+    use std::io::Error;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    let path = socket.as_os_str().as_bytes();
+    // SAFETY: sockaddr_un is plain old data; all zeroes is a valid value.
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if path.is_empty() || path.len() >= addr.sun_path.len() || path.contains(&0) {
+        return Err(Error::from_raw_os_error(libc::ENAMETOOLONG));
+    }
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (dst, src) in addr.sun_path.iter_mut().zip(path) {
+        *dst = *src as libc::c_char;
+    }
+    // SAFETY: plain syscall; the result is checked before use.
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return Err(Error::last_os_error());
+    }
+    // SAFETY: `fd` was just returned by socket(2) and is owned by nothing
+    // else; the OwnedFd closes it on every path.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    // SAFETY: `addr` is a valid, initialized sockaddr_un and the length
+    // passed is its size; connect(2) only reads it.
+    let rc = unsafe {
+        libc::connect(
+            fd.as_raw_fd(),
+            (&raw const addr).cast::<libc::sockaddr>(),
+            std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        return Err(Error::last_os_error()); // EAGAIN: the backlog is full
+    }
+    let mut message = Vec::with_capacity(record.len() + 1);
+    message.extend_from_slice(record.as_bytes());
+    message.push(0);
+    // SAFETY: `message` is valid for reads of its length for the call.
+    let sent = unsafe { libc::send(fd.as_raw_fd(), message.as_ptr().cast(), message.len(), libc::MSG_NOSIGNAL) };
+    if sent < 0 {
+        return Err(Error::last_os_error());
+    }
+    if sent as usize != message.len() {
+        return Err(Error::from_raw_os_error(libc::EAGAIN)); // part of a record: as good as dropped
+    }
+    Ok(())
 }
 
 // Unit tests never write to the host's real syslog: records are captured
@@ -1538,6 +1622,60 @@ mod tests {
         assert_eq!(&buf[..n], record.as_bytes());
         // No receiver at all: nothing, at once -- and it says so.
         assert!(!send_to(&dir.path().join("absent.sock"), &record));
+    }
+
+    // F10 of the December 2026 review: a log socket that is a stream
+    // socket (rsyslog's or syslog-ng's `unix-stream`, some containers'
+    // log relays) refuses a datagram with EPROTOTYPE, and every record was
+    // lost.
+    #[test]
+    #[cfg_attr(miri, ignore = "opens a Unix stream socket, which Miri can't")]
+    #[serial_test::serial(audit_socket_type)]
+    fn send_to_reaches_a_stream_socket_one_nul_terminated_record_per_connection() {
+        use std::io::Read;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        for text in ["first", "second"] {
+            let record = frame(Severity::Info, &format!("event=1002 msg=\"{text}\""));
+            assert!(send_to(&path, &record), "{text}: sent");
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut got = Vec::new();
+            conn.read_to_end(&mut got).unwrap();
+            assert_eq!(got, [record.as_bytes(), b"\0"].concat(), "{text}: one record, NUL-terminated, then closed");
+        }
+        // A datagram socket at the path again: found again.
+        std::fs::remove_file(&path).unwrap();
+        let receiver = UnixDatagram::bind(&path).unwrap();
+        let record = frame(Severity::Info, "event=1002 msg=\"third\"");
+        assert!(send_to(&path, &record));
+        let mut buf = [0u8; 1024];
+        let n = receiver.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n], record.as_bytes());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "opens a Unix stream socket, which Miri can't")]
+    #[serial_test::serial(audit_socket_type)]
+    fn a_stream_socket_with_a_full_backlog_drops_the_record_at_once() {
+        use std::os::fd::AsRawFd;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        // SAFETY: a listening socket the test owns; listen(2) again only
+        // changes its backlog, here to the smallest the kernel allows.
+        assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+        // Fill it with connections nobody accepts: a stream send that
+        // connects succeeds until the backlog is full.
+        let record = frame(Severity::Info, "event=1002 msg=\"x\"");
+        let mut queued = 0;
+        while send_stream(&path, &record).is_ok() {
+            queued += 1;
+            assert!(queued < 1000, "the backlog never filled");
+        }
+        let started = std::time::Instant::now();
+        assert!(!send_to(&path, &record), "dropped");
+        assert!(started.elapsed() < std::time::Duration::from_millis(100), "at once: {:?}", started.elapsed());
     }
 
     #[test]

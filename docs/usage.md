@@ -572,10 +572,16 @@ wrote, or is not the key given to `seal-dek` as `--signer-public-key`.
   then be delivered again, one hour at most by default. Someone who is
   neither root nor a deployer cannot change the file.
 - **Deliver a service's envelopes in the order they were sealed.** An
-  envelope older than the last one accepted is refused
-  (`ENVELOPE_REPLAYED`). Those sealed in the same second may arrive in any
-  order. The state is per service, not per key file: a service with several
-  key files shares one sequence.
+  envelope older than the newest one accepted is refused
+  (`ENVELOPE_REPLAYED`): delivering it would replace a newer DEK with an
+  older one. Those sealed in the same second may arrive in any order. The
+  state is per service, not per key file: a service with several key files
+  shares one sequence.
+- **Keep the sealing machine's clock right.** An envelope dated ahead of
+  the host's clock (by up to `clock_skew_seconds`) is accepted. Until the
+  host's clock reaches that envelope's time, every envelope sealed by a
+  correct clock is older than it, and is refused. The refusal names the
+  time at which deliveries resume.
 - **Use a signer key for delivery envelopes and nothing else**, and never
   pin a key that has any other use. An envelope's signature is told apart
   from any other by a label at the front of the signed bytes, which protects

@@ -436,6 +436,14 @@ until the floor passes it.
 B is accepted; a correctly dated envelope is refused until the host clock passes B's
 time and accepted after. Extend the delivery vectors if they cover replay state.
 
+**Reproduction result (2026-12-17).** Both unit tests failed on the old code. After B
+(dated 300 seconds ahead), an envelope dated 1,200 was accepted above the floor of
+1,000. The new refusal is its own reason, `Replay::BeforeANewerOne`, still
+`ENVELOPE_REPLAYED`. Its message names the time at which deliveries resume. The earlier
+review's R4 regression test (`delivery::review`) asserted the behaviour D5 reverses: a
+correctly dated envelope accepted after a fast one. It now asserts the bounded lockout,
+and keeps R4's other checks. The delivery vectors do not cover replay state.
+
 ### F10. Audit records are lost on a stream-type log socket
 
 **Where:** `src/audit.rs:1152-1159` (`send_to`).
@@ -452,6 +460,11 @@ time and accepted after. Extend the delivery vectors if they cover replay state.
 
 **Tests.** `send_to` against a stream listener the test binds: the record arrives, NUL
 terminated. Against a listener whose backlog is full: returns `false` at once.
+
+**Reproduction result (2026-12-17).** The stream test failed on the old code: `send_to`
+returned `false`. The full-backlog test passes either way, and guards the fix. The
+connection uses `libc` directly, because `std` has no non-blocking connect. Its `unsafe`
+blocks are listed in `docs/unsafe-audit.md`.
 
 ### F11. A fork during a secretmem mapping leaves stale state in the child
 
@@ -618,6 +631,17 @@ Group B results (2026-12-17):
 - N6 could not be made to fail without a TPM that refuses AES-256. It was confirmed by
   reading the code (one process-wide flag). The fix has a unit test showing that one
   TPM's refusal does not apply to another.
+
+Group D results (2026-12-17):
+
+- N2 failed first: with `mlock` failing and the default policy, the operation ran on an
+  unlocked stack. With no policy file, the lock is required, as the default is. That
+  covers the pipeline commands on a machine with no policy. The test seam that makes
+  `mlock` fail was process-wide, and it failed the wiped-stack tests running in parallel
+  (one hung). It is now per thread: every lock it governs is taken on the calling thread.
+- N3 failed first: the probe found the new seed sealed at a stack address outside the
+  delivery mapping. `wrap_delivery_seed` now seals in place in the mapping, as
+  `rewrap_seal` does.
 
 ---
 

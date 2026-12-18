@@ -545,10 +545,14 @@ call that hands one of them a seed, a shared secret, `K`, a DEK or a
 signing key -- on the host and in `seal-dek` and `signer-key create` alike
 -- runs on a stack of the library's own: a second mapping made for the
 call, excluded from core dumps, wiped on fork, between guard pages, locked
-when `RLIMIT_MEMLOCK` allows (always, where the whole process is locked),
-and wiped and unmapped as soon as the call returns. The caller's stack
-never holds them. If that stack can't be made the call fails with
-`MEMORY_PROTECTION_FAILED`.
+into RAM, and wiped and unmapped as soon as the call returns. The caller's
+stack never holds them. If that stack can't be made the call fails with
+`MEMORY_PROTECTION_FAILED`. It is 2 MiB, so it needs that much of
+`RLIMIT_MEMLOCK`. If it can't be locked, the call fails the same way,
+unless the policy sets `[session] require_locked_memory = false`. In that
+case the stack is used unlocked, with a warning logged once per process,
+and is still wiped when the call returns. With no policy file (`seal-dek`
+and `signer-key create` on a machine that has none), the lock is required.
 
 These are the copies made outside the first mapping:
 
@@ -692,7 +696,10 @@ release build.
 
 The library writes one syslog record per security-relevant event, whatever
 the host does about logging. The records use facility `authpriv` and tag
-`hkdfguard`, sent straight to `/dev/log`. On systemd hosts they land in the
+`hkdfguard`, sent straight to `/dev/log`: as a datagram, or, where
+`/dev/log` is a stream socket (rsyslog's or syslog-ng's `unix-stream`, some
+container log relays), over a new connection per record, NUL-terminated.
+On systemd hosts they land in the
 journal (`journalctl -t hkdfguard`); elsewhere in `/var/log/secure` or
 `/var/log/auth.log`. These are the Windows build's Event Log events, with the
 same IDs, meanings and severities (1004, 1006 and 1007 aside), so one set of alerts covers both:
@@ -776,7 +783,8 @@ encrypt and decrypt carry `op=hkdfguard_encrypt` or `op=hkdfguard_decrypt`,
 and the background refresher's `op=session_refresh`; `algorithm` is
 `aesgcm256` or `chachapoly`. Delivery is
 best effort: non-blocking, and a missing `/dev/log` (as in a minimal
-container) never changes or delays a call. A record that could not be sent
+container), a full queue or a stream socket's full backlog never changes or
+delays a call. A record that could not be sent
 is counted: the next record that is delivered ends with
 `audit_dropped=<count>`, and the first failure is logged once through `log`.
 `openlog(3)` is never called, so
@@ -1831,7 +1839,7 @@ its reason code and one audit record, and nothing is written:
 | 4 | The SHA-256 of the signer's public key is pinned for this service, in the policy as it reads now | `ENVELOPE_SIGNER_UNTRUSTED` |
 | 5 | The ML-DSA-87 signature verifies | `ENVELOPE_SIGNATURE_INVALID` |
 | 6 | It is not from the future (beyond `clock_skew_seconds`), has not expired, and its lifetime is at most `max_envelope_lifetime_seconds` | `ENVELOPE_EXPIRED` |
-| 7 | It has not been accepted before, and is not older than the last envelope accepted for the service | `ENVELOPE_REPLAYED` |
+| 7 | It has not been accepted before, and is not older than the newest envelope accepted for the service | `ENVELOPE_REPLAYED` |
 | 8 | Only now: unwrap the delivery key's seed under the service's KEK, decapsulate, derive the envelope key, decrypt the DEK | `ENVELOPE_AUTH_FAILED`, or the unwrap's own code |
 | 9 | Wrap the DEK under the service's KEK, with the existing wrap code | the wrap's own code |
 | 10 | Write the key file, as `wrap` always does | the write's own error |

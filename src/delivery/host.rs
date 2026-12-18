@@ -306,8 +306,7 @@ fn write_state(state_dir: &Path, service: &str, state: &ReplayState) -> std::io:
 /// All byte arrays: any bit pattern is valid, and alignment is 1.
 #[repr(C)]
 struct Secrets {
-    /// The two PRF outputs of the seed's unwrap (or, for a new key, its
-    /// wrap is done by `crypto::seal`, which keeps its own).
+    /// The two PRF outputs of the seed's unwrap, or of a new seed's wrap.
     prf_out: [[u8; 32]; 2],
     /// The delivery key's FIPS 203 seed.
     seed: [u8; DELIVERY_SEED_LEN],
@@ -430,7 +429,9 @@ fn generate(service: &str) -> Result<DeliveryKeyFile, AdminError> {
         secrets.seed.zeroize();
     }
     let ek = ek?;
-    let wrapped = crypto::wrap_delivery_seed(service, &secrets.seed);
+    // Sealed in place, here in the mapping: afterwards `seed` holds
+    // ciphertext (or zeroes), wiped all the same.
+    let wrapped = crypto::wrap_delivery_seed(service, &mut secrets.seed, &mut secrets.prf_out);
     secrets.seed.zeroize();
     Ok(DeliveryKeyFile { created_at: now(), ek, wrapped_seed: wrapped? })
 }
@@ -822,6 +823,13 @@ pub(crate) fn check_replay(
              is accepted any more); envelopes are delivered in the order they were sealed",
             envelope.created_at(),
             state.map(|s| s.floor).unwrap_or_default()
+        ),
+        Err(files::Replay::BeforeANewerOne { newest }) => format!(
+            "it was created at {}, before an envelope already accepted for this service, created at {newest}; accepting it \
+             would replace that envelope's DEK with an older one. Envelopes are delivered in the order they were sealed. \
+             If the newer envelope was sealed by a clock running ahead, envelopes are accepted again once this host's \
+             clock reaches {newest}",
+            envelope.created_at()
         ),
         Err(files::Replay::Full) => format!(
             "{} envelopes created at or after that time are already remembered for this service, the most a host keeps",
