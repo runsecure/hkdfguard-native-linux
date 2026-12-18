@@ -62,6 +62,41 @@ Use a disposable local clone and synthetic data; never run attacker-controlled p
 5. In a disposable private GitHub repository with equivalent settings, test scheduled-equivalent and dispatched runs with synthetic markers. Verify actual cache API write denial across the trust boundary, including attempts to target a known trusted key and use restore prefixes; exercise clean and failing campaigns and confirm report confidentiality. Record exact event, ref, token permissions, scope, result and relevant run links. If a scheduled event cannot be reproduced equivalently, leave that case pending rather than inferring success from a dispatch.
 6. After review and merge through `develop` to `main`, confirm the default-branch workflow has the intended content and allow a fresh CodeQL scan to update [#39](https://github.com/runsecure/hkdfguard-native-linux/security/code-scanning/39). Record the resulting analysis/ref and actual alert state. If still open, investigate the instance; do not close or dismiss it merely because tests pass.
 
+### Evaluation of PR #73 (2026-12-18)
+
+PR #73 is necessary hygiene, but it is not sufficient on its own:
+
+- **The `cargo-fuzz` cache is still shared.** Its key `cargo-fuzz-<version>-<os>-<arch>` is the same for scheduled and dispatched runs. Untrusted code from a dispatch could replace `~/.cargo/bin/cargo-fuzz` before the post-job save, or write that key straight to the cache service. Every later night would then run the planted binary, in a job that holds `security-events: write`.
+- **The corpus prefixes are only a naming convention.** A dispatch with an arbitrary `ref` input ran from `main`, so its entries landed in `main`'s cache scope. Code in that job holds the runtime cache token, so it can write `fuzz-corpus-trusted-<target>-<n>` directly, and nights restore that prefix.
+
+### Design decision (approved by the maintainer, 2026-12-18)
+
+The boundary is the per-branch cache scope that GitHub enforces. Only reviewed code may run in `main`'s scope.
+
+- **The `ref` input to `workflow_dispatch` is removed.** A manual run checks out `github.sha`: the commit of the branch it was started on, run with that branch's copy of the workflow. All of its cache writes, through the action or directly to the service, belong to that branch's scope. Other branches cannot restore that scope, and `main` cannot either.
+- **Scheduled runs belong to `main` and check out `develop`.** The maintainer confirmed that `develop` is protected and changes only through reviewed pull requests, as `main` does. Build scripts and dependencies are pinned in the reviewed `Cargo.lock`. `cargo-fuzz` is installed `--locked` at a pinned version.
+  - So everything that can write `main`'s scope is reviewed code: nights, and manual runs started on `main`.
+  - If `develop`'s protection is ever relaxed, this assumption fails, and nights must check out `main` instead.
+- **PR #73's split of the corpus key stays.** It keeps a short manual run on `main` from becoming a night's starting point. It is housekeeping, not the boundary.
+- **Eviction.** A feature branch's entries count against the repository's cache quota and can evict `main`'s entries. That causes a cache miss, after which the night starts from the seeds and reinstalls `cargo-fuzz`. It cannot cause a poisoned restore.
+- **Privileges.** No dispatch can run code that its starter could not already run by editing that branch's workflow. Dispatching needs write access, and the run uses that branch's own workflow file. So the job keeps `security-events: write`, and no separate uploader job is added. How findings are reported is unchanged.
+- **Behavior changes (approved).**
+  - Arbitrary-ref fuzzing from `main` is gone. To fuzz a branch, dispatch on that branch.
+  - Corpus growth from a feature-branch dispatch is not kept for later nights.
+  - `fuzz/README.md` and the workflow comments describe the new design.
+
+### Verification status (2026-12-18)
+
+| Check | Status |
+|---|---|
+| Workflow parses as YAML (PyYAML, on the host) | Passed. `workflow_dispatch` inputs are `[seconds]`; checkout ref is `github.event_name == 'schedule' && 'develop' \|\| github.sha`. |
+| No reference to `inputs.ref` remains | Passed (grep). |
+| `actionlint` | **Not run.** It is not installed on the development host, and neither is `yamllint`. |
+| Local boundary tests (step 2) | **Pending.** The boundary is GitHub's per-branch cache scope. It cannot be simulated locally, and a local test would only compare key strings, which section 2 rules out. |
+| Short local campaign (step 3) | **Not run.** This change touches only the workflow and docs. |
+| Isolated hosted verification (step 5) | **Pending (owner: maintainer).** In a disposable repository: a dispatch on a feature branch attempts a direct cache write under `cargo-fuzz-*` and `fuzz-corpus-trusted-*`. Expect `main`-scoped restores not to see it. Also check that a later run on `main` restores only `main`'s entries. |
+| Fresh CodeQL scan of `main`; state of alert #39 (step 6) | **Pending** until the change reaches `main`. |
+
 ### Acceptance criteria
 
 - The selected design and its trust assumptions are documented and approved; cache/service access is actually bounded, including direct writes and eviction, not only separated by key names.

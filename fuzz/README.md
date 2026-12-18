@@ -168,7 +168,23 @@ By hand, `campaign.sh` prints the finding itself and leaves the input in
 `fuzz/artifacts/<target>/`.
 
 A scheduled workflow runs from the default branch's copy of the file and
-fuzzes `develop`.
+fuzzes `develop`. To fuzz another branch, start the workflow by hand on
+that branch (Actions > fuzz > Run workflow > Use workflow from); it runs
+that branch's copy of the workflow on that branch's code. There is no
+input for fuzzing some other ref from `main`.
+
+Only reviewed code can change what a night starts from. A run's cache
+entries belong to the branch it was started on, and GitHub enforces that
+for every write, whether through the cache action or straight to the cache
+service. Nights are `main`'s runs; they run `develop`'s code and keep
+`main`'s corpus and `cargo-fuzz`. Both branches change only through
+reviewed pull requests. A run on any other branch can read `main`'s
+entries but writes only its own branch's, which no night restores. The
+cost: a manual run on a feature branch starts from `main`'s corpus, and
+whatever it adds is not kept for later nights. A feature branch's entries
+count against the repository's cache quota, so they can evict `main`'s.
+The next night then starts from the seeds and installs `cargo-fuzz` again.
+Nothing untrusted is restored.
 
 The black-box CLI fuzzer:
 

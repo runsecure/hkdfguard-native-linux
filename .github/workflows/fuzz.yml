@@ -19,7 +19,23 @@
 # can read. The alert is the only copy.
 #
 # A scheduled workflow runs from the default branch's copy of this file,
-# and fuzzes the branch named below.
+# and fuzzes develop. A manual run fuzzes the branch it is started on
+# (Actions > fuzz > Run workflow > Use workflow from), with that branch's
+# copy of this file.
+#
+# What may write the caches a scheduled run restores (code scanning alert
+# #39, docs/specs/github-advanced-security-remediation.md): only code from
+# main or develop. A run's cache entries belong to the branch the run was
+# started on -- GitHub enforces that for every write, through the cache
+# action or straight to the cache service -- and main's are readable from
+# every branch, a feature branch's only from that branch. Scheduled runs
+# are main's, and run develop's code; a manual run on main runs main's.
+# Both branches change only through reviewed pull requests, so whatever
+# they put in main's caches is reviewed code's. A manual run on any other
+# branch runs that branch's code, and anything it writes stays in that
+# branch's scope. There is deliberately no input naming another ref to
+# fuzz: it would run unreviewed code in main's scope, able to plant a
+# cargo-fuzz binary or corpus that the next scheduled run restores.
 name: fuzz
 
 on:
@@ -30,9 +46,6 @@ on:
       seconds:
         description: Seconds of fuzzing per target
         default: "900"
-      ref:
-        description: Branch, tag or commit to fuzz
-        default: develop
 
 permissions:
   contents: read
@@ -79,9 +92,11 @@ jobs:
           - delivery_key_file
           - delivery_state_file
     steps:
+      # Scheduled: develop. Manual: the commit the run was started on, so
+      # what runs is what the cache scope belongs to (see the top).
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.ref || 'develop' }}
+          ref: ${{ github.event_name == 'schedule' && 'develop' || github.sha }}
           persist-credentials: false
 
       - name: Install the pinned nightly toolchain
@@ -100,7 +115,10 @@ jobs:
 
       # What earlier nights found interesting. Saved under a new key every
       # run (a cache entry is never overwritten) and restored from the
-      # newest one for this target.
+      # newest one for this target. Scheduled and manual runs keep separate
+      # corpora, so a short manual run on main never becomes the nightly
+      # starting point; that is housekeeping, not the security boundary,
+      # which is the branch scope described at the top.
       - name: Restore the corpus
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
