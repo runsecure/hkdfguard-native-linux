@@ -200,8 +200,10 @@ grep -q 'a policy file is required' <<<"$OUT" \
     || { echo "FAIL: with no policy file, provision failed for another reason: $OUT" >&2; exit 1; }
 echo "no policy file: refused, saying one is required."
 # Key files go in $KEYS (key_files.roots, every link resolved), not the
-# built-in /etc/hkdfguard/keys or /var/lib/hkdfguard/keys.
-printf 'security_model = "developer"\n[selection]\nmode = "prefer"\n[key_files]\nroots = ["%s"]\n' "$(realpath "$KEYS")" > /etc/hkdfguard/policy.toml
+# built-in /etc/hkdfguard/keys or /var/lib/hkdfguard/keys. Every policy
+# below ends with this table, or the CLI and library refuse them (-40).
+KEY_FILES_TOML=$(printf '[key_files]\nroots = ["%s"]' "$(realpath "$KEYS")")
+printf 'security_model = "developer"\n[selection]\nmode = "prefer"\n%s\n' "$KEY_FILES_TOML" > /etc/hkdfguard/policy.toml
 chmod 0644 /etc/hkdfguard/policy.toml
 SECRET_MOUNT=/run/secrets/hkdfguard
 mkdir -p "$SECRET_MOUNT"
@@ -359,6 +361,7 @@ provider = "tpm2"
 [tpm]
 tcti = "$SWTPM_TCTI"
 allow_unpinned_provisioning = true   # swtpm: no bus, and no Name to pin yet
+$KEY_FILES_TOML
 TOML
 chmod 0644 /etc/hkdfguard/policy.toml
 
@@ -422,6 +425,7 @@ mode = "prefer"
 [tpm]
 tcti = "$SWTPM_TCTI"
 allow_unpinned_provisioning = true   # swtpm: no bus, and no Name to pin yet
+$KEY_FILES_TOML
 TOML
 for build in release debug; do
     if OUT=$(as_ci target/$build/hkdfguard provision --service-name $UNTRUSTED_SERVICE 2>&1); then
@@ -431,11 +435,12 @@ for build in release debug; do
         || { echo "FAIL: the $build CLI refused, but not for the untrusted TPM key file: $OUT" >&2; exit 1; }
     echo "$build: refused, naming the untrusted key file; the external-secret KEK was not used."
 done
-cat > /etc/hkdfguard/policy.toml <<'TOML'
+cat > /etc/hkdfguard/policy.toml <<TOML
 security_model = "developer"
 preferred_order = ["external-secret"]
 [selection]
 mode = "prefer"
+$KEY_FILES_TOML
 TOML
 for build in release debug; do
     OUT=$(as_ci target/$build/hkdfguard provision --service-name $UNTRUSTED_SERVICE 2>&1) \
@@ -449,11 +454,12 @@ rm -f /var/lib/hkdfguard/tpm/$UNTRUSTED_SERVICE.tpmkey
 
 # External secret: the policy names no directory, so the standard mount is
 # used; HKDFGUARD_EXTERNAL_SECRET_DIR pointing nowhere changes nothing.
-cat > /etc/hkdfguard/policy.toml <<'TOML'
+cat > /etc/hkdfguard/policy.toml <<TOML
 security_model = "developer"
 [selection]
 mode = "require"
 provider = "external-secret"
+$KEY_FILES_TOML
 TOML
 mkdir -p /run/secrets/hkdfguard
 ci_file /run/secrets/hkdfguard/com.hkdfguard.dockertest.extsecret
@@ -471,11 +477,12 @@ rm -rf /run/secrets/hkdfguard
 # at the default PIN path, and HKDFGUARD_PKCS11_* point at all of it --
 # but the policy names no module. Neither build may use PKCS#11 (no default
 # module search, variables ignored).
-cat > /etc/hkdfguard/policy.toml <<'TOML'
+cat > /etc/hkdfguard/policy.toml <<TOML
 security_model = "developer"
 [selection]
 mode = "require"
 provider = "pkcs11"
+$KEY_FILES_TOML
 TOML
 install -o root -g ci -m 0440 /dev/null /etc/hkdfguard/pkcs11.pin
 printf '1234\n' > /etc/hkdfguard/pkcs11.pin
@@ -502,6 +509,7 @@ provider = "pkcs11"
 module = "$SOFTHSM_MODULE"
 pin_file = "/etc/hkdfguard/pkcs11.pin"
 token_label = "hkdfguard-test"
+$KEY_FILES_TOML
 TOML
 chmod 0644 /etc/hkdfguard/policy.toml
 RETIRE_SERVICE=com.hkdfguard.dockertest.retire
@@ -576,6 +584,7 @@ provider = "tpm2"
 [tpm]
 tcti = "$SWTPM_TCTI"
 allow_unpinned_provisioning = true   # swtpm: no bus, and no Name to pin yet
+$KEY_FILES_TOML
 TOML
 OUT=$(as_ci $CLI provision -sn $RETIRE_SERVICE 2>&1) || { echo "FAIL: provision on TPM2: $OUT" >&2; exit 1; }
 FP=$(fingerprint_in "$OUT")
@@ -628,6 +637,7 @@ provider = "tpm2"
 tcti = "$SWTPM_TCTI"
 allow_unpinned_provisioning = true   # swtpm: no bus, and no Name to pin yet
 key_dir = "$TMP_ROOT/tpm-keys"
+$KEY_FILES_TOML
 TOML
 expect_sticky_refusal "the TPM key directory" as_ci $CLI provision -sn $STICKY_SERVICE
 
@@ -640,8 +650,8 @@ install -o root -g ci -m 0440 /dev/null "$TMP_ROOT/pkcs11.pin"; printf '1234\n' 
 # governs who administers KEKs and whose key files are trusted, not where
 # the module and PIN may live, so the refusals below are unaffected.
 pkcs11_policy() { # pkcs11_policy <module> <pin file>
-    printf 'security_model = "developer"\n[selection]\nmode = "require"\nprovider = "pkcs11"\n\n[pkcs11]\nmodule = "%s"\npin_file = "%s"\ntoken_label = "hkdfguard-test"\n' \
-        "$1" "$2" > /etc/hkdfguard/policy.toml
+    printf 'security_model = "developer"\n[selection]\nmode = "require"\nprovider = "pkcs11"\n\n[pkcs11]\nmodule = "%s"\npin_file = "%s"\ntoken_label = "hkdfguard-test"\n%s\n' \
+        "$1" "$2" "$KEY_FILES_TOML" > /etc/hkdfguard/policy.toml
 }
 pkcs11_policy "$SOFTHSM_MODULE" /etc/hkdfguard/pkcs11.pin
 as_ci $CLI provision -sn $STICKY_SERVICE >/dev/null || { echo "FAIL: control: PKCS#11 from trusted places" >&2; exit 1; }
@@ -658,7 +668,7 @@ ci_file "$TMP_MOUNT/$STICKY_SERVICE"; head -c 32 /dev/urandom | ci_write "$TMP_M
 # Developer model: under production an unpinned service has no KEK in the
 # mount at all (require_pinned_keys), so the directory is never looked at
 # and ci is told only root provisions -- not the refusal under test.
-printf 'security_model = "developer"\n[selection]\nmode = "require"\nprovider = "external-secret"\n\n[external_secret]\ndir = "%s"\n' "$TMP_MOUNT" \
+printf 'security_model = "developer"\n[selection]\nmode = "require"\nprovider = "external-secret"\n\n[external_secret]\ndir = "%s"\n%s\n' "$TMP_MOUNT" "$KEY_FILES_TOML" \
     > /etc/hkdfguard/policy.toml
 expect_sticky_refusal "an external-secret mount" as_ci $CLI provision -sn $STICKY_SERVICE
 rm -rf "$TMP_MOUNT"
@@ -697,7 +707,7 @@ for sub in "" /hkdfguard; do
     # The developer model: the KEK is ci's own file, which production
     # accepts only from root or with its fingerprint pinned. What is under
     # test here is the directory rule, the same under both models.
-    printf 'security_model = "developer"\n[selection]\nmode = "require"\nprovider = "external-secret"\n\n[external_secret]\ndir = "%s"\n' "$RO_MOUNT$sub" \
+    printf 'security_model = "developer"\n[selection]\nmode = "require"\nprovider = "external-secret"\n\n[external_secret]\ndir = "%s"\n%s\n' "$RO_MOUNT$sub" "$KEY_FILES_TOML" \
         > /etc/hkdfguard/policy.toml
     OUT=$(as_ci $CLI provision -sn $RO_SERVICE 2>&1) \
         || { echo "FAIL: the read-only 1777 mount ($RO_MOUNT$sub) was refused: $OUT" >&2; exit 1; }
@@ -708,7 +718,7 @@ for sub in "" /hkdfguard; do
         || { echo "FAIL: a DEK wrapped under the KEK in $RO_MOUNT$sub did not unwrap" >&2; exit 1; }
     echo "external secret in a read-only 1777 mount ($RO_MOUNT$sub): accepted; wrap and unwrap work."
 
-    printf 'security_model = "developer"\n[selection]\nmode = "require"\nprovider = "external-secret"\n\n[external_secret]\ndir = "%s"\n' "$RW_MOUNT$sub" \
+    printf 'security_model = "developer"\n[selection]\nmode = "require"\nprovider = "external-secret"\n\n[external_secret]\ndir = "%s"\n%s\n' "$RW_MOUNT$sub" "$KEY_FILES_TOML" \
         > /etc/hkdfguard/policy.toml
     if OUT=$(as_ci $CLI provision -sn $RO_SERVICE 2>&1); then
         echo "FAIL: the same layout writable ($RW_MOUNT$sub) was accepted: $OUT" >&2; exit 1
@@ -722,7 +732,7 @@ rm -rf "$RW_MOUNT" "$KEYS/ro.dek" "$KEYS/ro.key"
 # Only a sticky directory is exempt: a 0777 one on the same read-only mount
 # (a ConfigMap or emptyDir volume's mode) is refused, as whoever writes the
 # volume elsewhere could rename or delete what is in it.
-printf 'security_model = "developer"\n[selection]\nmode = "require"\nprovider = "external-secret"\n\n[external_secret]\ndir = "%s"\n' "$RO_MOUNT/unsticky" \
+printf 'security_model = "developer"\n[selection]\nmode = "require"\nprovider = "external-secret"\n\n[external_secret]\ndir = "%s"\n%s\n' "$RO_MOUNT/unsticky" "$KEY_FILES_TOML" \
     > /etc/hkdfguard/policy.toml
 if OUT=$(as_ci $CLI provision -sn $RO_SERVICE 2>&1); then
     echo "FAIL: a 0777 directory on a read-only mount ($RO_MOUNT/unsticky) was accepted: $OUT" >&2; exit 1

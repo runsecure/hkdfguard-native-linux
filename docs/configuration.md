@@ -925,7 +925,7 @@ permissions so that only the service's own account can do both.
 | External secret `<dir>/<service>` | root, `0400`; or `root:<group> 0440`; the service's user only under the developer model or with a pinned key | Only that service (or the pod's `fsGroup`) |
 | Wrapped key files (CLI output) | root or a deployer, `:<service-group> 0640` | Only that service can read its wrapped DEK; under the production model, only root's and deployers' are trusted |
 | Folder holding key files | root or a deployer; `root:hkdfguard-deployers 2775` to share it; beneath a [key file root](#where-key-files-may-be) | Nobody untrusted can replace a key file |
-| `/etc/hkdfguard/keys/`, `/var/lib/hkdfguard/keys/` (the default key file roots; the packages don't create them) | `root:root 0755`, or `root:hkdfguard-deployers 2775` for deployers to share | Key files anywhere else are refused unless the policy lists their folder in `key_files.roots` |
+| `/etc/hkdfguard/keys/`, `/var/lib/hkdfguard/keys/` (the default key file roots; the packages create them, and leave existing ones as they are) | `root:root 0755`; a folder per service inside, `root:root 0755` or `root:hkdfguard-deployers 2775` for deployers to share | Key files anywhere else are refused unless the policy lists their folder in `key_files.roots` |
 | `/var/lib/hkdfguard/delivery/` | `root:hkdfguard-deployers 0750` (the packages create it) | Envelope delivery: only root may add or replace a delivery key; its group is whoever delivers envelopes. See [The delivery directory](#the-delivery-directory) |
 | `/var/lib/hkdfguard/delivery/<service>.dk`, `<service>.dk-prev` | `root:<directory's group> 0440` (`delivery-key create` and `rotate` set it) | The service's current and previous delivery keys: the public key, and the private half sealed under the service's KEK |
 | `/var/lib/hkdfguard/delivery/.lock` | `root:root 0600` (created with the first delivery key) | Empty; held while a delivery key is created, rotated or retired. Only root can open it, so no deployer can hold up key management |
@@ -980,9 +980,11 @@ The `[key_files]` table sets the folders:
 roots = ["/etc/hkdfguard/keys", "/var/lib/hkdfguard/keys"]   # the default
 ```
 
-- **Default.** Without `roots`, the two folders above. The packages don't
-  create them: make the one you use `root:root 0755`, or
-  `root:hkdfguard-deployers 2775` for deployers to share.
+- **Default.** Without `roots`, the two folders above. The packages
+  create both, `root:root 0755`, and leave existing ones as they are.
+  Inside them, make a folder per service: `root:root 0755`, or
+  `root:hkdfguard-deployers 2775` for deployers to share. Installed some
+  other way, create the roots yourself, the same way.
 - **Listing roots replaces the defaults.** To keep them, list them too.
 - **Any depth.** `/var/lib/hkdfguard/keys` allows
   `/var/lib/hkdfguard/keys/orders/dek.wrapped`. A root itself is not a key

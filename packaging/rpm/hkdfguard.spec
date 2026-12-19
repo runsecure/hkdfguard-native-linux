@@ -135,6 +135,8 @@ install -d -m 0755 %{buildroot}%{_sysconfdir}/hkdfguard
 install -d -m 0750 %{buildroot}%{_sharedstatedir}/hkdfguard/tpm
 install -d -m 0750 %{buildroot}%{_sharedstatedir}/hkdfguard/delivery
 install -d -m 2770 %{buildroot}%{_sharedstatedir}/hkdfguard/delivery/state
+install -d -m 0755 %{buildroot}%{_sysconfdir}/hkdfguard/keys
+install -d -m 0755 %{buildroot}%{_sharedstatedir}/hkdfguard/keys
 install -D -m 0644 packaging/policy.toml.example %{buildroot}%{_datadir}/hkdfguard/policy.toml.example
 install -D -m 0644 packaging/hkdfguard.sysusers %{buildroot}%{_prefix}/lib/sysusers.d/hkdfguard.conf
 
@@ -212,6 +214,18 @@ if [ ! -d %{_sharedstatedir}/hkdfguard/delivery/state ]; then
         exit 1
     }
 fi
+# The key file roots, the folders the default policy reads key files
+# beneath ([key_files] roots): root:root 0755, so only root can write to
+# them; an administrator creates a folder per service inside them. Created
+# only when missing, as above.
+for dir in %{_sysconfdir}/hkdfguard/keys %{_sharedstatedir}/hkdfguard/keys; do
+    if [ ! -d "$dir" ]; then
+        install -d -m 0755 -o root -g root "$dir" || {
+            echo "hkdfguard: could not create $dir (root:root 0755); create it before writing key files there" >&2
+            exit 1
+        }
+    fi
+done
 %if 0%{?suse_version}
 # SUSE policy; Fedora-family glibc runs ldconfig from a file trigger. Here
 # rather than through %%ldconfig_scriptlets, whose own %%post would be a
@@ -243,6 +257,10 @@ fi
 # same reason. Left in place, delivery keys and all, on erase.
 %ghost %dir %attr(0750,root,hkdfguard-deployers) %{_sharedstatedir}/hkdfguard/delivery
 %ghost %dir %attr(2770,root,hkdfguard-deployers) %{_sharedstatedir}/hkdfguard/delivery/state
+# The key file roots, %%ghost for the same reason. Left in place, key files
+# and all, on erase.
+%ghost %dir %attr(0755,root,root) %{_sysconfdir}/hkdfguard/keys
+%ghost %dir %attr(0755,root,root) %{_sharedstatedir}/hkdfguard/keys
 %dir %{_datadir}/hkdfguard
 %{_datadir}/hkdfguard/policy.toml.example
 %{_prefix}/lib/sysusers.d/hkdfguard.conf
@@ -291,7 +309,8 @@ fi
   code -40 (FILE_OUTSIDE_ROOTS, audit event 2003) without being opened, and
   wrap, rewrap and protect refuse to write one there. On top of the
   ownership and permission checks, not instead of them. Move key files kept
-  elsewhere, or list their folders in key_files.roots.
+  elsewhere, or list their folders in key_files.roots. The packages create
+  both default roots, root:root 0755.
 
 * Mon Dec 14 2026 runsecure <torin@torinblair.com> - 0.9.3-1
 - Encrypt and decrypt: hkdfguard_encrypt and hkdfguard_decrypt encrypt

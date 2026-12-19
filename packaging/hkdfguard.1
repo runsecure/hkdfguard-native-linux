@@ -836,8 +836,9 @@ or root alone. Back up both together.
 The folders key files may be in when the policy's
 .B key_files.roots
 names none. A key file whose real path, symbolic links resolved, is not
-beneath one of the roots is refused. The packages do not create them:
-make one root's, not writable by group or others, or
+beneath one of the roots is refused. The packages create both,
+root:root mode 0755, and leave existing ones as they are. Make a folder
+per service inside one: root's, not writable by group or others, or
 root:hkdfguard\-deployers mode 2775 for deployers to share.
 .TP
 .I /etc/hkdfguard/pkcs11.pin

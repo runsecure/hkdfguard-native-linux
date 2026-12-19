@@ -91,9 +91,10 @@ The boundary is the per-branch cache scope that GitHub enforces. Only reviewed c
 |---|---|
 | Workflow parses as YAML (PyYAML, on the host) | Passed. `workflow_dispatch` inputs are `[seconds]`; checkout ref is `github.event_name == 'schedule' && 'develop' \|\| github.sha`. |
 | No reference to `inputs.ref` remains | Passed (grep). |
-| `actionlint` | **Not run.** It is not installed on the development host, and neither is `yamllint`. |
+| `actionlint` | Passed: actionlint 1.7.12, built from source with `go install`, reports nothing for any workflow in `.github/workflows`. It ran without its shellcheck integration, because shellcheck is not installed, so the `run:` scripts were not linted. `yamllint` is not installed. |
 | Local boundary tests (step 2) | **Pending.** The boundary is GitHub's per-branch cache scope. It cannot be simulated locally, and a local test would only compare key strings, which section 2 rules out. |
 | Short local campaign (step 3) | **Not run.** This change touches only the workflow and docs. |
+| Repository test fleet, for the branch carrying this change (2026-12-18) | Passed, but it is not evidence for the boundary: clippy, the native default, test-paths and real-TPM suites, `docker/run-tests.sh`, all 12 distributions and amd64 package builds with smoke tests, and the overlay consumer test. |
 | Isolated hosted verification (step 5) | **Pending (owner: maintainer).** In a disposable repository: a dispatch on a feature branch attempts a direct cache write under `cargo-fuzz-*` and `fuzz-corpus-trusted-*`. Expect `main`-scoped restores not to see it. Also check that a later run on `main` restores only `main`'s entries. |
 | Fresh CodeQL scan of `main`; state of alert #39 (step 6) | **Pending** until the change reaches `main`. |
 

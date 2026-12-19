@@ -67,7 +67,7 @@ extern "C" {
  *     -9           policy
  *    -10 ..  -15   wrapped payload
  *    -16 ..  -31   KEK
- *    -32 ..  -63   key file (hkdfguard_open_file); -40..-63 reserved
+ *    -32 ..  -63   key file (hkdfguard_open_file); -41..-63 reserved
  *    -64 ..  -79   Windows-specific
  *    -80 ..  -95   Linux-specific
  *    -96 .. -111   macOS-specific

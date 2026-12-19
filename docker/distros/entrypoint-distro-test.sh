@@ -121,6 +121,9 @@ if [ "$PREBUILT" = 1 ]; then
     section "tests --features pkcs11 -- --ignored (against SoftHSM2; prebuilt)"
     run_test_list test-paths --ignored --test-threads=1
 else
+    # tests/aead_unload.rs dlopens the libhkdfguard.so beside the tests,
+    # which cargo test does not build: build it first, with the same flags.
+    test_cargo build --locked --features pkcs11 --lib
     section "cargo test --features pkcs11 (test build: unit, CLI and integration tests, ephemeral policy tests)"
     test_cargo test --locked --features pkcs11
 

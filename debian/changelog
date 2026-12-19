@@ -66,9 +66,9 @@ hkdfguard (0.9.4-1) trixie; urgency=medium
     2003) without being opened, and wrap, rewrap and protect refuse to
     write one there. On top of the ownership and permission checks, not
     instead of them. Key files kept elsewhere must be moved, or their
-    folders listed in key_files.roots. The packages don't create the
-    default folders. A library older than this refuses a policy with the
-    table.
+    folders listed in key_files.roots. The packages create both default
+    folders, root:root 0755; existing ones are left as they are. A library
+    older than this refuses a policy with the table.
 
  -- runsecure <torin@torinblair.com>  Wed, 16 Dec 2026 12:00:00 +0000
 
