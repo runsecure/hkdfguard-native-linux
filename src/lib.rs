@@ -44,6 +44,7 @@ pub use error::status; // re-export the status-code constants as part of this cr
 pub mod admin {
     use super::*;
 
+    pub use crate::rewrap::PendingRewrap;
     pub use secure_file::{acl_grants_of_file, acl_problem, strip_acl, AclGrant, AclWho, DirProblem, Owner, PrincipalTrust};
     pub use security_model::{DEPLOYERS_GROUP, OVER_BROAD_GROUPS};
 
@@ -83,6 +84,19 @@ pub mod admin {
             security_model::SecurityModel::Production => Box::new(trust),
             security_model::SecurityModel::Developer => Box::new(ModeOnly),
         })
+    }
+
+    /// Whether a key file at `real` -- a path whose folder is a real folder,
+    /// with no symlink anywhere in it -- would be beneath a folder the
+    /// policy allows key files in (`key_files.roots`, or the built-in
+    /// defaults): `Ok(None)` if so; otherwise `Ok(Some(roots))`, the
+    /// allowed folders spelled for a message. The library refuses to read
+    /// a key file anywhere else (`HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS`), so
+    /// the CLI refuses to write one there.
+    pub fn key_file_roots_refusal(real: &std::path::Path) -> Result<Option<String>, AdminError> {
+        let _policy = policy::snapshot_for_call();
+        let roots = policy::key_file_roots()?;
+        Ok((!roots.contains(real)).then(|| roots.describe()))
     }
 
     /// Any owner; group write never. See [`key_file_writer_trust`].
@@ -136,10 +150,12 @@ pub mod admin {
     }
 
     /// `hkdfguard_rewrap_dek` for the CLI's `rewrap` (spec §17.6): the
-    /// same checks and steps after the arguments, with `key_file` -- the
-    /// file the payload was read from, and that the CLI replaces --
-    /// named in event 1016.
-    pub fn rewrap_key_file_payload(service: &str, payload: &[u8], key_file: &std::path::Path) -> Result<Vec<u8>, AdminError> {
+    /// same checks and steps after the arguments. `key_file` is the file
+    /// the payload was read from, and that the CLI replaces. Event 1016,
+    /// naming it, is written only when the CLI commits the result after
+    /// replacing the file; a result dropped uncommitted writes an
+    /// operation-failed record naming the file instead.
+    pub fn rewrap_key_file_payload(service: &str, payload: &[u8], key_file: &std::path::Path) -> Result<PendingRewrap, AdminError> {
         let service = match service_name_problem(service) {
             None => normalize_service(service),
             Some(problem) => {
@@ -152,10 +168,10 @@ pub mod admin {
                 message: "the payload is longer than any wrap produces".to_string(),
             });
         }
-        rewrap::rewrap(&service, payload, Some(key_file)).map_err(|code| AdminError {
-            status: code,
-            message: format!("hkdfguard_rewrap_dek failed ({})", audit::code_name(code)),
-        })
+        match rewrap::rewrap(&service, payload) {
+            Ok(new) => Ok(PendingRewrap::new(service, payload, new, key_file)),
+            Err(code) => Err(AdminError { status: code, message: format!("hkdfguard_rewrap_dek failed ({})", audit::code_name(code)) }),
+        }
     }
 
     /// Permanently deletes the KEK `service` currently resolves to -- the
@@ -508,8 +524,11 @@ fn rewrap_impl(service: *const c_char, payload: *const u8, payload_len: c_int, o
     // SAFETY: payload is non-NULL and readable for payload_len bytes
     // (caller contract); copied once, so what is checked is what is used.
     let old = unsafe { std::slice::from_raw_parts(payload, payload_len as usize) }.to_vec();
-    match rewrap::rewrap(&service_str, &old, None) {
+    match rewrap::rewrap(&service_str, &old) {
         Ok(new) => {
+            // The library can't know what the caller does with the payload:
+            // event 1016 as it returns.
+            audit::dek_rewrapped(&service_str, &old, &new, None);
             // SAFETY: out is writable for cap >= MAX_WRAPPED_LEN >= new.len()
             // bytes, and does not overlap `old` (this call's own copy).
             unsafe {
@@ -2090,9 +2109,18 @@ fn open_file_impl(kind: key_file::Kind, path: *const c_char, out: *mut u8, out_l
             return fail(e.status_code());
         }
     };
+    // And where key files may be (`key_files.roots`), from the same snapshot.
+    let roots = match policy::key_file_roots() {
+        Ok(roots) => roots,
+        Err(e) => {
+            log::error!("hkdfguard: {function} can't decide where key files may be: {e}");
+            audit::policy_refused(op, e.status_code(), Some(&path));
+            return fail(e.status_code());
+        }
+    };
     let read = match kind {
-        key_file::Kind::Dek => key_file::read(&path, &trust),
-        key_file::Kind::Secret => key_file::read_secret(&path, &trust),
+        key_file::Kind::Dek => key_file::read(&path, &trust, &roots),
+        key_file::Kind::Secret => key_file::read_secret(&path, &trust, &roots),
     };
     let wrapped = match read {
         Ok(contents) => {
@@ -3813,6 +3841,47 @@ mod ffi_tests {
             let (dir, path) = key_file_with(&sample_wrapped_bytes());
             std::fs::set_permissions(dir.path().join("wrapped.key"), std::fs::Permissions::from_mode(0o000)).unwrap();
             assert_eq!(open_file(&path, crypto::MAX_WRAPPED_LEN).0, status::FILE_ACCESS_DENIED);
+        }
+    }
+
+    // key_files.roots: a key file outside every root is refused, its
+    // buffer zeroed, and the refusal audited; the built-in roots apply
+    // when the policy names none, and both open functions obey them.
+    #[test]
+    #[serial]
+    fn open_file_refuses_a_key_file_outside_the_policys_roots() {
+        let bytes = sample_wrapped_bytes();
+        let (dir, path) = key_file_with(&bytes);
+        let file = dir.path().join("wrapped.key");
+        let elsewhere = secure_file::private_tempdir();
+        let elsewhere = std::fs::canonicalize(elsewhere.path()).unwrap();
+        {
+            let _policy = policy::test_support::TestPolicy::write(&format!("[key_files]\nroots = [\"{}\"]\n", elsewhere.display()));
+            let (rc, out, out_len) = open_file(&path, crypto::MAX_WRAPPED_LEN);
+            assert_eq!((rc, out_len), (status::FILE_OUTSIDE_ROOTS, crypto::MAX_WRAPPED_LEN as c_int));
+            assert!(out.iter().all(|&b| b == 0), "nothing of the file is handed over");
+            assert_eq!(open_secret_file(&path, crypto::MAX_SECRET_WRAPPED_LEN).0, status::FILE_OUTSIDE_ROOTS);
+            let records = audit::captured_containing(&format!("path={}", audit_quote_for_tests(&file)));
+            assert!(
+                records.iter().any(|r| r.contains("event=2003") && r.contains("result=FILE_OUTSIDE_ROOTS(-40)")),
+                "{records:#?}"
+            );
+        }
+        {
+            // No [key_files]: /etc/hkdfguard/keys and /var/lib/hkdfguard/keys.
+            let _policy = policy::test_support::TestPolicy::exact("security_model = \"developer\"\n[selection]\nmode = \"prefer\"\n");
+            assert_eq!(open_file(&path, crypto::MAX_WRAPPED_LEN).0, status::FILE_OUTSIDE_ROOTS, "the built-in roots");
+        }
+        {
+            let parent = std::fs::canonicalize(dir.path()).unwrap();
+            let _policy = policy::test_support::TestPolicy::write(&format!(
+                "[key_files]\nroots = [\"{}\", \"{}\"]\n",
+                elsewhere.display(),
+                parent.display()
+            ));
+            let (rc, out, out_len) = open_file(&path, crypto::MAX_WRAPPED_LEN);
+            assert_eq!(rc, status::OK, "under the second root");
+            assert_eq!(&out[..out_len as usize], &bytes[..]);
         }
     }
 

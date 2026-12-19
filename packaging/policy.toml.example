@@ -208,6 +208,17 @@ mode = "prefer"
 # the service names.
 #"com.company.orders" = "<64 hex chars>"
 
+[key_files]
+# The folders key files may be in: hkdfguard_open_file,
+# hkdfguard_open_secret_file and the encrypt/decrypt sessions open no key
+# file anywhere else (HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS, -40), and the CLI's
+# wrap, rewrap and protect write none anywhere else. A key file counts as
+# inside when its real path -- every symlink resolved -- is beneath a
+# root, at any depth. Name each folder by its real path (/run/..., not a
+# link such as /var/run/...). An allow list on top of the ownership and
+# permission checks, never instead of them. Unset: the two folders below.
+#roots = ["/etc/hkdfguard/keys", "/var/lib/hkdfguard/keys"]
+
 [session]
 # hkdfguard_encrypt and hkdfguard_decrypt keep each key file's DEK in
 # locked memory between calls (a session). These settings govern them;

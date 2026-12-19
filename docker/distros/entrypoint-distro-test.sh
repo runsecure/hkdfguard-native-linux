@@ -121,6 +121,9 @@ if [ "$PREBUILT" = 1 ]; then
     section "tests --features pkcs11 -- --ignored (against SoftHSM2; prebuilt)"
     run_test_list test-paths --ignored --test-threads=1
 else
+    # tests/aead_unload.rs dlopens the libhkdfguard.so beside the tests,
+    # which cargo test does not build: build it first, with the same flags.
+    test_cargo build --locked --features pkcs11 --lib
     section "cargo test --features pkcs11 (test build: unit, CLI and integration tests, ephemeral policy tests)"
     test_cargo test --locked --features pkcs11
 
@@ -215,6 +218,11 @@ provider = "pkcs11"
 module = "$SOFTHSM_MODULE"
 pin_file = "/etc/hkdfguard/pkcs11.pin"
 token_label = "hkdfguard-test"
+
+# Key files go in \$KEYS, not the built-in /etc/hkdfguard/keys or
+# /var/lib/hkdfguard/keys.
+[key_files]
+roots = ["$(realpath "$KEYS")"]
 TOML
 chmod 0644 /etc/hkdfguard/policy.toml
 

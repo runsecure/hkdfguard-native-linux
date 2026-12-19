@@ -64,12 +64,29 @@ fn run_on_own_stack<R: Send>(f: impl FnOnce() -> R + Send) -> Result<R, AdminErr
     let _no_fork = fork_gate::hold();
     let pages = SecurePages::new(STACK_LEN, Options { guard_pages: true, secretmem: false })
         .map_err(|e| failed(format!("the stack could not be mapped ({e})")))?;
-    // Best effort: with a small RLIMIT_MEMLOCK the stack stays swappable,
-    // as the caller's own stack is. It is wiped either way, and where the
-    // whole process is locked (the CLI as root) so is this.
-    // (`lock` here is mlock(2) and returns an `io::Result<()>`: there is
-    // no guard to keep, so nothing is lost by not binding it.)
-    pages.lock().ok();
+    // Locked as `[session] require_locked_memory` says, as session keys
+    // are: by default a stack that can't be locked fails the call before
+    // it runs. With no policy (the pipeline commands on a machine that has
+    // none) or an invalid one, the default holds. (`lock` is mlock(2), an
+    // `io::Result<()>`: there is no guard to keep.)
+    if let Err(e) = pages.lock() {
+        let required = crate::policy::session_settings().map_or(true, |s| s.require_locked_memory);
+        if required {
+            return Err(failed(format!(
+                "its memory could not be locked into RAM (mlock: {e}); raise RLIMIT_MEMLOCK (the stack is {} MiB) or run \
+                 with CAP_IPC_LOCK, or set session.require_locked_memory = false",
+                STACK_LEN >> 20
+            )));
+        }
+        crate::provider::log_once(
+            log::Level::Warn,
+            format!(
+                "hkdfguard: a key operation's protected stack could not be locked into RAM (mlock: {e}), and \
+                 session.require_locked_memory = false allows that: it can be swapped out while the operation runs. It \
+                 is still wiped and unmapped when the operation returns (logged once per process)"
+            ),
+        );
+    }
 
     let mut f = Some(f);
     let mut outcome: Option<std::thread::Result<R>> = None;
@@ -233,6 +250,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg_attr(miri, ignore = "under Miri `run` calls the closure directly, so there is no protected stack to fail")]
     fn a_stack_that_cannot_be_used_fails_the_call_without_running_it() {
         for fault in [test_seams::Fault::ThreadNotStarted, test_seams::Fault::JobNotRun] {
             test_seams::fail_next(fault);
@@ -243,6 +261,36 @@ mod tests {
             assert!(!ran, "{fault:?}: the operation must not have run");
         }
         assert_eq!(run(|| 1).unwrap(), 1, "the fault is for one call");
+    }
+
+    // N2 of the December 2026 review: a stack that could not be locked
+    // into RAM was used anyway, whatever the policy required.
+    #[test]
+    #[serial_test::serial]
+    #[cfg_attr(miri, ignore = "under Miri `run` calls the closure directly, so there is no protected stack to fail")]
+    fn a_stack_that_cannot_be_locked_follows_require_locked_memory() {
+        use crate::policy::test_support::TestPolicy;
+        use crate::secure_pages::test_seams::set_mlock_fails;
+        let attempt = || {
+            set_mlock_fails(true);
+            let mut ran = false;
+            let result = run(|| ran = true).map(drop);
+            set_mlock_fails(false);
+            (result, ran)
+        };
+        // Required (the default), and with no policy at all: refused, unrun.
+        for (what, policy) in [("the default", TestPolicy::write("")), ("no policy", TestPolicy::absent())] {
+            let (result, ran) = attempt();
+            let e = result.expect_err(what);
+            assert_eq!(e.status, status::MEMORY_PROTECTION_FAILED, "{what}");
+            assert!(e.message.contains("locked into RAM") && e.message.contains("require_locked_memory"), "{what}: {}", e.message);
+            assert!(!ran, "{what}: the operation must not have run");
+            drop(policy);
+        }
+        // Not required: it runs, unlocked.
+        let _allowed = TestPolicy::write("[session]\nrequire_locked_memory = false\n");
+        let (result, ran) = attempt();
+        assert!(result.is_ok() && ran, "allowed unlocked");
     }
 
     #[test]
@@ -272,6 +320,7 @@ mod tests {
     // process: glibc keeps a thread's control block at the top of a stack
     // it was given, and walks every thread's in the child of a fork.
     #[test]
+    #[cfg_attr(miri, ignore = "forks, which Miri can't")]
     fn a_fork_during_a_key_operation_leaves_a_working_child() {
         use std::sync::atomic::{AtomicBool, Ordering};
         static STOP: AtomicBool = AtomicBool::new(false);
@@ -303,6 +352,7 @@ mod tests {
     // The gate itself, shown directly: a fork taken while an operation is
     // on its stack returns only once the operation has finished.
     #[test]
+    #[cfg_attr(miri, ignore = "forks, which Miri can't")]
     fn a_fork_waits_for_a_key_operation_to_finish() {
         use std::sync::atomic::{AtomicBool, Ordering};
         static STARTED: AtomicBool = AtomicBool::new(false);

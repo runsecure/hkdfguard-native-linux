@@ -21,6 +21,9 @@ Also in 0.9.4: wrapped-key sessions (ADR-0005) add three blocks
 and one `unsafe fn` -- the payload argument's slice, and the wrapped-key
 slab's chunks, abandoned in a forked child as the key-file slab is. See
 "Wrapped-key sessions (0.9.4)".
+Updated on 2026-12-18 for the second December 2026 review's fixes, which
+add 25 blocks and remove none: see "After the second December 2026
+review".
 
 This records what each kind of `unsafe` code relies on, how that was
 checked, and what the checks could not reach. Re-run it after any change
@@ -33,7 +36,8 @@ states the invariant it relies on, and each invariant was checked against
 the code that establishes it. Miri, Rust's undefined-behaviour checker,
 ran every test it can execute in the modules that hold pointer or memory
 logic. For 0.9.2 it found one aliasing error in a test's own call (see
-"Miri results"), since fixed, and nothing in the library.
+"Miri results"), since fixed, and nothing in the library. For 0.9.4 every
+module was run again, with three modules added; it found nothing.
 
 The 0.9.1 audit changed no behaviour. It added four missing safety
 comments, corrected one, and added `cfg(miri)` accommodations that exist
@@ -43,8 +47,9 @@ comments and its own accommodations.
 ## Method
 
 1. **Inventory.** Every `unsafe` block, `unsafe impl` and `unsafe fn` in
-   the crate. At 0.9.4: 220 blocks (212 with envelope delivery alone, 188 at 0.9.3, 176 before
-   the December review, 129 at 0.9.2), seven `unsafe fn`s and three
+   the crate. At 0.9.4: 247 blocks (222 before the second December 2026
+   review, 212 with envelope delivery alone, 188 at 0.9.3, 176 before the
+   first December review, 129 at 0.9.2), seven `unsafe fn`s and three
    `unsafe impl`s: two in the 0.9.3 code and one, the fork gate's, in
    0.9.4, all listed below.
 2. **Documentation.** `cargo clippy -- -W clippy::undocumented_unsafe_blocks`
@@ -93,8 +98,8 @@ before anything is written to `out`.
 ### System calls with out-parameters
 
 `getgrnam_r`, `getgrgid_r`, `getpwuid_r` and `getpwnam_r`
-(`src/security_model.rs`, `src/bin/hkdfguard.rs`), and `statvfs` and `fstatfs`
-(`src/secure_file.rs`).
+(`src/security_model.rs`, `src/bin/hkdfguard.rs`), and `statvfs`, `statfs`
+and `fstatfs` (`src/secure_file.rs`).
 
 - **Out-parameters are zeroed structs.** All-zero is valid for these:
   their fields are integers and null pointers.
@@ -134,31 +139,25 @@ retried.
 
 ### Ephemeral key pages (`src/provider/ephemeral.rs`)
 
-The one `unsafe impl` and the only raw-pointer arithmetic.
+Since 0.9.3 each `KeyPage` is a `SecurePages` mapping (see "Encrypt and
+decrypt (0.9.3)"), which does the mapping, the advice, the wipe and the
+unmap. What is left here:
 
-- **`mmap` result checked against `MAP_FAILED`** before use. The page is
-  never unmapped, so a pointer into it can't dangle.
 - **`block(i)` asserts `i < len / 32`** before forming `&mut [u8; 32]` at
-  `base + i * 32`. The alignment needed is 1, and `&mut self` behind the
-  store's mutex makes it the only reference. Block 0 holds the page's
-  marker, which `intact()` reads to recognise a page the kernel wiped in a
-  forked child; `slot(i)`, safe code over it, is block `i + 1` and asserts
-  `i < slots()`. (Until 0.9.2 `slot(i)` formed the reference itself.)
-- **`discard` wipes and unmaps a page** (0.9.2, for a forked child that
-  inherited its parent's pages). It takes `self` by value, so the borrow
-  checker has already ended every `&mut` that `slot()` handed out; the
-  zeroing covers exactly `base..base+len`, the mapping `new` created, and
-  nothing refers to it after `munmap`.
-- **`MADV_DONTDUMP`, `MADV_WIPEONFORK` and `getpid`** (0.9.2) take only
-  the mapping's own range, or nothing. Since 0.9.2 either `madvise`
-  failing unmaps the page -- just mapped, empty, referred to by nothing
-  yet -- and fails the key's creation.
-- **`prctl(PR_GET_DUMPABLE)`** (after 0.9.2, `still_hardened`) takes no
-  pointers.
-- **`unsafe impl Send for KeyPage`.** It holds a raw pointer, but every
-  `KeyPage` is reached only through the store's `Mutex`, so it is never
-  shared between threads unsynchronised. It is not `Sync`, and nothing
-  needs it to be.
+  `base + i * 32`, where `base` and `len` are the mapping's. The alignment
+  needed is 1, and `&mut self` behind the store's mutex makes it the only
+  reference. Block 0 holds the page's marker, which `intact()` reads to
+  recognise a page the kernel wiped in a forked child; `slot(i)`, safe
+  code over it, is block `i + 1` and asserts `i < slots()`.
+- **`discard`** (for a forked child that inherited its parent's pages)
+  drops the `SecurePages`, whose `Drop` wipes and unmaps it. It takes
+  `self` by value, so the borrow checker has already ended every `&mut`
+  that `slot()` handed out.
+- **`getpid`** (how the store notices it is in a forked child) and
+  **`prctl(PR_GET_DUMPABLE)`** (`still_hardened`) take no pointers.
+
+`KeyPage` has no `unsafe impl` of its own: it is `Send` through
+`SecurePages`. (0.9.2's `unsafe impl Send for KeyPage` went with the move.)
 
 ### Process state (`src/lib.rs`, `src/bin/hkdfguard.rs`)
 
@@ -216,10 +215,18 @@ slab, and (moved here from `provider/ephemeral.rs`) the ephemeral KEKs.
   (`unmap_pending_secretmem_in_child`) unmaps it: the handler reads the
   two atomics and calls `munmap`, all async-signal-safe, on a range that
   is this process's own reservation either way (the inaccessible pages, or
-  the secretmem mapping). One secretmem mapping is made at a time (a
-  mutex), so one pending range is enough; if the handler can't be
-  registered, secretmem is refused. A test forks in the window and has the
-  child ask `msync` whether the range is mapped.
+  the secretmem mapping). It then stores zero to both atomics and frees
+  the one-mapping-at-a-time flag (second December 2026 review, F11), so a
+  child of the child never unmaps the same address again, by then perhaps
+  another mapping, and the child's own next secretmem mapping doesn't
+  wait for ever. That flag is an atomic, not a `Mutex`, because only an
+  atomic can be set free in the child by the handler. One secretmem
+  mapping is made at a time, so one pending range is enough; if the
+  handler can't be registered, secretmem is refused. A test forks in the
+  window and has the child report whether the range is still mapped,
+  whether anything is still pending, whether it can map again, and,
+  first, whether a grandchild keeps a mapping the child made at the old
+  range's address.
 - **`madvise`, `mlock`** take the usable range of the object's own
   mapping. `locked` is set only after `mlock` succeeds; `munlock` in
   `Drop` runs only if it is set.
@@ -444,7 +451,8 @@ In tests only (`src/delivery/review.rs`), four more blocks: volatile
 writes and reads of the test thread's own stack, to scrub it and then
 scan its dead frames, and a `flock` on a descriptor the test owns.
 
-What was not done: the delivery tests were not run under Miri. They need
+What was not done: apart from `delivery::wiped_stack` (see "Miri
+results"), the delivery tests were not run under Miri. They need
 real files, locks and a clock, and an ML-DSA-87 signature takes Miri
 minutes; the new blocks are covered by the review above and, natively,
 by the tests in `src/delivery/tests.rs`, `src/delivery/wiped_stack.rs`
@@ -471,11 +479,60 @@ The same fixes removed by-value returns of key material (`crypto::unwrap`
 and its relatives are now test-only); that code has no `unsafe` in it, and
 its check is the stack scan in `tests/security_review_2026_12.rs`.
 
+### After the second December 2026 review
+
+Its fixes added 25 `unsafe` blocks and removed none:
+
+- the audit trail's stream socket (F10): five, and `listen(2)` in its
+  tests (below);
+- `rewrap`'s owner and group check (F9): `geteuid` and `getegid`, and two
+  `getgroups` calls made as `CallerIdentity::current` makes them (a
+  count, then a `Vec` of that length, and only what the call reports is
+  read);
+- the CLI's key-folder descriptor (F17): ten, below;
+- `key_dir::Lock::try_take` (N8): `flock` with `LOCK_EX | LOCK_NB` on a
+  descriptor the `Lock` will own, `EINTR` retried, as `wait_for`'s;
+- the FUSE check of directories (F14): `statfs` by path, with a zeroed
+  out-parameter (see "System calls with out-parameters");
+- in tests, `geteuid` twice and a `flock` that holds a service's delivery
+  lock.
+
+**Path walks by descriptor.** `secure_file::stat_without_links`, which
+`verify_opened` uses to confirm an opened file is the one resolved,
+walks a path from `/` with `openat(O_PATH | O_NOFOLLOW)`, one component
+at a time. Each name is a `CString` (a NUL byte is refused first), each
+descriptor comes from `openat` and is owned at once by a `File`, which
+closes it, and the previous one is dropped only after the next `openat`
+returned. The CLI's key-folder helpers (`open_key_folder`, `stat_at`,
+`open_at`, `remove_created_at`, `link_opened_at`, and `renameat` in
+`publish_key_file`) work the same way: the folder is opened once with
+`O_DIRECTORY | O_NOFOLLOW` and confirmed by `verify_opened`, and every
+later `fstatat`, `openat`, `linkat`, `unlinkat` and `renameat` takes that
+descriptor, which lives for the whole command, and a NUL-terminated name.
+`openat`'s mode is read only with `O_CREAT`; `fstatat` fills a zeroed
+`stat`. The `/proc/self/fd/<n>` path given to `linkat` names a descriptor
+the caller holds open.
+
+### The audit trail's stream socket (December 2026 review, F10)
+
+`send_stream` (`src/audit.rs`) sends a record over a new connection when
+`/dev/log` is a stream socket, which `std` can't do without blocking.
+
+| Invariant | Why it holds |
+|---|---|
+| **A zeroed `sockaddr_un` is a valid value**, and the path copied into `sun_path` leaves its terminating NUL. | The struct is integers and a byte array. Paths that are empty, hold a NUL, or don't fit with a terminator are refused before the copy. |
+| **The descriptor from `socket(2)` is owned once.** | It is wrapped in an `OwnedFd` at once, after the error check, and closed when that drops, on every path. |
+| **`connect(2)` reads only the address it is given.** | A live local, with its own size as the length. |
+| **`send(2)` reads only the record.** | A live `Vec` and its length. `MSG_NOSIGNAL`: a peer that has gone raises no `SIGPIPE` in the host. |
+
+The socket is `SOCK_NONBLOCK | SOCK_CLOEXEC`, so the call never waits,
+and a forked or exec'd child inherits nothing. The tests (`audit::tests`)
+call `listen(2)` again on a listener they own, to shrink its backlog.
+
 ### Calls with no preconditions
 
 `geteuid`, `getuid`, `getegid`, `getpid` and `sysconf` take no pointers
-and can't fail. 35 of the 129 `unsafe` blocks under `src/` (86 at 0.9.1)
-are only these. (`getpid` is how the ephemeral store and the PKCS#11 module
+and can't fail. 35 of the 247 `unsafe` blocks under `src/` are only these. (`getpid` is how the ephemeral store and the PKCS#11 module
 registry notice they are in a forked child.)
 
 ### Tests only
@@ -491,26 +548,33 @@ harness.
 
 ## Miri results
 
-For 0.9.3 (2026-12-14), the modules whose `unsafe` code is new or moved
-were run; for 0.9.2 (2026-11-19, nightly `rustc 1.102.0-nightly (65ce8611f
-2026-11-18)`), the modules whose `unsafe` code changed or which exercise
-it were run again; the others are as 0.9.1 left them. Miri found nothing
-in 0.9.3.
+For 0.9.4 (2026-12-18, nightly `rustc 1.102.0-nightly (995a63205
+2026-12-14)`), every module below was run again, with `key_dir`,
+`provider::external_secret` and `delivery::wiped_stack` run under Miri
+for the first time. Miri found nothing. Earlier runs: 0.9.3 (2026-12-14)
+the modules whose `unsafe` code was new or moved, 0.9.2 (2026-11-19) the
+modules whose `unsafe` code changed, and 0.9.1 the rest.
 
-| Module | Under Miri | Notes |
+| Module | Under Miri (0.9.4) | Notes |
 |---|---|---|
-| `secure_pages` | 1 passed (0.9.3) | 2026-12-14, nightly `cargo 1.102.0-nightly (f93c676e3 2026-11-15)`. The mapping, its zeroed start and `contains`; the 2 tests of advice, guard pages and locking need system calls Miri lacks and aren't built under it |
-| `provider::ephemeral` | 13 passed (0.9.3) | Again after its pages moved onto `secure_pages`: the mapping, `block()` and `slot()`, the marker check, and the forked-child store's `discard` |
-| `aead::keys` | 2 passed (0.9.3) | The budget counter and registry. `aead::format` has no `unsafe` code; the session tests (`aead::tests`) need `mlock`, `pthread_atfork`, `clock_gettime(CLOCK_BOOTTIME)`, threads and real key files, which Miri can't run: for `aead::cache` and `aead::slab` the review above is the check, with the fork, smaps and soak tests under the ordinary build |
-| C ABI (`ffi_tests`) | 65 passed (0.9.2) | 4 ignored under Miri: 3 assert wall-clock speed, 1 needs the passwd database. About 20 minutes. Includes the secret functions and their in-place unwrap |
-| `provider::ephemeral` | 13 passed (after 0.9.2) | Run again on 2026-11-20 (nightly `6905905bb 2026-11-19`) after the page marker and `block()` were added. Includes the `mmap` pages, `block()` and `slot()`, the marker check, and the forked-child store's `discard` |
-| `key_file` | 46 passed (0.9.2) | 3 ignored: 2 need the passwd database, 1 makes a FIFO. About 80 minutes |
-| `secure_file` | 25 passed (0.9.2) | 3 ignored: 1 makes a FIFO, 2 set a real ACL |
-| `security_model` | 8 passed (0.9.2) | 4 ignored: they need the passwd or group database. First run under Miri in 0.9.2 |
-| `payload` | 8 passed (0.9.1) | |
-| `crypto` | 31 passed (0.9.1) | About an hour: AES-GCM and HMAC fully interpreted. No `unsafe` code of its own |
-| `provider::tpm_key_file` | 7 passed (0.9.1) | |
-| `audit` | 10 passed (0.9.1) | 1 ignored: opens a Unix datagram socket |
+| C ABI (`ffi_tests`) | 66 passed | 4 ignored: 3 assert wall-clock speed, 1 needs the passwd database. About 15 minutes. Includes the secret functions and their in-place unwrap |
+| `key_file` | 47 passed | 4 ignored: 2 need the passwd database, 1 makes a FIFO, 1 reads `/proc` and `/dev`. About two hours |
+| `crypto` | 43 passed | 1 ignored: it prints the known-answer values and checks nothing. About two hours: AES-GCM and HMAC fully interpreted. No `unsafe` code of its own |
+| `provider::external_secret` | 33 passed | First run under Miri. About 13 minutes |
+| `secure_file` | 28 passed | 4 ignored: 2 set an extended attribute (a real ACL), 1 makes a FIFO, 1 needs real file ownership and the read-only-mount seam |
+| `audit` | 15 passed | 4 ignored: they open Unix datagram or stream sockets. About 5 minutes |
+| `provider::ephemeral` | 13 passed | The mapping, `block()` and `slot()`, the marker check, and the forked-child store's `discard`. About 5 minutes |
+| `payload` | 10 passed | |
+| `security_model` | 9 passed | 5 ignored: they look users or groups up through NSS |
+| `provider::tpm_key_file` | 7 passed | |
+| `aead::keys` | 2 passed | The budget counter and registry. `aead::format` has no `unsafe` code; the session tests (`aead::tests`) need `mlock`, `pthread_atfork`, `clock_gettime(CLOCK_BOOTTIME)`, threads and real key files, which Miri can't run: for `aead::cache` and `aead::slab` the review above is the check, with the fork, smaps and soak tests under the ordinary build |
+| `key_dir` | 2 passed | First run under Miri. 2 ignored: the lock opens with flags Miri doesn't support, and the writer `fsync`s a directory. For `flock` and the atomic write the review above is the check |
+| `delivery::wiped_stack` | 2 passed | First run under Miri: the closure's result and a panic come back. 4 ignored: 2 fork, and 2 test the protected stack failing, which under Miri `run` never builds (see "`cfg(miri)` accommodations") |
+| `secure_pages` | 1 passed | The mapping, its zeroed start and `contains`; the 2 tests of advice, guard pages and locking need system calls Miri lacks and aren't built under it |
+
+Six `cfg_attr(miri, ignore)` marks were added for this run, in
+`key_dir` and `delivery::wiped_stack`, so that each module runs to the
+end under Miri instead of stopping at the first unsupported call.
 
 **What the 0.9.2 run found.** One Stacked Borrows violation, in a test,
 not the library: `ffi_secret_round_trip_and_contract` passed one buffer
@@ -522,7 +586,7 @@ tests that look this user up through NSS, which Miri can't, now skip
 under it like the other passwd-dependent tests.
 
 **What Miri can't reach.** It interprets Rust, so calls into C are
-outside it: the NSS lookups, `statvfs`, `fstatfs`, the xattr calls, `flock`,
+outside it: the NSS lookups, `statvfs`, `statfs`, `fstatfs`, the xattr calls, `flock`,
 `prctl`, `setrlimit`, `madvise`, `mlock`, `mprotect`, `memfd_secret`,
 `pthread_atfork`, `mkfifo`, `fork`, Unix
 sockets, and the TPM and PKCS#11 libraries. For
@@ -538,13 +602,19 @@ that ships has them:
 - `secure_file::open_checked` opens without `O_NONBLOCK | O_NOCTTY`,
   which Miri doesn't support. Neither changes how a regular file opens.
 - `harden_process_impl` runs `harden_steps` with no system calls.
-- The ephemeral key page skips `madvise` and `mlock`, which Miri can't
-  call, and `still_hardened` skips its `prctl` check. In a real build a
-  failed `madvise` fails the key's creation.
+- `SecurePages` uses a mapping as mapped: no guard pages, advice,
+  locking or `memfd_secret`, none of which Miri supports, and `lock`
+  reports success. The ephemeral store's `still_hardened` skips its
+  `prctl` check. In a real build a failed `madvise` fails the mapping.
+- `wiped_stack::run` calls its closure on the calling thread: Miri has
+  no `pthread_attr_setstack`. The closure's own code is still checked.
+- `stat_without_links` is `symlink_metadata`, the last component not
+  followed: Miri has no `openat`.
 - `security_model`'s lookups report no such user or group.
-- `check_filesystem` skips `fstatfs` and passes every file: no test file
-  is on a FUSE mount except in the one test that looks for one, which
-  Miri doesn't build.
+- `check_filesystem` skips `fstatfs` and passes every file, and the
+  directory walk skips `statfs` and passes every directory: no test file
+  or directory is on a FUSE mount except in the tests that look for one
+  or pretend to, which Miri doesn't build.
 - `on_read_only_mount` reports no read-only mount, the answer for every
   test directory.
 - `acl_grants_of_file` and `acl_grants_of_path` report no ACL, and
@@ -560,13 +630,16 @@ require (see `src/test_tmp.rs`):
 rustup component add miri --toolchain nightly
 export HKDFGUARD_TEST_TMPDIR=$HOME/.cache/hkdfguard-test-tmp   # 0700, private chain
 export MIRIFLAGS=-Zmiri-disable-isolation
-for m in ffi_tests payload:: crypto:: provider::ephemeral provider::tpm_key_file key_file:: secure_file:: security_model:: audit:: secure_pages:: aead::keys::; do
+for m in ffi_tests payload:: crypto:: provider::ephemeral provider::tpm_key_file key_file:: secure_file:: security_model:: audit:: secure_pages:: aead::keys:: key_dir:: provider::external_secret delivery::wiped_stack; do
     cargo +nightly miri test --lib "$m" -- --test-threads=1
 done
 ```
 
 One Miri process per module, because Miri stops the whole test binary at
-the first unsupported operation. A full pass takes several hours. Every
+the first unsupported operation. A full pass takes several hours run one
+after another. Modules can run in parallel, each with its own
+`CARGO_TARGET_DIR`; don't copy one target directory to make another,
+because build scripts record absolute paths in it. Every
 directory above `HKDFGUARD_TEST_TMPDIR` must be writable by its owner
 only (`~/.cache` included: a `002` umask leaves it group-writable, and
 the tests then refuse to start).

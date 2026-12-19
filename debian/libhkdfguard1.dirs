@@ -2,3 +2,5 @@ etc/hkdfguard
 var/lib/hkdfguard/tpm
 var/lib/hkdfguard/delivery
 var/lib/hkdfguard/delivery/state
+etc/hkdfguard/keys
+var/lib/hkdfguard/keys

@@ -68,20 +68,49 @@ pub(crate) fn running_as_root() -> bool {
 /// may be able to change it or anything above it.
 #[cfg_attr(not(feature = "tpm2"), allow(dead_code))]
 pub(crate) fn checked(kind: &Kind, configured: &Path) -> Result<PathBuf> {
-    let dir = match std::fs::canonicalize(configured) {
-        Ok(dir) => dir,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(Error::Provider(format!(
-                "{} {} does not exist. {}",
-                kind.noun,
-                configured.display(),
-                (kind.how_to_create)(configured)
-            )));
+    resolve(kind, configured, key_owner()?).map_err(|refusal| Error::Provider(refusal.into_message()))
+}
+
+/// Why [`resolve`] refused a directory, with the message to give.
+#[derive(Debug)]
+pub(crate) enum DirRefusal {
+    /// It isn't there: the message says how to create it.
+    Missing(String),
+    /// Someone `owner` doesn't trust could change it, or what its path names.
+    Untrusted(String),
+    /// The path can't be followed (`ENOTDIR`, `EACCES`, `ELOOP`).
+    Unresolvable(String),
+}
+
+impl DirRefusal {
+    pub(crate) fn into_message(self) -> String {
+        match self {
+            DirRefusal::Missing(m) | DirRefusal::Untrusted(m) | DirRefusal::Unresolvable(m) => m,
         }
-        Err(e) => return Err(Error::Provider(format!("{} {}: {e}", kind.noun, configured.display()))),
+    }
+}
+
+/// Resolves `configured` as the kernel would, judging every directory a
+/// lookup happens in on the way -- the ones the path passes through and
+/// the ones its symbolic links live in -- and then the directory reached,
+/// with all of its ancestors, under `owner`. Never canonicalizes first: a
+/// link whose directory someone else can write could be retargeted to a
+/// directory of their choosing after the check.
+pub(crate) fn resolve(kind: &Kind, configured: &Path, owner: Owner) -> std::result::Result<PathBuf, DirRefusal> {
+    use crate::secure_file::{check_dir_chain, resolve_trusted};
+    let missing = || {
+        DirRefusal::Missing(format!("{} {} does not exist. {}", kind.noun, configured.display(), (kind.how_to_create)(configured)))
     };
-    crate::secure_file::check_dir_chain(&dir, key_owner()?)
-        .map_err(|e| Error::Provider(format!("{} {} can't be trusted: {e}", kind.noun, dir.display())))?;
+    let untrusted = |dir: &Path, e: std::io::Error| DirRefusal::Untrusted(format!("{} {} can't be trusted: {e}", kind.noun, dir.display()));
+    let dir = match resolve_trusted(configured, &owner) {
+        Ok(Some(dir)) => dir,
+        Ok(None) => return Err(missing()),
+        // A trust refusal carries no OS error.
+        Err(e) if e.raw_os_error().is_none() => return Err(untrusted(configured, e)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(missing()),
+        Err(e) => return Err(DirRefusal::Unresolvable(format!("{} {}: {e}", kind.noun, configured.display()))),
+    };
+    check_dir_chain(&dir, owner).map_err(|e| untrusted(&dir, e))?;
     Ok(dir)
 }
 
@@ -97,12 +126,32 @@ pub(crate) const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs
 /// An exclusive `flock` on a lock file, held while a directory's files are
 /// created, replaced or deleted, so each such operation is one step as far
 /// as every other process doing the same is concerned. Readers that only
-/// ever see whole files don't take it. Released when dropped (the
-/// descriptor closes). The wait is bounded: after `wait` it fails, saying
+/// ever see whole files don't take it. Released when dropped, explicitly
+/// (see [`release`]). The wait is bounded: after `wait` it fails, saying
 /// so.
 #[derive(Debug)]
 pub(crate) struct Lock {
-    _file: std::fs::File,
+    file: std::fs::File,
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        release(&self.file);
+    }
+}
+
+/// Releases a `flock` taken on `file`, before the descriptor closes.
+/// Closing alone is not enough: the lock belongs to the open file, which a
+/// child forked while the lock was held shares through its copy of the
+/// descriptor. Some other thread of the process may fork at any time (the
+/// library runs inside its caller's process), and the child would then go
+/// on holding the lock after its holder had finished, until it exited or
+/// exec'd. `LOCK_UN` releases it for every copy.
+pub(crate) fn release(file: &std::fs::File) {
+    // SAFETY: `file` is an open descriptor for the life of this call. A
+    // failure leaves the lock to be released when the descriptor closes,
+    // as before; there is nothing better to do with it.
+    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
 }
 
 impl Lock {
@@ -124,12 +173,30 @@ impl Lock {
     /// `wait` for another holder. `what` names the lock at the start of the
     /// timeout message ("the TPM key directory's lock"), and `held_for`
     /// says what a process holding it is doing.
+    /// Takes the lock on `file` if nobody holds it, without waiting:
+    /// `Ok(None)` when someone does.
+    #[cfg_attr(not(feature = "delivery"), allow(dead_code))]
+    pub(crate) fn try_take(file: std::fs::File) -> std::io::Result<Option<Lock>> {
+        loop {
+            // SAFETY: `file` is an open descriptor for the life of this call.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                return Ok(Some(Lock { file }));
+            }
+            let e = std::io::Error::last_os_error();
+            match e.raw_os_error() {
+                Some(libc::EINTR) => {}
+                Some(libc::EWOULDBLOCK) => return Ok(None),
+                _ => return Err(e),
+            }
+        }
+    }
+
     pub(crate) fn wait_for(file: std::fs::File, path: &Path, what: &str, held_for: &str, wait: std::time::Duration) -> Result<Lock> {
         let deadline = std::time::Instant::now() + wait;
         loop {
             // SAFETY: `file` is an open descriptor for the life of this call.
             if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-                return Ok(Lock { _file: file });
+                return Ok(Lock { file });
             }
             let e = std::io::Error::last_os_error();
             match e.raw_os_error() {
@@ -372,8 +439,31 @@ mod tests {
         assert!(e.contains("can't be trusted"), "{e}");
     }
 
+    // F12 of the December 2026 review: the directories a path's symbolic
+    // links live in decide what it names, and were never judged -- the
+    // path was canonicalized first and only its end checked.
     #[test]
     #[serial]
+    fn a_key_directory_reached_through_a_link_others_could_retarget_is_refused() {
+        let _policy = TestPolicy::minimal();
+        let trusted = crate::secure_file::private_tempdir();
+        let shared = crate::secure_file::private_tempdir();
+        let link = shared.path().join("keys");
+        std::os::unix::fs::symlink(trusted.path(), &link).unwrap();
+        assert!(checked(&KIND, &link).is_ok(), "the link's directory is private: fine");
+        chmod(shared.path(), 0o777); // anyone could now point `keys` elsewhere
+        let e = checked(&KIND, &link).map(|_| ()).map_err(message);
+        chmod(shared.path(), 0o700);
+        let e = e.expect_err("a link in a directory others can write must be refused");
+        assert!(e.contains("test key directory") && e.contains("can't be trusted"), "{e}");
+        // Absent beyond the link: still "does not exist", with how to create it.
+        let e = message(checked(&KIND, &link.join("missing")).unwrap_err());
+        assert!(e.contains("does not exist. Create "), "{e}");
+    }
+
+    #[test]
+    #[serial]
+    #[cfg_attr(miri, ignore = "opens with flags Miri doesn't support (0x900)")]
     fn the_lock_is_its_owner_s_file_and_the_wait_for_it_is_bounded() {
         let _policy = TestPolicy::minimal();
         let dir = crate::secure_file::private_tempdir();
@@ -402,8 +492,48 @@ mod tests {
         assert!(e.contains("is not a regular file"), "{e}");
     }
 
+    // The December 2026 Docker run: a delivery test found its service's
+    // lock still held after the delivery that took it had returned. A test
+    // on another thread had forked meanwhile, and the child's copy of the
+    // descriptor kept the lock.
     #[test]
     #[serial]
+    #[cfg_attr(miri, ignore = "forks, which Miri can't")]
+    fn a_child_forked_while_the_lock_is_held_does_not_keep_it() {
+        let _policy = TestPolicy::minimal();
+        let dir = crate::secure_file::private_tempdir();
+        let short = std::time::Duration::from_millis(120);
+        let held = Lock::acquire(&KIND, dir.path(), short).unwrap();
+        let mut fds = [0; 2];
+        // SAFETY (test only): a two-element array for pipe to fill.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // SAFETY (test only): the child calls only read and _exit, both
+        // async-signal-safe, so forking a threaded process is sound here.
+        let child = unsafe { libc::fork() };
+        assert!(child >= 0, "fork: {}", std::io::Error::last_os_error());
+        if child == 0 {
+            let mut byte = 0u8;
+            // SAFETY: in the child, a descriptor it inherited and a one-byte buffer.
+            unsafe {
+                libc::read(fds[0], (&mut byte as *mut u8).cast(), 1);
+                libc::_exit(0);
+            }
+        }
+        drop(held);
+        let retaken = Lock::acquire(&KIND, dir.path(), short);
+        // SAFETY (test only): descriptors this test owns, and its own child.
+        unsafe {
+            libc::write(fds[1], [0u8].as_ptr().cast(), 1);
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+            libc::waitpid(child, std::ptr::null_mut(), 0);
+        }
+        retaken.expect("released by its holder, the lock is free while the child still has its descriptor");
+    }
+
+    #[test]
+    #[serial]
+    #[cfg_attr(miri, ignore = "fsyncs a directory, which Miri can't")]
     fn the_writer_never_leaves_a_partial_file_and_replaces_only_when_asked() {
         let _policy = TestPolicy::minimal();
         let dir = crate::secure_file::private_tempdir();

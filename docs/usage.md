@@ -55,9 +55,9 @@ sudo hkdfguard provision -sn com.company.orders
 #    by your secrets pipeline, into a key file the service's group may read.
 #    Under production the key file's folder, and every folder above it, must
 #    be owned by root or a deployer -- not a StateDirectory= the service owns.
-sudo install -d -m 0755 -o root -g root /var/lib/orders
+sudo install -d -m 0755 -o root -g root /var/lib/hkdfguard/keys/orders
 printf '%s' "$DEK_B64" | sudo hkdfguard wrap \
-    -kf /var/lib/orders/dek.wrapped -sn com.company.orders --dek-stdin -g orders
+    -kf /var/lib/hkdfguard/keys/orders/dek.wrapped -sn com.company.orders --dek-stdin -g orders
 
 # 3. The service (the application) only reads the key file and unwraps it.
 ```
@@ -89,7 +89,7 @@ hkdfguard provision --service-name|-sn <name>
 hkdfguard wrap --key-file-path|-kf <path> --service-name|-sn <name> \
                (--dek-stdin | --dek-file <path> | --dek-envelope-stdin | --dek-envelope-file <path>) \
                [--group|-g <name>] [--fingerprint|-fp <64 hex chars>] [--force|-f]
-hkdfguard rewrap --key-file-path|-kf <path> --service-name|-sn <name>
+hkdfguard rewrap --key-file-path|-kf <path> --service-name|-sn <name> [--fingerprint|-fp <64 hex chars>]
 hkdfguard retire --service-name|-sn <name> --fingerprint|-fp <64 hex chars>
 hkdfguard decrypt --key-file-path|-kf <path> --service-name|-sn <name> \
                   --algorithm|-alg <aesgcm256|chachapoly> \
@@ -101,7 +101,7 @@ hkdfguard decrypt --key-file-path|-kf <path> --service-name|-sn <name> \
 | Option | Meaning |
 |---|---|
 | `--service-name`, `-sn` | The service whose KEK is used |
-| `--key-file-path`, `-kf` | Where `wrap` writes the wrapped DEK (mode `0600`, owned by whoever runs the command). No symbolic link may be in the path above the file, and no folder above it, up to `/`, may be writable by group or others -- sticky folders such as `/tmp` included, since `hkdfguard_open_file` refuses a key file there (`-39`). Checked before the DEK is read. Under the developer model only the folders' modes are checked, not who owns them; under production each folder must be owned by root or a deployer, and may be group-writable only through a deployer group (a `root:hkdfguard-deployers 2775` folder), exactly as the library will check it. |
+| `--key-file-path`, `-kf` | Where `wrap` writes the wrapped DEK (mode `0600`, owned by whoever runs the command). No symbolic link may be in the path above the file, and no folder above it, up to `/`, may be writable by group or others -- sticky folders such as `/tmp` included, since `hkdfguard_open_file` refuses a key file there (`-39`). Checked before the DEK is read. Under the developer model only the folders' modes are checked, not who owns them; under production each folder must be owned by root or a deployer, and may be group-writable only through a deployer group (a `root:hkdfguard-deployers 2775` folder), exactly as the library will check it. The file must also be beneath a folder the policy allows key files in (`key_files.roots`; by default `/etc/hkdfguard/keys` and `/var/lib/hkdfguard/keys`), or `hkdfguard_open_file` refuses it (`-40`); that is checked before the DEK is read too. |
 | `--dek-stdin` | Read the DEK, base64 of exactly 32 bytes, from standard input |
 | `--dek-file <path>` | Read the DEK from a file: a regular file, not a symlink and not reached through one, owned by root or you, mode `0400` or `0600`, in a folder that -- with every folder above it, up to `/` -- is owned by root or you and not writable by group or others, sticky folders such as `/tmp` included (a sticky folder on a read-only mount is exempt), and no POSIX ACL entry giving anyone else access |
 | `--dek-envelope-stdin`, `--dek-envelope-file <path>` | Read the DEK from a signed envelope instead: see [Delivering a DEK in an envelope](#delivering-a-dek-in-an-envelope). `wrap` takes exactly one of the four DEK sources; two, or none, is an invalid command line |
@@ -168,30 +168,47 @@ variable, and never export it: every child process, and
 instead:
 
 ```sh
-printf '%s' "${VALUE#enc::v*::}" | hkdfguard decrypt -kf /var/lib/orders/key.bin \
+printf '%s' "${VALUE#enc::v*::}" | hkdfguard decrypt -kf /var/lib/hkdfguard/keys/orders/key.bin \
     -sn com.company.orders -alg aesgcm256 -sid ConnectionStrings:Db --value-stdin --raw | consumer
 ```
 
 `rewrap` re-wraps a key file in place under the KEK the service resolves
 to now: the same DEK, with the same `dek_created_at`, in a new payload
-(new salt, nonce and ciphertext). It is for KEK rotation and provider
-migration, and it is not DEK rotation. The DEK never leaves the library,
-which unwraps and re-wraps it in protected memory
-(`hkdfguard_rewrap_dek`). The file is replaced atomically: the new payload
-is written to a temporary file beside it, flushed, given the old file's
-owner, group and mode, renamed over it, and the folder flushed. The old
-file is then overwritten. A failure at any step leaves the original
-untouched and no temporary file behind. Who may run it, and which folders
-it writes in, follow `wrap --force`'s rules. It prints one line: the file,
-the old and new KEK fingerprints, and `dek_created_at` in RFC 3339 UTC.
-Audit event 1016 records it, with the key file. A process with a session
-on the file picks up the new payload at its next refresh, to the same DEK,
-and its encryption budget carries on. To move every key file off a KEK,
-re-wrap each one, then `retire` the old KEK: the old payloads stop
-opening.
+(new salt, nonce and ciphertext). It is for moving a service's key files
+to a new KEK, and it is not DEK rotation. The DEK never leaves the
+library, which unwraps and re-wraps it in protected memory
+(`hkdfguard_rewrap_dek`).
+
+A file already under the service's current KEK has nothing to re-wrap.
+`rewrap` leaves it alone and exits 1, saying so: usually the new KEK was
+never created, and the next step must not be deleting the old one. With
+`--fingerprint` naming that KEK it exits 0 instead, so a loop over key
+files can be run again safely. With `--fingerprint`, nothing is
+re-wrapped unless the service's current KEK is the one given; the
+provider isn't asked to unwrap anything.
+
+The file is replaced atomically: the new payload is written to a
+temporary file beside it, flushed, given the old file's owner and group,
+renamed over it, and the folder flushed. Its mode is the old file's,
+restricted to owner read/write and group read with owner read always set:
+`0400` stays `0400`, `0440` stays `0440`, `0644` becomes `0640`. Only
+root, or the file's owner while a member of its group, can do that; anyone
+else is refused before any provider is reached. The old file is then
+overwritten. A failure at any step leaves the original untouched and no
+temporary file behind. Who may run it, and which folders it writes in,
+follow `wrap --force`'s rules. It prints one line: the file, the old and
+new KEK fingerprints, and `dek_created_at` in RFC 3339 UTC. Audit event
+1016 records it, with the key file, once the file has been replaced; a
+re-wrap whose file could not be written is recorded as event 2005 naming
+the file instead. A process with a session on the file picks up the new
+payload at its next refresh, to the same DEK. Its encryption budget
+carries on once it has counted 2^16 encryptions; below that, the count
+starts again (README, "Encryption budget"). The two fingerprints must differ before the old KEK is
+deleted: deleting a KEK makes every payload still under it unrecoverable.
+README, "Rotating or moving a KEK", gives the procedure.
 
 ```sh
-hkdfguard rewrap -kf /etc/orders/key.bin -sn com.company.orders
+hkdfguard rewrap -kf /etc/hkdfguard/keys/orders/key.bin -sn com.company.orders -fp <the new KEK's fingerprint>
 ```
 
 `retire` permanently deletes the service's KEK, and with it every DEK
@@ -439,7 +456,7 @@ to a key of their own.
 Then, for each DEK, as root or a deployer:
 
 ```sh
-sudo hkdfguard wrap -kf /var/lib/orders/dek.wrapped -sn com.company.orders \
+sudo hkdfguard wrap -kf /var/lib/hkdfguard/keys/orders/dek.wrapped -sn com.company.orders \
     --dek-envelope-file /run/deploy/dek.envelope -g orders
 ```
 
@@ -555,10 +572,16 @@ wrote, or is not the key given to `seal-dek` as `--signer-public-key`.
   then be delivered again, one hour at most by default. Someone who is
   neither root nor a deployer cannot change the file.
 - **Deliver a service's envelopes in the order they were sealed.** An
-  envelope older than the last one accepted is refused
-  (`ENVELOPE_REPLAYED`). Those sealed in the same second may arrive in any
-  order. The state is per service, not per key file: a service with several
-  key files shares one sequence.
+  envelope older than the newest one accepted is refused
+  (`ENVELOPE_REPLAYED`): delivering it would replace a newer DEK with an
+  older one. Those sealed in the same second may arrive in any order. The
+  state is per service, not per key file: a service with several key files
+  shares one sequence.
+- **Keep the sealing machine's clock right.** An envelope dated ahead of
+  the host's clock (by up to `clock_skew_seconds`) is accepted. Until the
+  host's clock reaches that envelope's time, every envelope sealed by a
+  correct clock is older than it, and is refused. The refusal names the
+  time at which deliveries resume.
 - **Use a signer key for delivery envelopes and nothing else**, and never
   pin a key that has any other use. An envelope's signature is told apart
   from any other by a label at the front of the signed bytes, which protects
@@ -640,6 +663,7 @@ wrote, or is not the key given to `seal-dek` as `--signer-public-key`.
 | -37 | `HKDFGUARD_ERR_FILE_PLAINTEXT_KEY` | `hkdfguard_open_file`: the file looks like an **unwrapped** DEK (32 raw bytes, optionally followed by one line ending (LF or CRLF), or its base64 or hex). Treat it as a key exposure: delete the file and rotate the DEK |
 | -38 | `HKDFGUARD_ERR_FILE_MALFORMED` | `hkdfguard_open_file`: the length is right but the contents aren't a wrapped DEK |
 | -39 | `HKDFGUARD_ERR_FILE_UNTRUSTED` | `hkdfguard_open_file`: the file, or a directory above it (or above a symlink to it), is owned by someone the security model doesn't trust, or writable by someone else, so someone else could have replaced it. Under production (the default) key files and their directories must be owned by root or a deployer, and group-writable only through a deployer group: a key file the service's own account owns is refused. Under developer, owned by the service or by root, with no group write. Either way, all the way up to `/`. Sticky directories are **not** trusted -- for key files or anything else the library reads: a key file anywhere under `/tmp`, `/var/tmp`, `/dev/shm` or another sticky, world-writable directory is refused, however private the directories beneath it (a read-only mount, such as a Kubernetes Secret volume, is fine) |
+| -40 | `HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS` | `hkdfguard_open_file` (and every function that reads a key file): the file's real path, every symlink resolved, is not beneath a folder the policy allows key files in -- `key_files.roots`, by default `/etc/hkdfguard/keys` and `/var/lib/hkdfguard/keys`. It was not opened. See [configuration](configuration.md#where-key-files-may-be) |
 
 Encrypt and decrypt add a band shared by every platform:
 
@@ -716,7 +740,7 @@ int main(void) {
      * file that holds a plaintext key instead. */
     uint8_t wrapped[HKDFGUARD_WRAPPED_MAX_LEN];
     int wrapped_len = sizeof(wrapped);
-    int rc = hkdfguard_open_file("/var/lib/orders/dek.wrapped", wrapped, &wrapped_len);
+    int rc = hkdfguard_open_file("/var/lib/hkdfguard/keys/orders/dek.wrapped", wrapped, &wrapped_len);
     if (rc == HKDFGUARD_ERR_FILE_PLAINTEXT_KEY) {
         fprintf(stderr, "the key file holds an UNWRAPPED key: delete it and rotate the DEK\n");
         return 1;

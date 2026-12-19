@@ -29,6 +29,16 @@
 //! group. Through NSS a directory (LDAP, sssd) group counts like a local
 //! one. Membership is looked up on every call, so removing a deployer makes
 //! the key files they own untrusted at once: redeploy those first.
+//!
+//! Whoever can write `/etc/passwd`, `/etc/group` or `/etc/nsswitch.conf`
+//! decides what those lookups say. So deployers count only while those
+//! three files, and every directory down to them, pass the rule the policy
+//! file does: owned by root and writable by nobody else, no ACL granting
+//! write. A container image that makes `/etc/passwd` group-writable for an
+//! arbitrary uid fails it, and then nobody is a deployer: root's key files
+//! are still trusted, and one warning names the file. A directory service
+//! `nsswitch.conf` names (LDAP, sssd) is the administrator's choice, and
+//! trusted as such.
 
 use crate::error::{Error, Result};
 use crate::policy;
@@ -97,6 +107,9 @@ pub(crate) struct Trust {
     model: SecurityModel,
     euid: libc::uid_t,
     deployers: Vec<DeployerGroup>,
+    // Whether the account databases may be believed: checked once, the
+    // first time a deployer is asked about.
+    accounts: std::sync::OnceLock<bool>,
 }
 
 impl Trust {
@@ -126,7 +139,7 @@ impl Trust {
                 deployers.push(vetted(name, group)?);
             }
         }
-        Ok(Trust { model, euid, deployers })
+        Ok(Trust { model, euid, deployers, accounts: std::sync::OnceLock::new() })
     }
 
     pub(crate) fn model(&self) -> SecurityModel {
@@ -142,13 +155,23 @@ impl Trust {
     // Whether `uid` is a direct member of a deployer group. A uid with no
     // passwd entry, or one that can't be looked up, is not.
     fn is_deployer(&self, uid: libc::uid_t) -> bool {
-        if self.deployers.is_empty() {
+        let deployers = self.deployers();
+        if deployers.is_empty() {
             return false;
         }
         let Ok(Some((name, primary_gid))) = lookup_user(uid) else {
             return false;
         };
-        is_deployer_by(&self.deployers, uid, &name, primary_gid, |n| lookup_uid(n).ok().flatten())
+        is_deployer_by(deployers, uid, &name, primary_gid, |n| lookup_uid(n).ok().flatten())
+    }
+
+    // The deployer groups, or none while the account databases they are
+    // read from fail the configuration-file rule.
+    fn deployers(&self) -> &[DeployerGroup] {
+        if self.deployers.is_empty() || !*self.accounts.get_or_init(account_databases_trusted) {
+            return &[];
+        }
+        &self.deployers
     }
 
     /// Test-only: this process's euid, its user name, and its primary gid.
@@ -185,6 +208,7 @@ impl Trust {
                 .iter()
                 .map(|(gid, members)| DeployerGroup { gid: *gid, members: members.iter().map(|m| m.as_bytes().to_vec()).collect() })
                 .collect(),
+            accounts: std::sync::OnceLock::new(),
         }
     }
 }
@@ -199,8 +223,48 @@ impl PrincipalTrust for Trust {
     }
 
     fn trusts_group_writer(&self, gid: u32) -> bool {
-        self.model == SecurityModel::Production && self.deployers.iter().any(|g| g.gid == gid)
+        self.model == SecurityModel::Production && self.deployers().iter().any(|g| g.gid == gid)
     }
+}
+
+/// The account databases NSS's `files` source reads, and what decides
+/// which sources are read.
+const ACCOUNT_DATABASES: [&str; 3] = ["passwd", "group", "nsswitch.conf"];
+
+// Whether `/etc` and the account databases in it pass the configuration-file
+// rule. Logs one warning per process, naming the file, when they don't.
+fn account_databases_trusted() -> bool {
+    use crate::secure_file::{check_location, config_owner, open_checked, FileRequirements, FORBID_GROUP_OTHER_WRITE};
+    #[cfg(test)]
+    let etc = test_accounts::etc().unwrap_or_else(|| "/etc".into());
+    #[cfg(not(test))]
+    let etc = std::path::PathBuf::from("/etc");
+    let rule = FileRequirements {
+        owner: Some(config_owner()),
+        forbidden_mode_bits: FORBID_GROUP_OTHER_WRITE,
+        follow_symlinks: true, // every link on the way was judged by check_location
+        allow_group_read_if_root_owned: false,
+    };
+    let problem = ACCOUNT_DATABASES.iter().find_map(|name| {
+        let path = etc.join(name);
+        // Absent is nobody's to write: /etc itself is judged on the way.
+        let verdict = check_location(&path, config_owner()).and_then(|()| match open_checked(&path, &rule) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            other => other.map(drop),
+        });
+        verdict.err().map(|e| format!("{}: {e}", path.display()))
+    });
+    let Some(problem) = problem else {
+        return true;
+    };
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        log::warn!(
+            "hkdfguard: the account databases can't be trusted ({problem}): whoever can write them decides who is a \
+             deployer, so nobody is one, and only root's key files are trusted. Make them root's and writable by root alone"
+        );
+    }
+    false
 }
 
 // A deployer group must not be one that covers essentially everyone: that
@@ -440,6 +504,34 @@ pub(crate) fn check_reader_group(meta: &std::fs::Metadata) -> std::io::Result<()
     }
 }
 
+/// Test-only: a directory to read the account databases from in place of
+/// `/etc`, for this thread.
+#[cfg(test)]
+pub(crate) mod test_accounts {
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+
+    thread_local! {
+        static ETC: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn redirect(etc: &Path) -> Guard {
+        ETC.with(|e| *e.borrow_mut() = Some(etc.to_path_buf()));
+        Guard
+    }
+
+    pub(crate) struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ETC.with(|e| *e.borrow_mut() = None);
+        }
+    }
+
+    pub(super) fn etc() -> Option<PathBuf> {
+        ETC.with(|e| e.borrow().clone())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -605,6 +697,44 @@ mod tests {
         assert!(!name.is_empty());
         assert!(lookup_group("hkdfguard-no-such-group-xyz").unwrap().is_none());
         assert!(lookup_user(0x7fff_fff0).unwrap().is_none());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "looks this user up through NSS, which Miri can't")]
+    fn nobody_is_a_deployer_while_the_account_databases_are_not_root_s_alone() {
+        // Security review F15: whoever can write /etc/passwd or /etc/group
+        // decides who is a deployer, so they are believed only while they
+        // pass the rule configuration files do (here, in a test build, with
+        // this user standing in for root).
+        use std::os::unix::fs::PermissionsExt;
+        let (uid, _, gid) = me();
+        if uid == 0 {
+            return; // root is trusted whatever the groups say: nothing to show
+        }
+        let chmod = |p: &std::path::Path, mode| std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+        let etc = crate::secure_file::private_tempdir();
+        chmod(etc.path(), 0o755);
+        for name in ["passwd", "group", "nsswitch.conf"] {
+            std::fs::write(etc.path().join(name), "").unwrap();
+            chmod(&etc.path().join(name), 0o644);
+        }
+        let _etc = test_accounts::redirect(etc.path());
+        let deployer = || Trust::production_for_tests(&[(gid, &[])]);
+        assert!(deployer().trusts_owner(uid) && deployer().trusts_group_writer(gid), "all three are the owner's alone");
+
+        for (name, mode) in [("passwd", 0o664), ("group", 0o666), ("nsswitch.conf", 0o620), ("", 0o775)] {
+            let path = etc.path().join(name);
+            let was = if name.is_empty() { 0o755 } else { 0o644 };
+            chmod(&path, mode);
+            let trust = deployer();
+            let refused = (!trust.trusts_owner(uid), !trust.trusts_group_writer(gid), !trust.may_write_key_files());
+            chmod(&path, was);
+            assert_eq!(refused, (true, true, true), "{} at mode {mode:o}", path.display());
+            assert!(trust.trusts_owner(0), "root keeps its rights");
+        }
+        // One that is absent is no one's to write.
+        std::fs::remove_file(etc.path().join("nsswitch.conf")).unwrap();
+        assert!(deployer().trusts_owner(uid));
     }
 
     fn group(gid: libc::gid_t, members: &[&str]) -> DeployerGroup {

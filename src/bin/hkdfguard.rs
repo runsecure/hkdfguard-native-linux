@@ -150,7 +150,7 @@
 //! elsewhere.
 
 use base64ct::{Base64, Encoding as _};
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::raw::c_int;
@@ -283,6 +283,7 @@ enum Command {
     Rewrap {
         key_file_path: String,
         service_name: String,
+        fingerprint: Option<[u8; FINGERPRINT_LEN]>,
     },
     Decrypt(DecryptArgs),
     // Envelope delivery (docs/specs/dek-delivery-v1.md §8).
@@ -436,7 +437,7 @@ fn print_usage() {
          \x20 {PROGRAM_NAME} protect --service-name|-sn <name> --secret-name|-sid <name>\n\
          \x20      (--secret-stdin | --secret-file <path>) [--base64] [--fingerprint|-fp <64 hex chars>]\n\
          \x20      (--key-file-path|-kf <path> [--group|-g <name>] [--force|-f] | --stdout)\n\
-         \x20 {PROGRAM_NAME} rewrap --key-file-path|-kf <path> --service-name|-sn <name>\n\
+         \x20 {PROGRAM_NAME} rewrap --key-file-path|-kf <path> --service-name|-sn <name> [--fingerprint|-fp <64 hex chars>]\n\
          \x20 {PROGRAM_NAME} retire --service-name|-sn <name> --fingerprint|-fp <64 hex chars>\n\
          \x20 {PROGRAM_NAME} decrypt --key-file-path|-kf <path> --service-name|-sn <name> --algorithm|-alg <aesgcm256|chachapoly>\n\
          \x20      (--value|-v <base64> | --value-stdin | --value-file <path>)\n\
@@ -462,9 +463,13 @@ fn print_usage() {
          \x20          Prints the fingerprint of the KEK it wrapped under; with --fingerprint,\n\
          \x20          writes nothing unless that is the KEK given.\n\
          rewrap     re-wraps a key file in place under the service's current KEK: the same\n\
-         \x20          DEK, with the same creation time, in a new payload, for KEK rotation\n\
-         \x20          or provider migration; then retire the old KEK. Not DEK rotation. The\n\
-         \x20          file keeps its owner, group and mode, and is replaced atomically.\n\
+         \x20          DEK, with the same creation time, in a new payload, for moving a\n\
+         \x20          service to a new KEK. Not DEK rotation. Fails, changing nothing, if\n\
+         \x20          the file is already under the current KEK, unless --fingerprint names\n\
+         \x20          it; with --fingerprint, re-wraps only to that KEK. The file keeps its\n\
+         \x20          owner and group, and its mode less group write and any access for\n\
+         \x20          others; it is replaced atomically. Retiring a KEK makes every payload\n\
+         \x20          under it unrecoverable: the two fingerprints rewrap prints must differ.\n\
          protect    wraps a secret (a password, 1 to 256 bytes) under the service's existing\n\
          \x20          KEK, bound to --secret-name (lowercase letters, digits, '.', '_', '-'),\n\
          \x20          which must be given again to unwrap it. Writes it to --key-file-path as\n\
@@ -668,6 +673,7 @@ fn parse_retire(args: &mut impl Iterator<Item = String>) -> Result<ParseOutcome,
 fn parse_rewrap(args: &mut impl Iterator<Item = String>) -> Result<ParseOutcome, String> {
     let mut key_file_path: Option<String> = None;
     let mut service_name: Option<String> = None;
+    let mut fingerprint: Option<[u8; FINGERPRINT_LEN]> = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -677,11 +683,15 @@ fn parse_rewrap(args: &mut impl Iterator<Item = String>) -> Result<ParseOutcome,
                 let value = take_value(&arg, "--key-file-path", args)?;
                 set_once(&mut key_file_path, "--key-file-path", value)?;
             }
-            "--dek-stdin" | "--dek-file" | "--dek-envelope-stdin" | "--dek-envelope-file" | "--force" | "-f" | "--group" | "-g"
-            | "--fingerprint" | "-fp" => {
+            // The KEK the key file must be under when the command returns.
+            "--fingerprint" | "-fp" => {
+                let value = take_value(&arg, "--fingerprint", args)?;
+                set_once(&mut fingerprint, "--fingerprint", parse_fingerprint_hex(&value)?)?;
+            }
+            "--dek-stdin" | "--dek-file" | "--dek-envelope-stdin" | "--dek-envelope-file" | "--force" | "-f" | "--group" | "-g" => {
                 return Err(format!(
-                    "{arg} is not valid for `rewrap`: it re-wraps the key file's own DEK, in place, keeping its owner, \
-                     group and mode"
+                    "{arg} is not valid for `rewrap`: it re-wraps the key file's own DEK, in place, keeping its owner \
+                     and group"
                 ))
             }
             other => return Err(format!("unrecognized argument for `rewrap`: {other}")),
@@ -690,7 +700,7 @@ fn parse_rewrap(args: &mut impl Iterator<Item = String>) -> Result<ParseOutcome,
 
     let key_file_path = key_file_path.ok_or("rewrap: missing required --key-file-path|-kf")?;
     let service_name = service_name.ok_or("rewrap: missing required --service-name|-sn")?;
-    Ok(ParseOutcome::Run(Command::Rewrap { key_file_path, service_name }))
+    Ok(ParseOutcome::Run(Command::Rewrap { key_file_path, service_name, fingerprint }))
 }
 
 // Exactly 64 hex digits, either case. No separators or prefixes: the value
@@ -1393,6 +1403,11 @@ fn describe_status(code: c_int) -> String {
              writable by someone else (sticky /tmp-style directories included)"
                 .to_string()
         }
+        status::FILE_OUTSIDE_ROOTS => {
+            "the key file is not under a folder the policy allows key files in (key_files.roots; by default \
+             /etc/hkdfguard/keys and /var/lib/hkdfguard/keys)"
+                .to_string()
+        }
         status::SESSION_SUSPENDED => {
             "the key file's session is suspended: its DEK could not be revealed again from the key file and KEK \
              (see the audit log); retry later"
@@ -1665,6 +1680,25 @@ fn require_real_folder(path: &Path) -> Result<PathBuf, String> {
     Ok(spelled)
 }
 
+// The key file `wrap`, `rewrap` or `protect` is about to write must be
+// beneath a folder the policy allows key files in (`key_files.roots`, by
+// default /etc/hkdfguard/keys and /var/lib/hkdfguard/keys): the library
+// refuses to open one anywhere else (HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS).
+// Asked before the DEK is read or a provider reached. `checked` is what
+// `require_real_folder` returned: its folder is a real one, so the path
+// is the file's real path and compares as the library will compare it.
+fn require_within_key_file_roots(shown: &str, checked: &Path) -> Result<(), String> {
+    match admin::key_file_roots_refusal(checked) {
+        Ok(None) => Ok(()),
+        Ok(Some(roots)) => Err(format!(
+            "{shown} is not under a folder the policy allows key files in ({roots}; key_files.roots); the library \
+             would refuse to open it (HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS). Write it under one of those folders, or add \
+             its folder to key_files.roots. Nothing was written"
+        )),
+        Err(e) => Err(format!("{}; nothing was written", e.message)),
+    }
+}
+
 // What the library's security model says about the key file `wrap` is
 // about to write, asked before anything is touched: under the production
 // model, the library trusts only key files owned by root or a deployer, so
@@ -1737,6 +1771,11 @@ fn require_unshared_folder(path: &Path, spelled: &Path, trust: &dyn admin::Princ
             dir.display(),
             path.display()
         ),
+        admin::DirProblem::Fuse(problem) => format!(
+            "{which}, {}: {problem}; the library would refuse to read a key file at {} (HKDFGUARD_ERR_FILE_UNTRUSTED)",
+            dir.display(),
+            path.display()
+        ),
         admin::DirProblem::NotADirectory => format!("failed to check folder {}: not a directory", dir.display()),
         admin::DirProblem::Unexaminable(e) => format!("failed to check folder {}: {e}", dir.display()),
     })
@@ -1781,6 +1820,7 @@ fn describe_input_folder_problem(flag: &str, what: &str, path: &str, dir: &Path,
              (setfacl -x), or keep the file elsewhere",
             dir.display()
         ),
+        admin::DirProblem::Fuse(problem) => format!("{flag} {path}: folder {}: {problem}, so it could serve any {what} file", dir.display()),
         admin::DirProblem::NotADirectory => format!("failed to check {flag} {path}'s folder {}: not a directory", dir.display()),
         admin::DirProblem::Unexaminable(e) => format!("failed to check {flag} {path}'s folder {}: {e}", dir.display()),
     }
@@ -1813,10 +1853,9 @@ const MAX_REPLACEABLE_KEY_FILE_LEN: u64 = 64 * 1024;
 // file with more than one name (hard links): the overwrite passes write
 // the file itself, so they would also destroy the contents at its other
 // name -- any file someone could link into the key's folder. The Windows
-// tool refuses the same. The descriptor is opened `O_NOFOLLOW|O_NONBLOCK`
-// and re-checked against what was examined, and against where `path`
-// spells (`require_opened_at`), so nothing swapped in between gets
-// overwritten either.
+// tool refuses the same. The descriptor is opened `O_NOFOLLOW|O_NONBLOCK`,
+// relative to the key folder's descriptor, and re-checked against what
+// was examined, so nothing swapped in between gets overwritten either.
 //
 // `OldKeyFile::Unwritable` if the file can't be opened for writing
 // (EACCES/EPERM -- this tool doesn't own it): it is still replaced, but
@@ -1825,37 +1864,33 @@ const MAX_REPLACEABLE_KEY_FILE_LEN: u64 = 64 * 1024;
 // command over when this process isn't even allowed to write to the file
 // it's replacing -- matches this project's macOS/Windows tools. Never
 // silent: an operator relying on the overwrite must hear it didn't happen.
-fn open_for_shredding(path: &Path) -> Result<OldKeyFile, String> {
+fn open_for_shredding(dir: &File, name: &CStr, path: &Path) -> Result<OldKeyFile, String> {
     let refuse = |why: &str| format!("{} {why}; refusing to replace it", path.display());
-    let check = |meta: &fs::Metadata| -> Result<usize, String> {
-        if !meta.file_type().is_file() {
+    let check = |mode: u32, nlink: u64, len: u64| -> Result<usize, String> {
+        if mode & libc::S_IFMT != libc::S_IFREG {
             return Err(refuse("is not a regular file (a symlink, directory, FIFO, or device)"));
         }
-        if meta.nlink() != 1 {
+        if nlink != 1 {
             return Err(refuse(&format!(
-                "has {} hard links; the key file must have exactly one name, so that overwriting it cannot alter a \
-                 file at some other path",
-                meta.nlink()
+                "has {nlink} hard links; the key file must have exactly one name, so that overwriting it cannot alter a \
+                 file at some other path"
             )));
         }
-        if meta.len() > MAX_REPLACEABLE_KEY_FILE_LEN {
-            return Err(refuse(&format!("is {} bytes, far larger than any wrapped key", meta.len())));
+        if len > MAX_REPLACEABLE_KEY_FILE_LEN {
+            return Err(refuse(&format!("is {len} bytes, far larger than any wrapped key")));
         }
-        Ok(meta.len() as usize)
+        Ok(len as usize)
     };
 
-    // Every stat and open below goes through `spelled`, the path
-    // require_real_folder checked -- never `path` as given, which the kernel
-    // could resolve into another folder (see require_real_folder).
-    let spelled = require_real_folder(path)?;
-    let examined = fs::symlink_metadata(&spelled).map_err(|e| format!("failed to stat {}: {e}", path.display()))?;
-    check(&examined)?;
+    // Every stat and open below is relative to the key folder's descriptor
+    // (`open_key_folder`), never a path the kernel resolves again.
+    let examined = stat_at(dir, name).map_err(|e| format!("failed to stat {}: {e}", path.display()))?;
+    // st_nlink is a u64 on x86_64 and a u32 on aarch64.
+    #[allow(clippy::useless_conversion)]
+    let nlink = u64::from(examined.st_nlink);
+    check(examined.st_mode, nlink, u64::try_from(examined.st_size).unwrap_or(u64::MAX))?;
 
-    let file = match OpenOptions::new()
-        .write(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
-        .open(&spelled)
-    {
+    let file = match open_at(dir, name, libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY, 0) {
         Ok(file) => file,
         // Checked above: a regular file with one name.
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Ok(OldKeyFile::Unwritable(e)),
@@ -1863,11 +1898,10 @@ fn open_for_shredding(path: &Path) -> Result<OldKeyFile, String> {
         Err(e) => return Err(format!("failed to open {} to replace it: {e}", path.display())),
     };
     let opened = file.metadata().map_err(|e| format!("failed to stat {}: {e}", path.display()))?;
-    if (opened.dev(), opened.ino()) != (examined.dev(), examined.ino()) {
+    if (opened.dev(), opened.ino()) != (examined.st_dev, examined.st_ino) {
         return Err(refuse("was replaced while it was being examined"));
     }
-    require_opened_at(&file, path, &spelled)?;
-    let len = check(&opened)?;
+    let len = check(opened.mode(), opened.nlink(), opened.len())?;
     Ok(OldKeyFile::Shred(file, len))
 }
 
@@ -2113,6 +2147,11 @@ fn prepare_key_file_target(key_file_path: String, force: bool, group: Option<Str
     // file there, so refuse to write it (see require_unshared_folder).
     let trust = admin::key_file_writer_trust().map_err(|e| e.message)?;
     require_unshared_folder(Path::new(&key_file_path), &checked, &*trust)?;
+    // And beneath a folder the policy allows key files in (key_files.roots):
+    // the library opens no key file anywhere else. Asked after the folder
+    // checks, in the library's order: a key file someone else could
+    // replace is that first, wherever it is.
+    require_within_key_file_roots(&key_file_path, &checked)?;
 
     // Fast, friendly pre-check: fail before reading the DEK or touching
     // the provider if the output path obviously already exists and --force
@@ -2245,9 +2284,9 @@ fn run_wrap(
 // moved by the library to the service's current KEK without leaving it,
 // written back over the file atomically with the file's owner, group and
 // mode. Who may run it, and which folders, are `wrap --force`'s rules.
-fn run_rewrap(key_file_path: String, mut service_name: String) -> Result<(), String> {
+fn run_rewrap(key_file_path: String, mut service_name: String, expected: Option<[u8; FINGERPRINT_LEN]>) -> Result<(), String> {
     let target = prepare_key_file_target(key_file_path, true, None)?;
-    prepare_service(&mut service_name)?;
+    let service_c = prepare_service(&mut service_name)?;
     let shown = target.shown.clone();
 
     // 2. The key file, with every check hkdfguard_open_file makes.
@@ -2260,33 +2299,132 @@ fn run_rewrap(key_file_path: String, mut service_name: String) -> Result<(), Str
         return Err(format!("{shown}: HKDFGUARD_ERR_{}: {}", status_name(rc), describe_status(rc)));
     }
     let old = &old[..old_len as usize];
-    // Who owns it now, and its mode, for the file that replaces it.
-    let meta = fs::metadata(&target.checked).map_err(|e| format!("{shown}: can't be examined: {e}"))?;
-    let mode = if meta.mode() & 0o040 != 0 { KEY_FILE_GROUP_MODE } else { KEY_FILE_MODE };
+    let old_fingerprint =
+        admin::payload_fingerprint(old).ok_or_else(|| format!("{shown}: the payload names no KEK fingerprint"))?;
+    // Who owns it now, and its mode, for the file that replaces it. Before
+    // any provider is reached: a re-wrap that can't be written wastes an
+    // unwrap and a wrap, and is audited as one that failed.
+    let meta = fs::symlink_metadata(&target.checked).map_err(|e| format!("{shown}: can't be examined: {e}"))?;
+    require_may_give(&shown, meta.uid(), meta.gid())?;
+    let mode = rewrapped_mode(meta.mode());
     let group = (meta.gid(), format!("gid {}", meta.gid()));
 
-    // 3. The re-wrap, in the library.
-    let new = admin::rewrap_key_file_payload(&service_name, old, &target.checked)
-        .map_err(|e| format!("{shown}: HKDFGUARD_ERR_{}: {}", status_name(e.status), describe_status(e.status)))?;
+    // 3. The KEK the service resolves to now, and the one the operator means.
+    let current = read_kek_fingerprint(&service_c).map_err(|rc| {
+        format!(
+            "the current KEK for service \"{service_name}\" can't be read: HKDFGUARD_ERR_{}: {}; {shown} was not touched",
+            status_name(rc),
+            describe_status(rc)
+        )
+    })?;
+    if let Some(expected) = expected {
+        if expected != current {
+            return Err(format!(
+                "fingerprint mismatch for service \"{service_name}\": its current KEK is {}, not {}; {shown} was not \
+                 touched. Provision the KEK you meant, or move the service to the provider that holds it, first",
+                hex(&current),
+                hex(&expected)
+            ));
+        }
+    }
+    // Already under it: re-wrapping would change nothing, and a no-op that
+    // looked like success could be followed by retiring the only KEK the
+    // file opens under.
+    if old_fingerprint == current {
+        let unchanged = format!("{shown} is unchanged: it is already under service \"{service_name}\"'s current KEK {}", hex(&current));
+        if expected.is_some() {
+            return report("nothing needed re-wrapping", &format!("{unchanged}; nothing was re-wrapped"));
+        }
+        return Err(format!(
+            "{unchanged}, so there was nothing to re-wrap. If a new KEK was to replace it, it does not exist yet: \
+             provision it (or move the service to the provider that holds it) and run rewrap again. To confirm this \
+             KEK is the one meant, pass --fingerprint {}",
+            hex(&current)
+        ));
+    }
 
-    // 4. Replaced atomically: staged beside it, flushed, renamed over it,
-    // the folder flushed. Any failure leaves the original as it was.
-    let staged = stage_key_file_owned(&target.checked, &shown, &new, Some(meta.uid()), Some(&group), mode)?;
-    if let Some(warning) = publish_key_file(staged, &target.checked, &shown, true)? {
+    // 4. The re-wrap, in the library. Event 1016 waits for the file to be
+    // replaced: `pending` dropped before then writes the re-wrap's failure,
+    // naming the file.
+    let pending = admin::rewrap_key_file_payload(&service_name, old, &target.checked)
+        .map_err(|e| format!("{shown}: HKDFGUARD_ERR_{}: {}", status_name(e.status), describe_status(e.status)))?;
+    let new_fingerprint = admin::payload_fingerprint(pending.payload());
+    if new_fingerprint != Some(current) {
+        return Err(format!(
+            "service \"{service_name}\"'s KEK changed while {shown} was being re-wrapped (now {}, was {}); {shown} was \
+             not touched. Run rewrap again",
+            new_fingerprint.map(|f| hex(&f)).unwrap_or_else(|| "(unreadable)".to_string()),
+            hex(&current)
+        ));
+    }
+
+    // 5. Replaced atomically: staged beside it, flushed, renamed over it,
+    // the folder flushed. Any failure before the rename leaves the original
+    // as it was.
+    let staged = stage_key_file_owned(&target.checked, &shown, pending.payload(), Some(meta.uid()), Some(&group), mode)?;
+    let mut published = false;
+    let result = publish_key_file_reporting(staged, &target.checked, &shown, true, &mut published);
+    let new = pending.payload().to_vec();
+    if published {
+        pending.commit();
+    }
+    if let Some(warning) = result? {
         eprintln!("{PROGRAM_NAME}: warning: {warning}");
     }
 
-    // 5. One line.
-    let fingerprint = |p: &[u8]| admin::payload_fingerprint(p).map(|f| hex(&f)).unwrap_or_else(|| "(unavailable)".to_string());
+    // 6. One line.
     let created = admin::payload_dek_created_at(&new).map(rfc3339_utc).unwrap_or_else(|| "(unavailable)".to_string());
     report(
         "the key file was re-wrapped",
         &format!(
             "re-wrapped {shown} (service \"{service_name}\"): old KEK {}, new KEK {}, dek_created_at {created}",
-            fingerprint(old),
-            fingerprint(&new)
+            hex(&old_fingerprint),
+            hex(&current)
         ),
     )
+}
+
+// The re-wrapped key file's mode: the old one's permission bits, owner
+// read/write and group read at most, and owner read always. Nothing is
+// added; write for the group and anything for others are dropped. So 0400
+// stays 0400 and 0440 stays 0440 (aead-sessions-v1.md §17.6).
+fn rewrapped_mode(old: u32) -> u32 {
+    (old & KEY_FILE_GROUP_MODE) | 0o400
+}
+
+// `rewrap` keeps the key file's owner and group. Only root may give a file
+// to another account, and only root or a member may give it a group:
+// checked before any provider is reached, rather than discovered when the
+// re-wrapped file is staged.
+fn require_may_give(shown: &str, owner: libc::uid_t, gid: libc::gid_t) -> Result<(), String> {
+    // SAFETY: geteuid/getegid take no arguments and cannot fail.
+    let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    if may_give(owner, gid, euid, egid, &supplementary_groups()) {
+        return Ok(());
+    }
+    Err(format!(
+        "{shown} is owned by uid {owner}, group gid {gid}, and the re-wrapped file must keep both: only root, or uid \
+         {owner} as a member of gid {gid}, can give it them. Run rewrap as root; {shown} was not touched"
+    ))
+}
+
+fn may_give(owner: libc::uid_t, gid: libc::gid_t, euid: libc::uid_t, egid: libc::gid_t, groups: &[libc::gid_t]) -> bool {
+    euid == 0 || (owner == euid && (gid == egid || groups.contains(&gid)))
+}
+
+// This process's supplementary groups. Empty if they can't be read, which
+// `may_give` then judges as no membership.
+fn supplementary_groups() -> Vec<libc::gid_t> {
+    // SAFETY: a zero count asks only for the number of groups.
+    let n = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+    if n <= 0 {
+        return Vec::new();
+    }
+    let mut groups = vec![0; n as usize];
+    // SAFETY: `groups` is writable for `n` gid_t values.
+    let got = unsafe { libc::getgroups(n, groups.as_mut_ptr()) };
+    groups.truncate(got.max(0) as usize);
+    groups
 }
 
 // Seconds since the epoch as RFC 3339 UTC, e.g. 2026-12-16T09:30:00Z.
@@ -2372,6 +2510,90 @@ fn run_protect(
     }
 }
 
+// The key file's folder, opened once its checks have passed
+// (`require_real_folder`, `require_unshared_folder`). Every create, link,
+// rename and remove that follows is made relative to this descriptor, so
+// a folder moved, or swapped for a link, after the checks can't redirect
+// any of them: under the developer model a root `wrap` often writes into a
+// folder the application's account owns, and can change. Confirmed to be
+// the folder spelled, as the library confirms every file it opens.
+fn open_key_folder(spelled: &Path, shown: &str) -> Result<(File, PathBuf), String> {
+    use std::os::unix::ffi::OsStrExt;
+    let folder = spelled.parent().ok_or_else(|| format!("{shown} has no parent folder"))?.to_path_buf();
+    let c = CString::new(folder.as_os_str().as_bytes()).map_err(|_| format!("{shown}: the path contains a NUL byte"))?;
+    // SAFETY: a NUL-terminated path; these flags take no mode argument.
+    let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return Err(format!("failed to open the folder of {shown}: {}", std::io::Error::last_os_error()));
+    }
+    // SAFETY: a descriptor just opened, owned by nothing else.
+    let dir = unsafe { File::from_raw_fd(fd) };
+    admin::verify_opened(&dir, &folder)
+        .map_err(|e| format!("the folder of {shown} changed while it was being opened; refusing to use it ({e})"))?;
+    Ok((dir, folder))
+}
+
+// What `name` in `dir` is, the name itself if it is a link.
+fn stat_at(dir: &File, name: &CStr) -> std::io::Result<libc::stat> {
+    // SAFETY: an all-zero `stat` is a valid value for fstatat to fill.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid descriptor, a NUL-terminated name, and a `stat` that
+    // lives for the call.
+    if unsafe { libc::fstatat(dir.as_raw_fd(), name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(st)
+}
+
+// openat(2) on `name` in `dir`, close-on-exec.
+fn open_at(dir: &File, name: &CStr, flags: c_int, mode: libc::mode_t) -> std::io::Result<File> {
+    // SAFETY: a valid descriptor and a NUL-terminated name; `mode` is read
+    // only with O_CREAT, as openat's variadic argument.
+    let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags | libc::O_CLOEXEC, libc::c_uint::from(mode)) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: a descriptor just opened, owned by nothing else.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+// Whether `name` in `dir` is `file` itself (device and inode).
+fn is_file_at(file: &File, dir: &File, name: &CStr) -> bool {
+    match (file.metadata(), stat_at(dir, name)) {
+        (Ok(opened), Ok(named)) => (opened.dev(), opened.ino()) == (named.st_dev, named.st_ino),
+        _ => false,
+    }
+}
+
+// `remove_created_file`, relative to the key folder's descriptor.
+fn remove_created_at(dir: &File, name: &CStr, file: &File) {
+    if is_file_at(file, dir, name) {
+        // SAFETY: a valid descriptor and a NUL-terminated name.
+        unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) };
+    }
+}
+
+// Gives `file` the name `name` in `dir`: the open file itself, through
+// /proc/self/fd, whatever its staged name `temp_name` refers to by now.
+// Where /proc isn't mounted, by `temp_name`, which the caller has just
+// confirmed is `file` (and confirms again once it is named).
+fn link_opened_at(file: &File, dir: &File, temp_name: &CStr, name: &CStr) -> std::io::Result<()> {
+    let own = CString::new(format!("/proc/self/fd/{}", file.as_raw_fd())).expect("no NUL in a number");
+    // SAFETY: NUL-terminated paths and valid descriptors.
+    if unsafe { libc::linkat(libc::AT_FDCWD, own.as_ptr(), dir.as_raw_fd(), name.as_ptr(), libc::AT_SYMLINK_FOLLOW) } == 0 {
+        return Ok(());
+    }
+    let e = std::io::Error::last_os_error();
+    if e.raw_os_error() != Some(libc::ENOENT) || Path::new("/proc/self/fd").exists() {
+        return Err(e);
+    }
+    // SAFETY: as above.
+    if unsafe { libc::linkat(dir.as_raw_fd(), temp_name.as_ptr(), dir.as_raw_fd(), name.as_ptr(), 0) } == 0 {
+        return Ok(());
+    }
+    Err(std::io::Error::last_os_error())
+}
+
 // Removes the file this run created -- but only if `path` still names
 // that very file: the same device and inode as the open descriptor. Linux
 // can't unlink through a descriptor, so this is the nearest thing to it; a
@@ -2389,7 +2611,14 @@ fn remove_created_file(path: &Path, file: &File) {
 // A key file written in full under a temporary name, waiting for
 // `publish_key_file` to give it its real one.
 struct StagedKeyFile {
+    // The key file's folder (`open_key_folder`), where it was checked, and
+    // the key file's and the staged file's names in it.
+    dir: File,
+    folder: PathBuf,
+    name: CString,
+    temp_name: CString,
     file: File,
+    // The staged file's path, for messages and the signal handler.
     temp: PathBuf,
     // Until the staged file has its real name or is removed.
     interrupted: RemoveOnSignal,
@@ -2511,30 +2740,23 @@ fn stage_key_file_owned(
     group: Option<&(libc::gid_t, String)>,
     mode: u32,
 ) -> Result<StagedKeyFile, String> {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
     let spelled = require_real_folder(path)?;
-    let name = spelled.file_name().ok_or_else(|| format!("{shown} names no file"))?.to_string_lossy().into_owned();
+    let name = spelled.file_name().ok_or_else(|| format!("{shown} names no file"))?.as_bytes().to_vec();
+    let (dir, folder) = open_key_folder(&spelled, shown)?;
     let mut suffix = [0u8; 8];
     getrandom::fill(&mut suffix).map_err(|e| format!("the OS random number generator failed: {e}"))?;
-    let temp = spelled.with_file_name(format!(".{name}.hkdfguard-{}", hex(&suffix)));
+    let temp_bytes = [&b"."[..], &name, format!(".hkdfguard-{}", hex(&suffix)).as_bytes()].concat();
+    let nul = |_| format!("{shown}: the path contains a NUL byte");
+    let temp = folder.join(std::ffi::OsString::from_vec(temp_bytes.clone()));
+    let (name, temp_name) = (CString::new(name).map_err(nul)?, CString::new(temp_bytes).map_err(nul)?);
     // Before the file exists, so there is no moment it could be orphaned in.
     let interrupted = RemoveOnSignal::arm(&temp)?;
 
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(KEY_FILE_MODE)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&temp)
+    // Created in the folder that was checked, through its descriptor:
+    // never through anything already there, and never anywhere else.
+    let mut file = open_at(&dir, &temp_name, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW, KEY_FILE_MODE)
         .map_err(|e| format!("failed to create a temporary file beside {shown}: {e}"))?;
-    // The file just created must be in the spelled folder. If a folder was
-    // swapped for a link after the check above, nothing is written: the
-    // (still empty) file is removed from wherever it actually landed.
-    if let Err(e) = require_opened_at(&file, &temp, &temp) {
-        if let Ok(actual) = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())) {
-            remove_created_file(&actual, &file);
-        }
-        return Err(e);
-    }
     let result = (|| {
         // A default ACL on the folder was copied onto the new file: removed
         // before a byte is written, so only the owner and --group can read
@@ -2562,15 +2784,15 @@ fn stage_key_file_owned(
         file.sync_all().map_err(|e| format!("failed to flush {shown} to storage: {e}"))
     })();
     if let Err(e) = result {
-        remove_created_file(&temp, &file);
+        remove_created_at(&dir, &temp_name, &file);
         return Err(e);
     }
-    Ok(StagedKeyFile { file, temp, interrupted })
+    Ok(StagedKeyFile { dir, folder, name, temp_name, file, temp, interrupted })
 }
 
 // Gives the staged key file its real name, `path`, and flushes the folder,
-// so a reported success survives a crash. The temporary name is gone
-// afterwards, whatever happens.
+// so a reported success survives a crash. The temporary name this run
+// created is gone afterwards, whatever happens.
 //
 // With no file at `path`, a hard link: it fails if one appeared meanwhile,
 // so a key file is never replaced without --force. With --force and a file
@@ -2585,24 +2807,50 @@ fn stage_key_file_owned(
 // that follow the rename, so none of them failing leaves it intact on the
 // disk.
 fn publish_key_file(staged: StagedKeyFile, path: &Path, shown: &str, force: bool) -> Result<Option<String>, String> {
+    publish_key_file_reporting(staged, path, shown, force, &mut false)
+}
+
+// `publish_key_file`, setting `published` once the new key file has taken
+// its name: from then on a failure is about a file that was written.
+//
+// Everything is relative to the folder's descriptor opened at staging, and
+// the folder must still be at its checked place when publishing starts.
+// The staged name must still be the file this run wrote: one replaced in
+// between -- the folder's owner can -- is refused and left alone, and
+// nothing is published. Once named, the key file must still be that file.
+fn publish_key_file_reporting(
+    staged: StagedKeyFile,
+    path: &Path,
+    shown: &str,
+    force: bool,
+    published: &mut bool,
+) -> Result<Option<String>, String> {
     // `_interrupted` is held to the end: by then the temporary name is gone.
-    let StagedKeyFile { file, temp, interrupted: _interrupted } = staged;
+    let StagedKeyFile { dir, folder, name, temp_name, file, temp, interrupted: _interrupted } = staged;
+    #[cfg(test)]
+    test_hooks::before_publish(&temp);
+    #[cfg(not(test))]
+    let _ = &temp;
     let fail = |e: String| {
-        remove_created_file(&temp, &file);
+        remove_created_at(&dir, &temp_name, &file);
         Err(e)
     };
     let taken = || format!("{shown} already exists; pass --force|-f to overwrite");
 
-    let spelled = match require_real_folder(path) {
-        Ok(spelled) => spelled,
-        Err(e) => return fail(e),
-    };
-    let replacing = path_is_taken(&spelled);
+    if let Err(e) = admin::verify_opened(&dir, &folder) {
+        return fail(format!("the folder of {shown} was moved or replaced after it was checked; nothing was written ({e})"));
+    }
+    if !is_file_at(&file, &dir, &temp_name) {
+        return Err(format!(
+            "the temporary file staged for {shown} was replaced or removed before it was published; nothing was written"
+        ));
+    }
+    let replacing = stat_at(&dir, &name).is_ok();
     if replacing && !force {
         return fail(taken());
     }
     let old = if replacing {
-        match open_for_shredding(&spelled) {
+        match open_for_shredding(&dir, &name, path) {
             Ok(old) => Some(old),
             Err(e) => return fail(e),
         }
@@ -2611,14 +2859,13 @@ fn publish_key_file(staged: StagedKeyFile, path: &Path, shown: &str, force: bool
     };
 
     if replacing {
-        if let Err(e) = fs::rename(&temp, &spelled) {
-            return fail(format!("failed to replace {shown}: {e}"));
+        // SAFETY: a valid descriptor and NUL-terminated names.
+        if unsafe { libc::renameat(dir.as_raw_fd(), temp_name.as_ptr(), dir.as_raw_fd(), name.as_ptr()) } != 0 {
+            return fail(format!("failed to replace {shown}: {}", std::io::Error::last_os_error()));
         }
     } else {
-        match fs::hard_link(&temp, &spelled) {
-            Ok(()) => {
-                let _ = fs::remove_file(&temp);
-            }
+        match link_opened_at(&file, &dir, &temp_name, &name) {
+            Ok(()) => remove_created_at(&dir, &temp_name, &file),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 return fail(if force {
                     format!("{shown} was created by something else while this wrap ran; nothing was replaced, run it again")
@@ -2629,6 +2876,7 @@ fn publish_key_file(staged: StagedKeyFile, path: &Path, shown: &str, force: bool
             Err(e) => return fail(format!("failed to create {shown}: {e}")),
         }
     }
+    *published = true;
     // The folder first, so the new name is on storage before the old file's
     // contents are destroyed. Overwriting flushes the old file each pass,
     // and not every filesystem commits the rename along with that: after a
@@ -2636,7 +2884,7 @@ fn publish_key_file(staged: StagedKeyFile, path: &Path, shown: &str, force: bool
     // overwritten, with the new key file under no name at all. Its result
     // is reported at the end; nothing may return before the old file has
     // been dealt with.
-    let folder_synced = sync_parent_folder(&spelled);
+    let folder_synced = dir.sync_all();
     // Then the old file, before anything below can return: the rename has
     // happened, so whatever else goes wrong it has lost its name, and this
     // descriptor is the last chance to overwrite it.
@@ -2657,13 +2905,11 @@ fn publish_key_file(staged: StagedKeyFile, path: &Path, shown: &str, force: bool
         None => e,
     };
 
-    // The spelled path must now name the very file staged. Compared by
-    // device and inode: /proc/self/fd still shows the temporary name the
-    // descriptor was opened under, even once that name is gone.
-    let (Ok(staged_meta), Ok(named)) = (file.metadata(), fs::symlink_metadata(&spelled)) else {
+    // The name must now be the very file staged, by device and inode.
+    if stat_at(&dir, &name).is_err() {
         return Err(after_publish(format!("could not confirm {shown} was written: it can't be examined")));
-    };
-    if (staged_meta.dev(), staged_meta.ino()) != (named.dev(), named.ino()) {
+    }
+    if !is_file_at(&file, &dir, &name) {
         return Err(after_publish(format!(
             "{shown} was replaced by something else right after it was written; check its contents"
         )));
@@ -2673,13 +2919,6 @@ fn publish_key_file(staged: StagedKeyFile, path: &Path, shown: &str, force: bool
     })?;
 
     Ok(old_file_warning)
-}
-
-// fsync on the folder, so the key file's directory entry -- not just its
-// contents -- is on storage.
-fn sync_parent_folder(path: &Path) -> std::io::Result<()> {
-    let folder = path.parent().ok_or_else(|| std::io::Error::other("the key file has no parent folder"))?;
-    File::open(folder)?.sync_all()
 }
 
 fn run(command: Command) -> Result<(), String> {
@@ -2694,7 +2933,7 @@ fn run(command: Command) -> Result<(), String> {
             expected_fingerprint,
         } => run_wrap(key_file_path, service_name, dek_source, force, group, expected_fingerprint),
         Command::Retire { service_name, fingerprint } => run_retire(service_name, fingerprint),
-        Command::Rewrap { key_file_path, service_name } => run_rewrap(key_file_path, service_name),
+        Command::Rewrap { key_file_path, service_name, fingerprint } => run_rewrap(key_file_path, service_name, fingerprint),
         Command::Protect {
             service_name,
             secret_name,
@@ -3072,7 +3311,7 @@ fn require_free_output(flag: &str, path: &str) -> Result<(), String> {
 // Creates `path` with exactly `mode` and writes `bytes` to it. Never
 // replaces a file, and never writes through a symlink. A file that could
 // not be written in full is removed.
-fn write_new_file(flag: &str, path: &str, bytes: &[u8], mode: u32) -> Result<(), String> {
+fn write_new_file(flag: &str, path: &str, bytes: &[u8], mode: u32) -> Result<File, String> {
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true) // O_EXCL: never through an existing file or symlink
@@ -3095,7 +3334,18 @@ fn write_new_file(flag: &str, path: &str, bytes: &[u8], mode: u32) -> Result<(),
         remove_created_file(Path::new(path), &file);
         return Err(format!("failed to write {flag} {path}: {e}"));
     }
-    Ok(())
+    Ok(file)
+}
+
+// Removes a file this run created and wrote a secret to: overwritten with
+// zeros through `file`, the descriptor that wrote it, flushed, and only
+// then unlinked -- if `path` still names that file (`remove_created_file`).
+fn destroy_created_file(path: &Path, mut file: File) {
+    if let Ok(meta) = file.metadata() {
+        let zeros = vec![0u8; meta.len() as usize];
+        let _ = file.seek(SeekFrom::Start(0)).and_then(|_| file.write_all(&zeros)).and_then(|()| file.sync_all());
+    }
+    remove_created_file(path, &file);
 }
 
 // What `delivery-key create` and `rotate` print and write: the public key
@@ -3220,11 +3470,14 @@ fn run_signer_key_create(private_key_out: String, public_key_out: String) -> Res
     let mut scratch = SignerScratch::new();
     let public = admin::generate_signer_key(&mut scratch.decoded)
         .map_err(|e| format!("could not make a signer key: {}", describe_admin_error(&e)))?;
-    write_new_file("--private-key-out", &private_key_out, &scratch.decoded, 0o600)?;
+    let private = write_new_file("--private-key-out", &private_key_out, &scratch.decoded, 0o600)?;
+    #[cfg(test)]
+    test_hooks::signing_key_written(Path::new(&private_key_out));
     drop(scratch); // wiped
     if let Err(e) = write_new_file("--public-key-out", &public_key_out, &public[..], 0o644) {
-        // A signing key with no public key beside it would be pinned by nobody.
-        let _ = fs::remove_file(&private_key_out);
+        // A signing key with no public key beside it would be pinned by
+        // nobody. It is a secret: overwritten before it is removed.
+        destroy_created_file(Path::new(&private_key_out), private);
         return Err(format!("{e}; the signing key was removed again"));
     }
     let fingerprint = admin::signer_fingerprint(&public[..]).map_err(|e| describe_admin_error(&e))?;
@@ -3400,6 +3653,7 @@ fn status_name(code: c_int) -> &'static str {
         status::FILE_PLAINTEXT_KEY => "FILE_PLAINTEXT_KEY",
         status::FILE_MALFORMED => "FILE_MALFORMED",
         status::FILE_UNTRUSTED => "FILE_UNTRUSTED",
+        status::FILE_OUTSIDE_ROOTS => "FILE_OUTSIDE_ROOTS",
         status::LINUX_GROUP_INVALID => "LINUX_GROUP_INVALID",
         status::SESSION_SUSPENDED => "SESSION_SUSPENDED",
         status::SESSION_LIMIT_REACHED => "SESSION_LIMIT_REACHED",
@@ -3711,6 +3965,45 @@ fn main() -> ExitCode {
             eprintln!("error: {e}");
             print_usage();
             ExitCode::from(2)
+        }
+    }
+}
+
+// Points where a unit test acts as a concurrent attacker would. Per
+// thread, so tests running in parallel don't see each other's hooks.
+#[cfg(test)]
+mod test_hooks {
+    use std::cell::RefCell;
+    use std::path::Path;
+
+    type Hook = Box<dyn FnOnce(&Path)>;
+
+    thread_local! {
+        static BEFORE_PUBLISH: RefCell<Option<Hook>> = RefCell::new(None);
+        static SIGNING_KEY_WRITTEN: RefCell<Option<Hook>> = RefCell::new(None);
+    }
+
+    /// Runs `hook` with the staged temporary file's path when the next
+    /// `publish_key_file` on this thread starts.
+    pub(super) fn set_before_publish(hook: impl FnOnce(&Path) + 'static) {
+        BEFORE_PUBLISH.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(super) fn before_publish(temp: &Path) {
+        if let Some(hook) = BEFORE_PUBLISH.with(|h| h.borrow_mut().take()) {
+            hook(temp);
+        }
+    }
+
+    /// Runs `hook` with the signing key's path once `signer-key create` has
+    /// written it.
+    pub(super) fn set_signing_key_written(hook: impl FnOnce(&Path) + 'static) {
+        SIGNING_KEY_WRITTEN.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(super) fn signing_key_written(path: &Path) {
+        if let Some(hook) = SIGNING_KEY_WRITTEN.with(|h| h.borrow_mut().take()) {
+            hook(path);
         }
     }
 }
@@ -4631,11 +4924,13 @@ mod tests {
         let err = run_protect("svc".into(), "vault.password".into(), source(), false, output, None).unwrap_err();
         // An existing file without --force -- or, in a build that reads the
         // host's real policy (a package build: no policy file, or production,
-        // run by an account that is neither root nor a deployer), the
-        // security-model check just before it.
+        // run by an account that is neither root nor a deployer, or a
+        // key_files.roots that doesn't include the test's temp folder), the
+        // policy check just before it.
         assert!(
             err.contains("already exists")
                 || err.contains("--force")
+                || err.contains("not under a folder the policy allows key files in")
                 || err.contains("hkdfguard_security_model")
                 || err.contains("under the production security model this account"),
             "{err}"
@@ -4891,7 +5186,7 @@ mod tests {
     fn with_policy<F: FnOnce()>(doc: &str, f: F) {
         let dir = private_tempdir();
         let policy = dir.path().join("policy.toml");
-        fs::write(&policy, doc).unwrap();
+        fs::write(&policy, test_tmp::with_key_roots(doc)).unwrap(); // key files under the test root
         fs::set_permissions(&policy, fs::Permissions::from_mode(0o644)).unwrap(); // not the umask: some distros default to 002 (group-writable), which the policy loader correctly refuses
         std::env::set_var("HKDFGUARD_POLICY_FILE", &policy);
         f();
@@ -5683,5 +5978,128 @@ mod tests {
         let err = run_signer_key_create(path("signer.key"), path("no-such-folder/signer.pub")).unwrap_err();
         assert!(err.contains("the signing key was removed again"), "{err}");
         assert!(!std::path::Path::new(&path("signer.key")).exists());
+    }
+
+    // F17: the staged file is published only if it is still the file this
+    // run wrote. One replaced in between (the folder's owner can, in the
+    // developer model) is refused, and its bytes are not published.
+    #[test]
+    fn a_staged_file_replaced_before_publishing_is_not_published() {
+        for force in [false, true] {
+            let dir = private_tempdir();
+            let key = fs::canonicalize(dir.path()).unwrap().join("wrapped.key");
+            if force {
+                write_key(&key, b"the old key file", false).unwrap();
+            }
+            let staged = stage_key_file(&key, "wrapped.key", b"this run's payload", None, KEY_FILE_MODE).unwrap();
+            test_hooks::set_before_publish(|temp| {
+                fs::remove_file(temp).unwrap();
+                fs::write(temp, b"someone else's bytes").unwrap();
+                fs::set_permissions(temp, fs::Permissions::from_mode(0o600)).unwrap();
+            });
+            let err = publish_key_file(staged, &key, "wrapped.key", force).unwrap_err();
+            assert!(err.contains("wrapped.key"), "{err}");
+            if force {
+                assert_eq!(fs::read(&key).unwrap(), b"the old key file", "force: the old file is still there");
+            } else {
+                assert!(!path_is_taken(&key), "nothing published");
+            }
+        }
+    }
+
+    // F17: publishing happens in the folder that was checked, through its
+    // descriptor. A folder swapped for a link to another one after staging
+    // gets nothing created in the other.
+    #[test]
+    fn a_key_folder_swapped_for_a_link_after_staging_gets_nothing_published_elsewhere() {
+        let dir = private_tempdir();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        let (keys, elsewhere) = (base.join("keys"), base.join("elsewhere"));
+        fs::create_dir(&keys).unwrap();
+        fs::create_dir(&elsewhere).unwrap();
+        let key = keys.join("wrapped.key");
+        let staged = stage_key_file(&key, "wrapped.key", b"payload", None, KEY_FILE_MODE).unwrap();
+        let (moved, target) = (base.join("keys.moved"), elsewhere.clone());
+        test_hooks::set_before_publish(move |_| {
+            let keys = moved.with_file_name("keys");
+            fs::rename(&keys, &moved).unwrap();
+            std::os::unix::fs::symlink(&target, &keys).unwrap();
+        });
+        assert!(publish_key_file(staged, &key, "wrapped.key", false).is_err());
+        assert_only(&elsewhere, &[]);
+        assert_only(&base.join("keys.moved"), &[]);
+    }
+
+    // N9: a signing key whose public key could not be written is
+    // overwritten before it is removed, through the descriptor that wrote
+    // it.
+    #[test]
+    #[cfg(feature = "delivery")]
+    fn a_signing_key_removed_after_a_failure_is_overwritten_first() {
+        let dir = private_tempdir();
+        let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+        let held: std::rc::Rc<std::cell::RefCell<Option<File>>> = Default::default();
+        let keep = held.clone();
+        test_hooks::set_signing_key_written(move |p| *keep.borrow_mut() = Some(File::open(p).unwrap()));
+        let err = run_signer_key_create(path("signer.key"), path("no-such-folder/signer.pub")).unwrap_err();
+        assert!(err.contains("the signing key was removed again"), "{err}");
+        assert!(!Path::new(&path("signer.key")).exists());
+        let mut file = held.borrow_mut().take().expect("the hook ran");
+        let mut left = Vec::new();
+        file.seek(SeekFrom::Start(0)).unwrap();
+        file.read_to_end(&mut left).unwrap();
+        assert!(!left.is_empty() && left.iter().all(|&b| b == 0), "overwritten with zeros before removal: {} bytes", left.len());
+    }
+
+    // N5: never widened, narrowed to owner read/write and group read.
+    #[test]
+    fn a_rewrapped_key_file_keeps_its_mode_narrowed() {
+        for (old, new) in [
+            (0o400, 0o400),
+            (0o440, 0o440),
+            (0o600, 0o600),
+            (0o640, 0o640),
+            (0o644, 0o640),
+            (0o660, 0o640),
+            (0o666, 0o640),
+            (0o000, 0o400),
+            (0o200, 0o600),
+            (0o100_440, 0o440), // the file-type bits of st_mode are dropped
+            (0o4755, 0o640),
+        ] {
+            assert_eq!(rewrapped_mode(old), new, "from {old:o}");
+        }
+    }
+
+    // F9: `rewrap` refuses up front what staging would fail at, after the
+    // provider had been asked to unwrap and wrap.
+    #[test]
+    fn only_root_or_the_owner_in_the_group_may_rewrap_a_key_file() {
+        assert!(may_give(1000, 1000, 0, 0, &[]), "root gives anything");
+        assert!(may_give(1000, 1000, 1000, 1000, &[]), "the owner, in the group as its egid");
+        assert!(may_give(1000, 50, 1000, 1000, &[4, 50]), "the owner, in the group as a supplementary group");
+        assert!(!may_give(1000, 50, 1000, 1000, &[4]), "the owner outside the file's group");
+        assert!(!may_give(0, 0, 1000, 1000, &[0]), "a root-owned file, to anyone else");
+        assert!(!may_give(1001, 1000, 1000, 1000, &[1000]), "another account's file, even in its group");
+        // SAFETY: no arguments, cannot fail.
+        let euid = unsafe { libc::geteuid() };
+        if euid != 0 {
+            let err = require_may_give("k.key", euid.wrapping_add(1), 0).unwrap_err();
+            assert!(err.contains("Run rewrap as root") && err.contains("k.key was not touched"), "{err}");
+        }
+    }
+
+    #[test]
+    fn rewrap_takes_one_optional_fingerprint() {
+        let fp = "AB".repeat(32);
+        match parse_args(argv(&["prog", "rewrap", "-kf", "k", "-sn", "svc", "--fingerprint", &fp])) {
+            Ok(ParseOutcome::Run(Command::Rewrap { fingerprint, .. })) => assert_eq!(fingerprint, Some([0xAB; 32])),
+            _ => panic!("expected a rewrap with a fingerprint"),
+        }
+        match parse_args(argv(&["prog", "rewrap", "-kf", "k", "-sn", "svc"])) {
+            Ok(ParseOutcome::Run(Command::Rewrap { fingerprint, .. })) => assert_eq!(fingerprint, None),
+            _ => panic!("expected a rewrap"),
+        }
+        assert!(expect_parse_err(argv(&["prog", "rewrap", "-kf", "k", "-sn", "svc", "-fp", &fp, "-fp", &fp])).contains("--fingerprint"));
     }
 }

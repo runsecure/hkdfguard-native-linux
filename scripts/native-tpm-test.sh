@@ -150,11 +150,16 @@ fi
 # tables in $3. allow_unpinned_provisioning: the suite provisions before it
 # can learn the storage root key's Name, which the library otherwise
 # refuses; a deployment pins the Name instead (see section 5's output).
+# Key files are written under $WORK (and, for the reboot test, its state
+# directory), so key_files.roots names those folders, every link resolved,
+# as the library compares them.
+KEY_ROOTS="\"$(realpath -m "$WORK")\""
 policy() { # policy <selection...> [extra [tpm] keys] [more tables]
     printf 'security_model = "developer"\n%s\n\n[tpm]\ntcti = "%s"\nkey_dir = "%s"\nallow_unpinned_provisioning = true\n%s\n' "$1" "$TCTI" "$KEY_DIR" "${2:-}"
     if [ "$HAVE_SOFTHSM" -eq 1 ]; then
         printf '\n[pkcs11]\nmodule = "%s"\npin_file = "%s"\ntoken_label = "hkdfguard-test"\n' "$SOFTHSM_MODULE" "$WORK/pkcs11.pin"
     fi
+    printf '\n[key_files]\nroots = [%s]\n' "$KEY_ROOTS"
     printf '%s\n' "${3:-}"
 }
 
@@ -193,6 +198,7 @@ if [ "$MODE" = "reboot" ]; then
     # The key file must be the same before and after the reboot: keep the
     # key directory with the rest of the captured state.
     KEY_DIR="$STATE/tpm-keys"
+    KEY_ROOTS="$KEY_ROOTS, \"$(realpath -m "$STATE")\""
     use_policy $'[selection]\nmode = "require"\nprovider = "tpm2"'
 
     # Deletes exactly the files capture writes -- never anything else in
@@ -319,8 +325,10 @@ pinned_session_salt_key_name = \"$SALT_NAME\""
 REQUIRED_PINS="[tpm.pinned_names]
 \"com.company.orders\" = \"$SVC_NAME\""
 note "with this machine's real key directory in place of the scratch one, this is what a"
-note "hardened deployment on THIS machine would install at /etc/hkdfguard/policy.toml:"
-policy "$REQUIRED_SELECTION" "$REQUIRED_TPM_KEYS" "$REQUIRED_PINS" | grep -v '^allow_unpinned_provisioning' | sed 's/^/     /'
+note "hardened deployment on THIS machine would install at /etc/hkdfguard/policy.toml"
+note "(without the scratch key_files.roots: key files then go in /etc/hkdfguard/keys or /var/lib/hkdfguard/keys):"
+policy "$REQUIRED_SELECTION" "$REQUIRED_TPM_KEYS" "$REQUIRED_PINS" \
+    | grep -v -e '^allow_unpinned_provisioning' -e '^\[key_files\]' -e '^roots = ' | sed 's/^/     /'
 
 # ---------------------------------------------------------------------
 # 6. C ABI round trip on the TPM, under both policies

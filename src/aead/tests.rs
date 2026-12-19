@@ -21,6 +21,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::Ordering;
 
 mod ages;
+mod budgets;
 mod rewrap;
 mod wrapped;
 
@@ -66,6 +67,7 @@ impl Drop for Env {
         cache::seam::PANIC_IN_REVEAL.store(false, Ordering::SeqCst);
         cache::seam::set_identity(None);
         keys::seam::set(None);
+        keys::seam::set_keep_at(None);
         crate::secure_pages::test_seams::set_mlock_fails(false);
         crate::secure_pages::test_seams::set_secretmem_unavailable(false);
         clock::seam::set(None);
@@ -551,6 +553,28 @@ fn key_file_refusals_carry_open_files_codes_and_audits() {
 
 #[test]
 #[serial]
+fn a_session_is_opened_only_for_a_key_file_beneath_a_root() {
+    let e = env("");
+    let service = e.service("aead.test.roots");
+    let path = e.key_file(&service, &[8; 32], "rooted.key");
+    let elsewhere = secure_file::private_tempdir();
+    {
+        let roots = std::fs::canonicalize(elsewhere.path()).unwrap();
+        let _narrowed = TestPolicy::write(&format!("[key_files]\nroots = [\"{}\"]\n", roots.display()));
+        assert_eq!(encrypt(&service, &path, AES, b"", b"x"), Err(status::FILE_OUTSIDE_ROOTS));
+        let well_formed = [b'A'; 40]; // 30 bytes: a value's shape, so the refusal is the key file's
+        assert_eq!(decrypt(&service, &path, AES, b"", &well_formed), Err(status::FILE_OUTSIDE_ROOTS));
+        assert!(cache::cache().peek_for_tests("aead.test.roots", path.as_bytes()).is_none(), "no session was opened");
+    }
+    let records = captured_containing("rooted.key");
+    assert!(records.iter().any(|r| r.contains("event=2003 op=hkdfguard_encrypt result=FILE_OUTSIDE_ROOTS(-40)")), "{records:?}");
+    // Back under the test root: the same file opens.
+    let value = encrypt(&service, &path, AES, b"", b"rooted").unwrap();
+    assert_eq!(decrypt(&service, &path, AES, b"", value.as_bytes()).unwrap(), b"rooted");
+}
+
+#[test]
+#[serial]
 fn a_session_is_its_identitys_and_refreshes_only_while_the_process_runs_as_it() {
     // (tests/aead_identity.rs does this with real credentials, as root.)
     let e = env("refresh_seconds = 10\nmax_refresh_failures = 2\nidle_seconds = 3600\n");
@@ -724,6 +748,7 @@ fn a_changed_key_file_ends_the_session_at_the_next_refresh() {
 fn the_encryption_budget_warns_refuses_and_outlives_sessions() {
     let e = env("idle_seconds = 30\n");
     keys::seam::set(Some((4, 8)));
+    keys::seam::set_keep_at(Some(4)); // as 2^16 is to the real limits
     let service = e.service("aead.test.budget");
     let path = e.key_file(&service, &[11; 32], "budget.key");
     let spelled = CString::new(format!("{}/./budget.key", e.keys.path().display())).unwrap();
@@ -732,7 +757,7 @@ fn the_encryption_budget_warns_refuses_and_outlives_sessions() {
         encrypt(&service, &spelled, AES, b"", b"v").unwrap(); // 2..4: another spelling, the same count
     }
     assert_eq!(events("aead.test.budget", 1011).len(), 1, "the 4th writes 1011");
-    clock::seam::advance_secs(31); // both sessions idle: reopened, count kept
+    clock::seam::advance_secs(31); // both sessions idle: reopened, count kept (at the keep threshold)
     for _ in 0..4 {
         encrypt(&service, &path, AES, b"", b"v").unwrap(); // 5..8
     }

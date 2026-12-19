@@ -34,6 +34,10 @@ done
 
 RUSTFLAGS="$BASE_RUSTFLAGS" cargo test --locked --no-run --message-format=json \
     | test_executables > target/test-lists/default
+# tests/aead_unload.rs dlopens the libhkdfguard.so beside the tests, which
+# cargo test does not build: build it first, with the same flags.
+RUSTFLAGS="$BASE_RUSTFLAGS --cfg hkdfguard_test_paths" CARGO_TARGET_DIR=target/test-paths \
+    cargo build --locked --features pkcs11 --lib
 RUSTFLAGS="$BASE_RUSTFLAGS --cfg hkdfguard_test_paths" CARGO_TARGET_DIR=target/test-paths \
     cargo test --locked --features pkcs11 --no-run --message-format=json \
     | test_executables > target/test-lists/test-paths

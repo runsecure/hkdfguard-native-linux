@@ -8,7 +8,8 @@
 //! severities, and the same content, so one set of alerts reads both.
 //!
 //! - **Where.** Facility `authpriv`, tag `hkdfguard`, sent as a datagram to
-//!   `/dev/log` -- journald on systemd hosts, rsyslog/syslog-ng elsewhere
+//!   `/dev/log` (or over a stream connection, where it is a stream socket) --
+//!   journald on systemd hosts, rsyslog/syslog-ng elsewhere
 //!   (`/var/log/secure` or `/var/log/auth.log`). The socket is written
 //!   directly, not through `openlog(3)`/`syslog(3)`: those set process-wide
 //!   state (the tag, the facility) that belongs to the host.
@@ -336,20 +337,57 @@ pub(crate) fn dek_operation(op: Op, service: &str, payload: &[u8]) {
 /// `key_file` is the file the CLI's `rewrap` replaced, if it was one.
 pub(crate) fn dek_rewrapped(service: &str, old: &[u8], new: &[u8], key_file: Option<&Path>) {
     let old_fingerprint = Payload::from_bytes(old).map(|p| hex(&p.fingerprint)).unwrap_or_else(|_| "(unavailable)".to_string());
+    let (old_provider, _, _) = payload_fields(old);
     let (provider, fingerprint, created) = payload_fields(new);
+    // From another provider: under `allow_unwrap_from_lower_provider`, a
+    // payload made with only the lower provider's key is accepted, and
+    // re-wrapping it makes it genuine under the stronger KEK for good. A
+    // Warning, so each one is checked against the files meant to move.
+    let (severity, meaning) = if old_provider == provider {
+        (Severity::Info, "DEK re-wrapped under the service's current KEK: the same DEK, with the same creation time, in a new payload")
+    } else {
+        (
+            Severity::Warning,
+            "DEK re-wrapped from a payload under another provider to the service's current KEK: the same DEK, with the \
+             same creation time. Check that this payload was one meant to move",
+        )
+    };
     emit_labelled(
-        Severity::Info,
+        severity,
         DEK_REWRAPPED,
         &format!(
             "op={} result=OK service={} old_payload_sha256={} payload_sha256={} old_kek_fingerprint={old_fingerprint} \
-             kek_fingerprint={fingerprint} provider={provider}{created}",
+             kek_fingerprint={fingerprint} old_provider={old_provider} provider={provider}{created}",
             Op::RewrapDek.name(),
             quote(service.as_bytes()),
             hex(&Sha256::digest(old)),
             hex(&Sha256::digest(new)),
         ),
         key_file.map(|p| ("key_file", p)),
-        "DEK re-wrapped under the service's current KEK: the same DEK, with the same creation time, in a new payload",
+        meaning,
+    );
+}
+
+/// The CLI's `rewrap` re-wrapped `key_file`'s DEK but did not write the new
+/// payload to it: the file could not be staged or published, or the CLI
+/// refused the result. Event 2005, naming the file, in place of the 1016 a
+/// replaced file gets.
+pub(crate) fn rewrap_not_written(service: &str, key_file: &Path) {
+    emit_labelled(
+        Severity::Error,
+        OPERATION_FAILED,
+        &format!(
+            "op={} result={}({}) service={}",
+            Op::RewrapDek.name(),
+            code_name(status::FILE_IO),
+            status::FILE_IO,
+            quote(service.as_bytes())
+        ),
+        Some(("key_file", key_file)),
+        &format!(
+            "{} failed: the DEK was re-wrapped, but the new payload was not written to the key file, which is unchanged",
+            Op::RewrapDek.name()
+        ),
     );
 }
 
@@ -613,7 +651,7 @@ pub(crate) fn operation_failed(op: Op, service: &str, code: i32) {
 /// `op` -- one of the calls that take no service name: the two that open a
 /// key file, hkdfguard_security_model, hkdfguard_key_file_principal_trusted
 /// -- failed with `code` because the policy, or a deployer group it names,
-/// can't be used. Event 2002, as [`operation_failed`] writes for the calls
+/// can't be used. Event 2004, as [`operation_failed`] writes for the calls
 /// that do take a service; any other code writes nothing. `path` is the
 /// key file the call was for, where it was for one.
 pub(crate) fn policy_refused(op: Op, code: i32, path: Option<&Path>) {
@@ -651,7 +689,10 @@ pub(crate) fn plaintext_key_file(op: Op, path: &Path) {
 /// replaced it -- an untrusted owner, a writable file or directory, a
 /// symlink in a directory others control, or a swap mid-open) or a file
 /// that isn't a well-formed payload (`FILE_MALFORMED`, `FILE_TOO_SHORT`,
-/// `FILE_TOO_LONG`). Event 2003, as for a payload that fails at unwrap.
+/// `FILE_TOO_LONG`), or a path outside every folder the policy allows key
+/// files in (`FILE_OUTSIDE_ROOTS`: a caller steered at a file it shouldn't
+/// read, or a key file put somewhere the deployment never meant). Event
+/// 2003, as for a payload that fails at unwrap.
 /// Anything else -- missing, unreadable, not a regular file -- isn't
 /// audited, and `FILE_PLAINTEXT_KEY` has its own event
 /// ([`plaintext_key_file`]). Names the file; none of its contents are logged.
@@ -663,6 +704,9 @@ pub(crate) fn key_file_refused(op: Op, path: &Path, code: i32) {
         }
         status::FILE_MALFORMED | status::FILE_TOO_SHORT | status::FILE_TOO_LONG => {
             "the key file is not a well-formed wrapped payload (truncated, corrupted, or tampered with)"
+        }
+        status::FILE_OUTSIDE_ROOTS => {
+            "the key file is not under a folder the policy allows key files in (key_files.roots); it was not opened"
         }
         _ => return,
     };
@@ -1110,6 +1154,14 @@ fn frame(severity: Severity, line: &str) -> String {
 
 #[cfg(not(test))]
 fn send(severity: Severity, line: &str) {
+    // The integration tests' out-of-process builds: records go to a socket
+    // the test bound, so a test can read what a CLI run audited. Never in
+    // a build that ships (packaging/check-shipped-binary.sh).
+    #[cfg(hkdfguard_test_paths)]
+    if let Some(socket) = std::env::var_os("HKDFGUARD_TEST_AUDIT_SOCKET") {
+        deliver(Path::new(&socket), severity, line);
+        return;
+    }
     deliver(Path::new(SYSLOG_SOCKET), severity, line);
 }
 
@@ -1148,13 +1200,96 @@ fn deliver(socket: &Path, severity: Severity, line: &str) {
     }
 }
 
-// Whether the record was handed to the socket.
+/// Set once the log socket has taken a record over a stream connection and
+/// refused a datagram, so later records try a stream first. A socket of
+/// the other type at the path is found again by the fallback either way.
+static LOG_SOCKET_IS_STREAM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+// Whether the record was handed to the socket. `/dev/log` is a datagram
+// socket under journald and most syslog daemons, and a stream socket under
+// some configurations (syslog-ng's `unix-stream()` source, some
+// container log relays), which refuse a datagram with EPROTOTYPE.
 fn send_to(socket: &Path, record: &str) -> bool {
-    let Ok(sock) = UnixDatagram::unbound() else { return false };
-    if sock.set_nonblocking(true).is_err() {
-        return false; // never risk blocking the call being audited
+    use std::sync::atomic::Ordering;
+    if LOG_SOCKET_IS_STREAM.load(Ordering::Relaxed) {
+        match send_stream(socket, record) {
+            Ok(()) => return true,
+            Err(e) if e.raw_os_error() == Some(libc::EPROTOTYPE) => {}
+            Err(_) => return false,
+        }
+        LOG_SOCKET_IS_STREAM.store(false, Ordering::Relaxed);
     }
-    sock.send_to(record.as_bytes(), socket).is_ok()
+    match send_datagram(socket, record) {
+        Ok(()) => true,
+        Err(e) if e.raw_os_error() == Some(libc::EPROTOTYPE) => {
+            let sent = send_stream(socket, record).is_ok();
+            if sent {
+                LOG_SOCKET_IS_STREAM.store(true, Ordering::Relaxed);
+            }
+            sent
+        }
+        Err(_) => false,
+    }
+}
+
+fn send_datagram(socket: &Path, record: &str) -> std::io::Result<()> {
+    let sock = UnixDatagram::unbound()?;
+    sock.set_nonblocking(true)?; // never risk blocking the call being audited
+    sock.send_to(record.as_bytes(), socket).map(drop)
+}
+
+// One record over a new stream connection: a non-blocking connect, one
+// send of the record and a NUL (the record separator syslog daemons take
+// on a stream), then close. Nothing is kept between records, so nothing is
+// inherited across fork. A connect or send that would block -- a full
+// backlog, a full buffer -- fails, and the record counts as dropped; a
+// short send does too. MSG_NOSIGNAL: a peer that went away must not raise
+// SIGPIPE in a host that never asked for it.
+fn send_stream(socket: &Path, record: &str) -> std::io::Result<()> {
+    use std::io::Error;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    let path = socket.as_os_str().as_bytes();
+    // SAFETY: sockaddr_un is plain old data; all zeroes is a valid value.
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if path.is_empty() || path.len() >= addr.sun_path.len() || path.contains(&0) {
+        return Err(Error::from_raw_os_error(libc::ENAMETOOLONG));
+    }
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (dst, src) in addr.sun_path.iter_mut().zip(path) {
+        *dst = *src as libc::c_char;
+    }
+    // SAFETY: plain syscall; the result is checked before use.
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return Err(Error::last_os_error());
+    }
+    // SAFETY: `fd` was just returned by socket(2) and is owned by nothing
+    // else; the OwnedFd closes it on every path.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    // SAFETY: `addr` is a valid, initialized sockaddr_un and the length
+    // passed is its size; connect(2) only reads it.
+    let rc = unsafe {
+        libc::connect(
+            fd.as_raw_fd(),
+            (&raw const addr).cast::<libc::sockaddr>(),
+            std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        return Err(Error::last_os_error()); // EAGAIN: the backlog is full
+    }
+    let mut message = Vec::with_capacity(record.len() + 1);
+    message.extend_from_slice(record.as_bytes());
+    message.push(0);
+    // SAFETY: `message` is valid for reads of its length for the call.
+    let sent = unsafe { libc::send(fd.as_raw_fd(), message.as_ptr().cast(), message.len(), libc::MSG_NOSIGNAL) };
+    if sent < 0 {
+        return Err(Error::last_os_error());
+    }
+    if sent as usize != message.len() {
+        return Err(Error::from_raw_os_error(libc::EAGAIN)); // part of a record: as good as dropped
+    }
+    Ok(())
 }
 
 // Unit tests never write to the host's real syslog: records are captured
@@ -1200,6 +1335,7 @@ pub(crate) fn code_name(code: i32) -> &'static str {
         status::FILE_IO => "FILE_IO",
         status::FILE_PLAINTEXT_KEY => "FILE_PLAINTEXT_KEY",
         status::FILE_UNTRUSTED => "FILE_UNTRUSTED",
+        status::FILE_OUTSIDE_ROOTS => "FILE_OUTSIDE_ROOTS",
         status::FILE_MALFORMED => "FILE_MALFORMED",
         status::FILE_TOO_SHORT => "FILE_TOO_SHORT",
         status::FILE_TOO_LONG => "FILE_TOO_LONG",
@@ -1434,6 +1570,7 @@ mod tests {
             (status::FILE_MALFORMED, "FILE_MALFORMED", "not a well-formed wrapped payload"),
             (status::FILE_TOO_SHORT, "FILE_TOO_SHORT", "not a well-formed wrapped payload"),
             (status::FILE_TOO_LONG, "FILE_TOO_LONG", "not a well-formed wrapped payload"),
+            (status::FILE_OUTSIDE_ROOTS, "FILE_OUTSIDE_ROOTS", "not under a folder the policy allows"),
         ] {
             let path = format!("/srv/audit-test/refused-{name}.key");
             key_file_refused(Op::OpenFile, Path::new(&path), code);
@@ -1493,6 +1630,60 @@ mod tests {
         assert_eq!(&buf[..n], record.as_bytes());
         // No receiver at all: nothing, at once -- and it says so.
         assert!(!send_to(&dir.path().join("absent.sock"), &record));
+    }
+
+    // F10 of the December 2026 review: a log socket that is a stream
+    // socket (syslog-ng's `unix-stream()` source, some containers'
+    // log relays) refuses a datagram with EPROTOTYPE, and every record was
+    // lost.
+    #[test]
+    #[cfg_attr(miri, ignore = "opens a Unix stream socket, which Miri can't")]
+    #[serial_test::serial(audit_socket_type)]
+    fn send_to_reaches_a_stream_socket_one_nul_terminated_record_per_connection() {
+        use std::io::Read;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        for text in ["first", "second"] {
+            let record = frame(Severity::Info, &format!("event=1002 msg=\"{text}\""));
+            assert!(send_to(&path, &record), "{text}: sent");
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut got = Vec::new();
+            conn.read_to_end(&mut got).unwrap();
+            assert_eq!(got, [record.as_bytes(), b"\0"].concat(), "{text}: one record, NUL-terminated, then closed");
+        }
+        // A datagram socket at the path again: found again.
+        std::fs::remove_file(&path).unwrap();
+        let receiver = UnixDatagram::bind(&path).unwrap();
+        let record = frame(Severity::Info, "event=1002 msg=\"third\"");
+        assert!(send_to(&path, &record));
+        let mut buf = [0u8; 1024];
+        let n = receiver.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n], record.as_bytes());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "opens a Unix stream socket, which Miri can't")]
+    #[serial_test::serial(audit_socket_type)]
+    fn a_stream_socket_with_a_full_backlog_drops_the_record_at_once() {
+        use std::os::fd::AsRawFd;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        // SAFETY: a listening socket the test owns; listen(2) again only
+        // changes its backlog, here to the smallest the kernel allows.
+        assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+        // Fill it with connections nobody accepts: a stream send that
+        // connects succeeds until the backlog is full.
+        let record = frame(Severity::Info, "event=1002 msg=\"x\"");
+        let mut queued = 0;
+        while send_stream(&path, &record).is_ok() {
+            queued += 1;
+            assert!(queued < 1000, "the backlog never filled");
+        }
+        let started = std::time::Instant::now();
+        assert!(!send_to(&path, &record), "dropped");
+        assert!(started.elapsed() < std::time::Duration::from_millis(100), "at once: {:?}", started.elapsed());
     }
 
     #[test]

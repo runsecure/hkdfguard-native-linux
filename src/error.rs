@@ -71,7 +71,8 @@ pub mod status {
     pub const FILE_PLAINTEXT_KEY: i32 = -37; // key file looks like an UNWRAPPED DEK (32 raw bytes, optionally followed by one line ending (LF or CRLF), or its base64 or hex) -- a likely key exposure
     pub const FILE_MALFORMED: i32 = -38; // key file is the right length but not a payload a wrap could have produced
     pub const FILE_UNTRUSTED: i32 = -39; // key file, or a directory deciding what its path names, is owned by someone the security model doesn't trust or writable by someone else (or was swapped mid-open): someone else could have replaced it
-    // -40..-63 reserved for future common codes.
+    pub const FILE_OUTSIDE_ROOTS: i32 = -40; // key file's real path (symlinks resolved) is not under any folder the policy allows key files in (key_files.roots, or the built-in /etc/hkdfguard/keys and /var/lib/hkdfguard/keys); it was not opened
+    // -41..-63 reserved for future common codes.
 
     // ---- Platform bands ----
     // Defined here so the table stays complete; only Linux's own are
@@ -318,6 +319,7 @@ mod tests {
         ("FILE_PLAINTEXT_KEY", status::FILE_PLAINTEXT_KEY, -37),
         ("FILE_MALFORMED", status::FILE_MALFORMED, -38),
         ("FILE_UNTRUSTED", status::FILE_UNTRUSTED, -39),
+        ("FILE_OUTSIDE_ROOTS", status::FILE_OUTSIDE_ROOTS, -40),
         ("WIN_GROUP_INVALID", status::WIN_GROUP_INVALID, -64),
         ("LINUX_GROUP_INVALID", status::LINUX_GROUP_INVALID, -80),
         ("MAC_ACCESS_CONTROL_CREATION_FAILED", status::MAC_ACCESS_CONTROL_CREATION_FAILED, -96),
