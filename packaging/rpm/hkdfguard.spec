@@ -311,6 +311,10 @@ done
   ownership and permission checks, not instead of them. Move key files kept
   elsewhere, or list their folders in key_files.roots. The packages create
   both default roots, root:root 0755.
+- The key directory, delivery and PKCS#11 login locks are released
+  explicitly (flock LOCK_UN) when their holder finishes, not only by
+  closing the descriptor: a child forked meanwhile by another thread of
+  the process kept the lock held until it exited.
 
 * Mon Dec 14 2026 runsecure <torin@torinblair.com> - 0.9.3-1
 - Encrypt and decrypt: hkdfguard_encrypt and hkdfguard_decrypt encrypt

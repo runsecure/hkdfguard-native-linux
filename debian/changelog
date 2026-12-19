@@ -69,6 +69,10 @@ hkdfguard (0.9.4-1) trixie; urgency=medium
     folders listed in key_files.roots. The packages create both default
     folders, root:root 0755; existing ones are left as they are. A library
     older than this refuses a policy with the table.
+  * The key directory, delivery and PKCS#11 login locks are released
+    explicitly (flock LOCK_UN) when their holder finishes, not only by
+    closing the descriptor: a child forked meanwhile by another thread of
+    the process kept the lock held until it exited.
 
  -- runsecure <torin@torinblair.com>  Wed, 16 Dec 2026 12:00:00 +0000
 
