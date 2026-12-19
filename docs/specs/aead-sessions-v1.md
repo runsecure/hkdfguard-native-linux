@@ -908,8 +908,8 @@ rest) and `op=session_refresh`, at most once per attempt. They name the session'
 Windows the event's User field is the impersonated opener, as for any impersonating
 caller; on Linux and macOS the record adds `session_euid` and `session_egid`, since the
 refresher runs with the process's credentials. Key-file refusals at open or refresh are
-audited as `hkdfguard_open_file`'s are (2003 for `FILE_UNTRUSTED` and malformed files,
-2006 for a plaintext key). Successful refreshes, idle evictions and session ends are not
+audited as `hkdfguard_open_file`'s are (2003 for `FILE_UNTRUSTED`, `FILE_OUTSIDE_ROOTS` and
+malformed files, 2006 for a plaintext key). Successful refreshes, idle evictions and session ends are not
 audited. Caller mistakes (`INVALID_ARGUMENT`, `BUFFER_TOO_SMALL`, `INVALID_SERVICE_NAME`,
 `ALGORITHM_UNSUPPORTED`, `CIPHERTEXT_MALFORMED`) are not audited, as today.
 

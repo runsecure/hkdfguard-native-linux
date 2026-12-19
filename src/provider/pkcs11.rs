@@ -744,9 +744,16 @@ fn write_shared_latch(dir: &Path, identity: Option<FileIdentity>, reason: &str) 
 /// yet seen accepted, so that processes starting together -- prefork
 /// workers -- learn of a wrong PIN from the first of them, not one attempt
 /// each. An exclusive `flock` on a file in `pkcs11.pin_state_dir`,
-/// released when dropped, or when its holder dies.
+/// released when dropped (explicitly: see [`crate::key_dir::release`]), or
+/// when its holder dies.
 struct SharedLoginLock {
-    _file: std::fs::File,
+    file: std::fs::File,
+}
+
+impl Drop for SharedLoginLock {
+    fn drop(&mut self) {
+        crate::key_dir::release(&self.file);
+    }
 }
 
 impl SharedLoginLock {
@@ -772,7 +779,7 @@ impl SharedLoginLock {
         loop {
             // SAFETY: `file` is an open descriptor for the life of this call.
             if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-                return Ok(SharedLoginLock { _file: file });
+                return Ok(SharedLoginLock { file });
             }
             let e = std::io::Error::last_os_error();
             match e.raw_os_error() {

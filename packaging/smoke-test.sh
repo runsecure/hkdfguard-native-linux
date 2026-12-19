@@ -23,10 +23,9 @@ section() { printf '\n\033[1;36m== %s ==\033[0m\n' "$1"; }
 [ $# -eq 2 ] || { echo "usage: $0 <package-dir> <examples-dir>" >&2; exit 2; }
 pkgs=$1
 examples=$2
-# Root's own private directory, not /tmp: the library refuses a key file
-# anywhere under a sticky, world-writable directory, and `hkdfguard wrap`
-# refuses to write one there. / and /root are root's and not writable by
-# anyone else.
+# Root's own private directory, not /tmp, for the build and scratch files.
+# Key files go beneath /var/lib/hkdfguard/keys (below): the example policy
+# names no other key_files.roots.
 work=$(mktemp -d /root/hkdfguard-smoke.XXXXXX)
 
 # The RPMs to install, by glob rather than find: Amazon Linux's base image
@@ -78,6 +77,10 @@ done
     || { echo "/var/lib/hkdfguard/delivery must be root:hkdfguard-deployers 0750, is $(stat -c '%U:%G %a' /var/lib/hkdfguard/delivery 2>&1)" >&2; exit 1; }
 [ "$(stat -c '%U:%G %a' /var/lib/hkdfguard/delivery/state)" = "root:hkdfguard-deployers 2770" ] \
     || { echo "/var/lib/hkdfguard/delivery/state must be root:hkdfguard-deployers 2770, is $(stat -c '%U:%G %a' /var/lib/hkdfguard/delivery/state 2>&1)" >&2; exit 1; }
+for dir in /etc/hkdfguard/keys /var/lib/hkdfguard/keys; do
+    [ "$(stat -c '%U:%G %a' "$dir")" = "root:root 755" ] \
+        || { echo "$dir (a default key file root) must be root:root 0755, is $(stat -c '%U:%G %a' "$dir" 2>&1)" >&2; exit 1; }
+done
 
 section "an administrator's owner and mode on the TPM key directory survive a reinstall"
 # What an upgrade runs: the postinst / %post again, and rpm reapplying the
@@ -185,13 +188,29 @@ cc -o "$work/dlopen_check" "$work/dlopen_check.c" -ldl
 section "CLI provision + wrap, unwrapped through the installed library"
 # shellcheck disable=SC2046
 cc -o "$work/cli_unwrap_check" "$examples/cli_unwrap_check.c" $(pkg-config --cflags --libs hkdfguard)
-install -m 0600 /dev/null "$work/dek.bin"
-head -c 32 /dev/urandom > "$work/dek.bin"
+# The key file goes beneath a default key file root, which the packages
+# created (checked above): the example policy lists no other. So does the
+# DEK, which cli_unwrap_check also opens, expecting it refused as plaintext.
+keys=$(mktemp -d /var/lib/hkdfguard/keys/smoke.XXXXXX)
+install -m 0600 /dev/null "$keys/dek.bin"
+head -c 32 /dev/urandom > "$keys/dek.bin"
 hkdfguard provision -sn com.company.cli
 # base64 reads the DEK from stdin and writes it to a pipe: it never
 # reaches an argument list.
-base64 -w0 < "$work/dek.bin" | hkdfguard wrap -kf "$work/wrapped.key" -sn com.company.cli --dek-stdin
-"$work/cli_unwrap_check" "$work/wrapped.key" com.company.cli "$work/dek.bin"
+base64 -w0 < "$keys/dek.bin" | hkdfguard wrap -kf "$keys/wrapped.key" -sn com.company.cli --dek-stdin
+"$work/cli_unwrap_check" "$keys/wrapped.key" com.company.cli "$keys/dek.bin"
+# Outside every root (/root): wrap refuses to write a key file there, and
+# the library to read one (HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS, -40).
+if base64 -w0 < "$keys/dek.bin" | hkdfguard wrap -kf "$work/outside.key" -sn com.company.cli --dek-stdin 2>/dev/null; then
+    echo "wrap wrote a key file outside key_files.roots" >&2; exit 1
+fi
+[ ! -e "$work/outside.key" ] || { echo "a refused wrap left $work/outside.key" >&2; exit 1; }
+cp "$keys/wrapped.key" "$work/outside.key"
+if out=$("$work/cli_unwrap_check" "$work/outside.key" com.company.cli "$keys/dek.bin" 2>&1); then
+    echo "the library read a key file outside key_files.roots" >&2; exit 1
+fi
+grep -q -- 'failed: -40$' <<<"$out" || { echo "a key file outside key_files.roots was refused, but not with -40: $out" >&2; exit 1; }
+rm -rf "$keys"
 
 rm /etc/hkdfguard/policy.toml
 

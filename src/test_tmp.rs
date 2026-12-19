@@ -32,6 +32,19 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+/// `policy`, with a `[key_files]` table allowing key files under [`root`]
+/// (every symlink above it resolved, as the library compares it) unless it
+/// already has one: test key files live there, not under the built-in
+/// /etc/hkdfguard/keys or /var/lib/hkdfguard/keys.
+pub fn with_key_roots(policy: &str) -> String {
+    if policy.contains("[key_files]") {
+        return policy.to_string();
+    }
+    let root = fs::canonicalize(root()).expect("the test temp root resolves");
+    let sep = if policy.is_empty() || policy.ends_with('\n') { "" } else { "\n" };
+    format!("{policy}{sep}[key_files]\nroots = [\"{}\"]\n", root.display())
+}
+
 /// A fresh `0700` directory under [`root`], removed when dropped.
 pub fn private_tempdir() -> tempfile::TempDir {
     tempfile::Builder::new()

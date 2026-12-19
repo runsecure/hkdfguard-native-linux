@@ -33,7 +33,7 @@ use crate::provider::ProviderType;
 use crate::security_model::SecurityModel;
 use serde::Deserialize;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Location of the policy file. Every build that ships reads only this
@@ -212,6 +212,116 @@ struct PolicyFile {
     payloads: RawPayloadsPolicy,
     #[serde(default)]
     delivery: RawDeliveryPolicy,
+    #[serde(default)]
+    key_files: RawKeyFilesPolicy,
+}
+
+/// Where key files may be (`[key_files]`): an allow list of folders.
+/// Absent, [`DEFAULT_KEY_FILE_ROOTS`].
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawKeyFilesPolicy {
+    roots: Option<Vec<String>>,
+}
+
+/// The folders key files may be in when the policy names none
+/// (`key_files.roots` absent).
+pub(crate) const DEFAULT_KEY_FILE_ROOTS: &[&str] = &["/etc/hkdfguard/keys", "/var/lib/hkdfguard/keys"];
+
+/// Most folders `key_files.roots` may list.
+const MAX_KEY_FILE_ROOTS: usize = 64;
+
+/// The folders a key file may be in: `key_files.roots`, validated, or
+/// [`DEFAULT_KEY_FILE_ROOTS`]. An allow list, applied on top of the trust
+/// checks every key file already passes (owner, writers, sticky folders,
+/// FUSE, procfs and sysfs), never instead of them: a root listed by
+/// mistake -- `/tmp`, say -- still holds no key file anyone else could
+/// have replaced.
+///
+/// A key file is inside a root when its *real* path -- every symlink
+/// resolved, the way `hkdfguard_open_file` resolves it before opening
+/// anything -- lies beneath the root, compared component by component:
+/// `/etc/hkdfguard/keys` admits `/etc/hkdfguard/keys/orders.key` and
+/// `/etc/hkdfguard/keys/orders/dek.bin`, but not
+/// `/etc/hkdfguard/keys-old/orders.key`. So a symlink inside a root that
+/// points outside every root is refused, and one outside that points in is
+/// judged by where it leads. Roots are compared as written, never
+/// resolved: a root must be a real folder's own path (`/run/...`, not a
+/// link such as `/var/run/...`), or nothing will ever be found inside it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct KeyFileRoots(Vec<PathBuf>);
+
+impl Default for KeyFileRoots {
+    fn default() -> Self {
+        KeyFileRoots(DEFAULT_KEY_FILE_ROOTS.iter().map(PathBuf::from).collect())
+    }
+}
+
+impl KeyFileRoots {
+    /// Exactly `roots`, unvalidated -- for tests that need a root the
+    /// policy parser would also accept, without writing a policy.
+    #[cfg(test)]
+    pub(crate) fn of(roots: &[&Path]) -> Self {
+        KeyFileRoots(roots.iter().map(|r| r.to_path_buf()).collect())
+    }
+
+    /// Whether `real` -- a path with every symlink already resolved, as
+    /// `secure_file::resolve_trusted` returns it -- lies beneath a root.
+    /// A root itself is not a key file.
+    pub(crate) fn contains(&self, real: &Path) -> bool {
+        self.0.iter().any(|root| real != root.as_path() && real.starts_with(root))
+    }
+
+    /// The roots, for messages: `"/a", "/b"`.
+    pub(crate) fn describe(&self) -> String {
+        self.0.iter().map(|r| format!("\"{}\"", r.display())).collect::<Vec<_>>().join(", ")
+    }
+}
+
+impl RawKeyFilesPolicy {
+    fn validate(self) -> Result<KeyFileRoots> {
+        let Some(roots) = self.roots else {
+            return Ok(KeyFileRoots::default());
+        };
+        let bad = |value: &str, why: &str| Err(Error::Policy(format!("hkdfguard policy: key_files.roots entry \"{value}\" {why}")));
+        if roots.is_empty() {
+            return Err(Error::Policy(
+                "hkdfguard policy: key_files.roots is empty, which would refuse every key file; list the folders key \
+                 files are kept in, or leave it out for the defaults"
+                    .to_string(),
+            ));
+        }
+        if roots.len() > MAX_KEY_FILE_ROOTS {
+            return Err(Error::Policy(format!(
+                "hkdfguard policy: key_files.roots lists {} folders; at most {MAX_KEY_FILE_ROOTS} are allowed",
+                roots.len()
+            )));
+        }
+        let mut validated: Vec<PathBuf> = Vec::with_capacity(roots.len());
+        for value in &roots {
+            if value.contains('\0') {
+                return bad(value, "contains a NUL character");
+            }
+            let path = absolute_path("key_files.roots entry", value)?;
+            use std::path::Component;
+            // `..` would make the root mean something other than what it
+            // says, once a link along the way is followed (`.` is dropped
+            // when the path is split into components).
+            if path.components().any(|c| matches!(c, Component::ParentDir)) {
+                return bad(value, "contains \"..\": name the folder by its plain real path");
+            }
+            // Rebuilt from its components: `//etc//keys/` is `/etc/keys`.
+            let path: PathBuf = path.components().collect();
+            if path.parent().is_none() {
+                return bad(value, "is the root of the filesystem, which would allow key files anywhere; list the folders key files are kept in");
+            }
+            if validated.contains(&path) {
+                return bad(value, "is listed more than once");
+            }
+            validated.push(path);
+        }
+        Ok(KeyFileRoots(validated))
+    }
 }
 
 /// Envelope delivery (`[delivery]`): where the host keeps its delivery
@@ -1086,6 +1196,8 @@ pub struct Policy {
     /// `[payloads]`: DEK age limits (spec §17.3).
     payloads: AgeLimits,
     delivery: DeliverySettings,
+    /// `[key_files]`: where key files may be.
+    key_file_roots: KeyFileRoots,
 }
 
 impl Policy {
@@ -1305,7 +1417,13 @@ impl Policy {
             session: raw.session.validate()?,
             payloads: raw.payloads.validate()?,
             delivery: raw.delivery.validate()?,
+            key_file_roots: raw.key_files.validate()?,
         })
+    }
+
+    /// The folders key files may be in (`key_files.roots`, or the defaults).
+    pub(crate) fn key_file_roots(&self) -> &KeyFileRoots {
+        &self.key_file_roots
     }
 
     /// The `[delivery]` settings.
@@ -1793,6 +1911,14 @@ pub(crate) fn delivery_settings() -> Result<DeliverySettings> {
     load().map(|policy| policy.delivery().clone())
 }
 
+/// The folders key files may be in, for `hkdfguard_open_file`, its secret
+/// twin, an encrypt or decrypt session, and the CLI commands that write
+/// key files. A missing or invalid policy is an error: like the trust
+/// rules beside it, the allow list never vanishes with a broken policy.
+pub(crate) fn key_file_roots() -> Result<KeyFileRoots> {
+    load().map(|policy| policy.key_file_roots().clone())
+}
+
 /// The administrator-pinned TPM Name for `service`, if any.
 ///
 /// This is the part of Name checking that actually resists substitution.
@@ -2042,7 +2168,7 @@ pub(crate) mod test_support {
     /// Tables a layered policy merges key by key; every other top-level key
     /// (`[selection]` above all) is replaced whole, so a test's selection is
     /// never a blend of its own and the harness's.
-    const MERGED_TABLES: &[&str] = &["tpm", "pkcs11", "external_secret", "session", "delivery"];
+    const MERGED_TABLES: &[&str] = &["tpm", "pkcs11", "external_secret", "session", "delivery", "key_files"];
 
     struct Layer {
         path: PathBuf,
@@ -2114,6 +2240,13 @@ pub(crate) mod test_support {
             if !merged.contains_key("security_model") {
                 merged.insert("security_model".into(), toml::Value::String("developer".into()));
             }
+            // Test key files live under the private test root, not the
+            // built-in /etc/hkdfguard/keys or /var/lib/hkdfguard/keys; a
+            // test of the roots themselves sets its own.
+            let key_files = merged.entry("key_files").or_insert_with(|| toml::Value::Table(toml::Table::new()));
+            if let toml::Value::Table(key_files) = key_files {
+                key_files.entry("roots").or_insert_with(|| toml::Value::Array(vec![toml::Value::String(test_key_root())]));
+            }
             let text = toml::to_string(&merged).expect("a merged policy serializes");
             Self::push(&text, Some(merged))
         }
@@ -2159,6 +2292,13 @@ pub(crate) mod test_support {
         }
     }
 
+    /// The folder unit tests' key files are made under -- the private test
+    /// root, every symlink above it resolved -- as `key_files.roots` names it.
+    pub(crate) fn test_key_root() -> String {
+        let root = std::fs::canonicalize(crate::test_tmp::root()).expect("the test temp root resolves");
+        root.to_str().expect("the test temp root is UTF-8").to_string()
+    }
+
     /// Points the external-secret provider at `dir` (`external_secret.dir`),
     /// layered over the policy in force.
     pub(crate) fn secret_mount(dir: &Path) -> TestPolicy {
@@ -2182,6 +2322,68 @@ mod tests {
 
     fn compiled(types: &[ProviderType]) -> Vec<ProviderType> {
         types.to_vec()
+    }
+
+    // ---- [key_files] ----
+
+    fn roots_of(doc: &str) -> Result<KeyFileRoots> {
+        Policy::from_toml_str(&format!("[selection]\nmode = \"prefer\"\n{doc}")).map(|p| p.key_file_roots().clone())
+    }
+
+    #[test]
+    fn key_file_roots_default_when_absent() {
+        assert_eq!(roots_of("").unwrap(), KeyFileRoots::default());
+        assert_eq!(roots_of("[key_files]\n").unwrap(), KeyFileRoots::default(), "the table without the key");
+        let defaults = KeyFileRoots::default();
+        assert!(defaults.contains(Path::new("/etc/hkdfguard/keys/orders.key")));
+        assert!(defaults.contains(Path::new("/var/lib/hkdfguard/keys/orders/dek.wrapped")), "any depth");
+        assert!(!defaults.contains(Path::new("/var/lib/orders/dek.wrapped")));
+        assert!(!defaults.contains(Path::new("/etc/hkdfguard/policy.toml")));
+    }
+
+    #[test]
+    fn key_file_roots_are_read_normalized_and_matched_by_component() {
+        let roots = roots_of("[key_files]\nroots = [\"/srv/keys\", \"//opt//app/./keys/\"]\n").unwrap();
+        assert!(roots.contains(Path::new("/srv/keys/a.key")));
+        assert!(roots.contains(Path::new("/srv/keys/orders/a.key")));
+        assert!(roots.contains(Path::new("/opt/app/keys/a.key")), "doubled slashes, `.` and a trailing slash are spelling");
+        assert!(!roots.contains(Path::new("/srv/keys-old/a.key")), "component by component, never by string prefix");
+        assert!(!roots.contains(Path::new("/srv/keys")), "a root is not a key file");
+        assert!(!roots.contains(Path::new("/srv/a.key")));
+        assert!(!roots.contains(Path::new("/etc/hkdfguard/keys/a.key")), "listing roots replaces the defaults");
+        assert_eq!(roots.describe(), "\"/srv/keys\", \"/opt/app/keys\"");
+    }
+
+    #[test]
+    fn key_file_roots_that_allow_nothing_or_everything_are_invalid() {
+        for (doc, says) in [
+            ("roots = []", "is empty"),
+            ("roots = [\"keys\"]", "must be an absolute path"),
+            ("roots = [\"/\"]", "root of the filesystem"),
+            ("roots = [\"//\"]", "root of the filesystem"),
+            ("roots = [\"/srv/../etc\"]", "\"..\""),
+            ("roots = [\"/srv/keys\", \"/srv/keys/\"]", "more than once"),
+            ("roots = [\"/srv/k\\u0000\"]", "NUL"),
+            ("roots = \"/srv/keys\"", "invalid type"),
+            ("dir = \"/srv/keys\"", "unknown field"),
+        ] {
+            let e = roots_of(&format!("[key_files]\n{doc}\n")).unwrap_err().to_string();
+            assert!(e.contains(says), "{doc}: {e}");
+        }
+        let many = (0..=MAX_KEY_FILE_ROOTS).map(|i| format!("\"/srv/k{i}\"")).collect::<Vec<_>>().join(", ");
+        let e = roots_of(&format!("[key_files]\nroots = [{many}]\n")).unwrap_err().to_string();
+        assert!(e.contains("at most 64"), "{e}");
+        let most = (0..MAX_KEY_FILE_ROOTS).map(|i| format!("\"/srv/k{i}\"")).collect::<Vec<_>>().join(", ");
+        assert!(roots_of(&format!("[key_files]\nroots = [{most}]\n")).is_ok());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn key_file_roots_fail_closed_without_a_valid_policy() {
+        let _absent = TestPolicy::absent();
+        assert!(key_file_roots().is_err(), "no policy: no allow list to fall back on, and no key file is read");
+        let _invalid = TestPolicy::exact("[selection]\nmode = \"prefer\"\n[key_files]\nroots = []\n");
+        assert!(key_file_roots().is_err());
     }
 
     // ---- [session] ----
@@ -3616,6 +3818,14 @@ mod tests {
         assert_eq!(policy.pkcs11(), &Pkcs11Settings::default());
         // Plaintext delivery as it always was, and no envelope for anyone.
         assert_eq!(policy.delivery(), &DeliverySettings::default());
+        assert_eq!(policy.key_file_roots(), &KeyFileRoots::default());
+        // And the roots it shows commented out are those defaults.
+        let shown = EXAMPLE_POLICY
+            .lines()
+            .find_map(|line| line.strip_prefix("#roots = "))
+            .expect("the example shows key_files.roots");
+        let uncommented = Policy::from_toml_str(&format!("[selection]\nmode = \"prefer\"\n[key_files]\nroots = {shown}\n")).unwrap();
+        assert_eq!(uncommented.key_file_roots(), &KeyFileRoots::default());
     }
 
     // ...and every setting the example shows commented out is one this

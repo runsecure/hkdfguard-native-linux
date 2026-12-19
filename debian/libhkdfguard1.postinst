@@ -39,4 +39,11 @@ for entry in /var/lib/hkdfguard/delivery:0750 /var/lib/hkdfguard/delivery/state:
     fi
 done
 
+# The key file roots, /etc/hkdfguard/keys and /var/lib/hkdfguard/keys: the
+# folders the default policy reads key files beneath ([key_files] roots).
+# They stay the root:root 0755 directories dpkg makes, which only root can
+# write to; an administrator creates a folder per service inside them
+# (docs/configuration.md, "Where key files may be"). dpkg never changes an
+# existing directory, so a mode or owner chosen for them is kept.
+
 exit 0

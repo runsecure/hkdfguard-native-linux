@@ -67,15 +67,29 @@ build cli_unwrap_check
 
 # CLI provisions and wraps; a separate process unwraps through the library.
 # The wrapped payload's second byte names the provider that served it
-# (src/payload.rs): 2 PKCS#11, 3 external secret, 5 ephemeral.
+# (src/payload.rs): 2 PKCS#11, 3 external secret, 5 ephemeral. The key
+# file -- and the plaintext DEK beside it, which cli_unwrap_check also
+# opens to see it refused as one -- go in /var/lib/hkdfguard/keys, one of
+# the built-in key_files.roots: neither policy here names any.
 cli_round_trip() { # cli_round_trip <service> <expected provider byte>
-    install -m 0600 /dev/null "$work/dek.bin"
-    head -c 32 /dev/urandom > "$work/dek.bin"
+    install -d -m 0755 /var/lib/hkdfguard /var/lib/hkdfguard/keys
+    local keys
+    keys=$(mktemp -d /var/lib/hkdfguard/keys/consumer.XXXXXX)
+    install -m 0600 /dev/null "$keys/dek.bin"
+    head -c 32 /dev/urandom > "$keys/dek.bin"
     hkdfguard provision -sn "$1"
-    base64 -w0 < "$work/dek.bin" | hkdfguard wrap -kf "$work/wrapped.key" -sn "$1" --dek-stdin --force
-    "$work/cli_unwrap_check" "$work/wrapped.key" "$1" "$work/dek.bin"
+    base64 -w0 < "$keys/dek.bin" | hkdfguard wrap -kf "$keys/wrapped.key" -sn "$1" --dek-stdin --force
+    "$work/cli_unwrap_check" "$keys/wrapped.key" "$1" "$keys/dek.bin"
+    # The same file anywhere else is refused (HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS).
+    cp "$keys/wrapped.key" "$keys/dek.bin" "$work/"
+    if out=$("$work/cli_unwrap_check" "$work/wrapped.key" "$1" "$work/dek.bin" 2>&1); then
+        echo "a key file outside key_files.roots was opened: $out" >&2
+        exit 1
+    fi
+    grep -q -- '-40' <<< "$out" || { echo "expected HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS (-40): $out" >&2; exit 1; }
+    rm -f "$work/wrapped.key" "$work/dek.bin"
     local provider
-    provider=$(od -An -tu1 -j1 -N1 "$work/wrapped.key" | tr -d ' ')
+    provider=$(od -An -tu1 -j1 -N1 "$keys/wrapped.key" | tr -d ' ')
     [ "$provider" = "$2" ] || { echo "wrapped by provider $provider, expected $2" >&2; exit 1; }
     echo "wrapped and unwrapped by provider $provider"
 }

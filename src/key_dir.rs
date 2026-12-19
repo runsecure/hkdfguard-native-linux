@@ -126,12 +126,32 @@ pub(crate) const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs
 /// An exclusive `flock` on a lock file, held while a directory's files are
 /// created, replaced or deleted, so each such operation is one step as far
 /// as every other process doing the same is concerned. Readers that only
-/// ever see whole files don't take it. Released when dropped (the
-/// descriptor closes). The wait is bounded: after `wait` it fails, saying
+/// ever see whole files don't take it. Released when dropped, explicitly
+/// (see [`release`]). The wait is bounded: after `wait` it fails, saying
 /// so.
 #[derive(Debug)]
 pub(crate) struct Lock {
-    _file: std::fs::File,
+    file: std::fs::File,
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        release(&self.file);
+    }
+}
+
+/// Releases a `flock` taken on `file`, before the descriptor closes.
+/// Closing alone is not enough: the lock belongs to the open file, which a
+/// child forked while the lock was held shares through its copy of the
+/// descriptor. Some other thread of the process may fork at any time (the
+/// library runs inside its caller's process), and the child would then go
+/// on holding the lock after its holder had finished, until it exited or
+/// exec'd. `LOCK_UN` releases it for every copy.
+pub(crate) fn release(file: &std::fs::File) {
+    // SAFETY: `file` is an open descriptor for the life of this call. A
+    // failure leaves the lock to be released when the descriptor closes,
+    // as before; there is nothing better to do with it.
+    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
 }
 
 impl Lock {
@@ -160,7 +180,7 @@ impl Lock {
         loop {
             // SAFETY: `file` is an open descriptor for the life of this call.
             if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-                return Ok(Some(Lock { _file: file }));
+                return Ok(Some(Lock { file }));
             }
             let e = std::io::Error::last_os_error();
             match e.raw_os_error() {
@@ -176,7 +196,7 @@ impl Lock {
         loop {
             // SAFETY: `file` is an open descriptor for the life of this call.
             if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-                return Ok(Lock { _file: file });
+                return Ok(Lock { file });
             }
             let e = std::io::Error::last_os_error();
             match e.raw_os_error() {
@@ -470,6 +490,45 @@ mod tests {
         assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
         let e = message(Lock::acquire(&KIND, dir.path(), short).unwrap_err());
         assert!(e.contains("is not a regular file"), "{e}");
+    }
+
+    // The December 2026 Docker run: a delivery test found its service's
+    // lock still held after the delivery that took it had returned. A test
+    // on another thread had forked meanwhile, and the child's copy of the
+    // descriptor kept the lock.
+    #[test]
+    #[serial]
+    #[cfg_attr(miri, ignore = "forks, which Miri can't")]
+    fn a_child_forked_while_the_lock_is_held_does_not_keep_it() {
+        let _policy = TestPolicy::minimal();
+        let dir = crate::secure_file::private_tempdir();
+        let short = std::time::Duration::from_millis(120);
+        let held = Lock::acquire(&KIND, dir.path(), short).unwrap();
+        let mut fds = [0; 2];
+        // SAFETY (test only): a two-element array for pipe to fill.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // SAFETY (test only): the child calls only read and _exit, both
+        // async-signal-safe, so forking a threaded process is sound here.
+        let child = unsafe { libc::fork() };
+        assert!(child >= 0, "fork: {}", std::io::Error::last_os_error());
+        if child == 0 {
+            let mut byte = 0u8;
+            // SAFETY: in the child, a descriptor it inherited and a one-byte buffer.
+            unsafe {
+                libc::read(fds[0], (&mut byte as *mut u8).cast(), 1);
+                libc::_exit(0);
+            }
+        }
+        drop(held);
+        let retaken = Lock::acquire(&KIND, dir.path(), short);
+        // SAFETY (test only): descriptors this test owns, and its own child.
+        unsafe {
+            libc::write(fds[1], [0u8].as_ptr().cast(), 1);
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+            libc::waitpid(child, std::ptr::null_mut(), 0);
+        }
+        retaken.expect("released by its holder, the lock is free while the child still has its descriptor");
     }
 
     #[test]

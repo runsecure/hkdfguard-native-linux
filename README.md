@@ -208,7 +208,7 @@ const char* aad = "HkdfGuard.EncryptedConfiguration:CONNECTIONSTRINGS:DB";
 const uint8_t secret[] = "Server=db;Password=...";
 char value[HKDFGUARD_AEAD_VALUE_LEN(sizeof secret - 1) + 1];
 int value_len = sizeof value;
-int rc = hkdfguard_encrypt("com.company.orders", "/var/lib/orders/key.bin",
+int rc = hkdfguard_encrypt("com.company.orders", "/var/lib/hkdfguard/keys/orders/key.bin",
                            HKDFGUARD_AEAD_AES_256_GCM,
                            (const uint8_t*)aad, (int)strlen(aad),
                            secret, (int)(sizeof secret - 1),
@@ -217,7 +217,7 @@ int rc = hkdfguard_encrypt("com.company.orders", "/var/lib/orders/key.bin",
 
 uint8_t plain[256];
 int plain_len = sizeof plain;
-rc = hkdfguard_decrypt("com.company.orders", "/var/lib/orders/key.bin",
+rc = hkdfguard_decrypt("com.company.orders", "/var/lib/hkdfguard/keys/orders/key.bin",
                        HKDFGUARD_AEAD_AES_256_GCM,
                        (const uint8_t*)aad, (int)strlen(aad),
                        value, value_len, plain, &plain_len);
@@ -470,8 +470,8 @@ moving a service to a new KEK on another provider:
 5. Turn `allow_unwrap_from_lower_provider` off again.
 
 ```sh
-sudo hkdfguard rewrap -kf /var/lib/orders/key.bin -sn com.company.orders -fp <new fingerprint>
-# re-wrapped /var/lib/orders/key.bin (service "com.company.orders"): old KEK 5d0e..., new KEK 3f1c..., ...
+sudo hkdfguard rewrap -kf /var/lib/hkdfguard/keys/orders/key.bin -sn com.company.orders -fp <new fingerprint>
+# re-wrapped /var/lib/hkdfguard/keys/orders/key.bin (service "com.company.orders"): old KEK 5d0e..., new KEK 3f1c..., ...
 ```
 
 The two fingerprints `rewrap` prints must differ. Deleting a KEK makes
@@ -684,6 +684,10 @@ doesn't set it, this is a production install.
   group-writable only through a deployer group, are trusted; others are
   `HKDFGUARD_ERR_FILE_UNTRUSTED` (`-39`). So an application cannot persist a
   key file its own service would accept.
+- Under either model, a key file must also be beneath a folder the policy
+  allows key files in (`key_files.roots`; by default `/etc/hkdfguard/keys`
+  and `/var/lib/hkdfguard/keys`), or it is
+  `HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS` (`-40`) and never opened.
 - A deployer group that doesn't exist, is over-broad or can't be looked up
   fails every key-file read with `HKDFGUARD_ERR_LINUX_GROUP_INVALID`
   (`-80`), which refines `POLICY_INVALID` (`-9`).
@@ -730,7 +734,7 @@ same IDs, meanings and severities (1004, 1006 and 1007 aside), so one set of ale
 | 1007 | warning | A TPM key was provisioned with no storage root key Name pinned, which `tpm.allow_unpinned_provisioning = true` allowed. Harmless on a TPM with no bus; on a discrete TPM, someone rewriting bus traffic at that moment could have learned the key's authValue. |
 | 2000 | warning | `KEK_ACCESS_DENIED`: under the production security model, a non-root caller tried to create a KEK that doesn't exist, or to retire one. Also a `retire` refused because the fingerprint given was not the KEK's (`KEK_FINGERPRINT_MISMATCH`): nothing was deleted. |
 | 2002 | error | `KEK_INVALID`. |
-| 2003 | warning | Unwrap rejected a tampered, corrupted, misdirected or unknown-version payload: `PAYLOAD_AUTH_FAILED`, `KEK_FINGERPRINT_MISMATCH`, `PAYLOAD_MALFORMED`, `PAYLOAD_UNSUPPORTED`. Or `hkdfguard_open_file` refused a key file someone else could have replaced (`FILE_UNTRUSTED`), or one that isn't a well-formed payload (`FILE_MALFORMED`, `FILE_TOO_SHORT`, `FILE_TOO_LONG`); names the file. |
+| 2003 | warning | Unwrap rejected a tampered, corrupted, misdirected or unknown-version payload: `PAYLOAD_AUTH_FAILED`, `KEK_FINGERPRINT_MISMATCH`, `PAYLOAD_MALFORMED`, `PAYLOAD_UNSUPPORTED`. Or `hkdfguard_open_file` refused a key file someone else could have replaced (`FILE_UNTRUSTED`), one outside every folder the policy allows key files in (`FILE_OUTSIDE_ROOTS`), or one that isn't a well-formed payload (`FILE_MALFORMED`, `FILE_TOO_SHORT`, `FILE_TOO_LONG`); names the file. |
 | 2004 | error | `POLICY_INVALID`: every call fails closed until the policy is fixed. |
 | 2005 | error | `PROVIDER_UNAVAILABLE`, `PROVIDER_ERROR`, `CRYPTO_ERROR` or `INTERNAL_ERROR`. |
 | 2006 | error | `hkdfguard_open_file` refused a file that looks like an unwrapped DEK; names the file. |
@@ -1631,13 +1635,13 @@ hkdfguard provision --service-name com.company.orders
 #    fails and names the command above. --fingerprint (optional) writes
 #    nothing unless the DEK was wrapped under the KEK provision reported.
 printf '%s' "$DEK_B64" | hkdfguard wrap \
-    --key-file-path /var/lib/app/key.bin \
+    --key-file-path /var/lib/hkdfguard/keys/app/key.bin \
     --service-name com.company.orders --dek-stdin \
     --fingerprint <fingerprint from provision>
 
 # ...or from a file: a Kubernetes/Vault secret mount, or a systemd credential
 hkdfguard wrap \
-    --key-file-path /var/lib/app/key.bin \
+    --key-file-path /var/lib/hkdfguard/keys/app/key.bin \
     --service-name com.company.orders \
     --dek-file "$CREDENTIALS_DIRECTORY/dek"
 ```
@@ -1717,9 +1721,16 @@ application's account owns, which the library, running as that account,
 accepts. Under production the rule doesn't depend on the reader, so `wrap`
 checks it exactly, through `hkdfguard_key_file_principal_trusted`: every
 folder must be owned by root or a deployer, and may be group-writable only
-through a deployer group. Put key files somewhere like `/var/lib/<app>/`
-(`0755`, owned by root), or in a folder the deployers share,
-`root:hkdfguard-deployers 2775`.
+through a deployer group. Put key files somewhere like
+`/var/lib/hkdfguard/keys/<app>/` (`0755`, owned by root), or in a folder the
+deployers share, `root:hkdfguard-deployers 2775`.
+
+And the key file must be beneath a folder the policy allows key files in:
+`key_files.roots`, by default `/etc/hkdfguard/keys` and
+`/var/lib/hkdfguard/keys`. The library opens no key file anywhere else
+(`HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS`, `-40`), so `wrap` refuses to write one
+there, before the DEK is read. See
+[Where key files may be](docs/configuration.md#where-key-files-may-be).
 
 The key file is written `0600`, owned by whoever runs the command. It is
 ciphertext, but anyone who can read it *and* reach the provider — on a TPM
@@ -1808,13 +1819,13 @@ channel than the one that carries the file: the fingerprint is what the
 pipeline pins. Then, for each DEK, as root or a deployer:
 
 ```sh
-hkdfguard wrap --key-file-path /var/lib/app/key.bin \
+hkdfguard wrap --key-file-path /var/lib/hkdfguard/keys/app/key.bin \
     --service-name com.company.orders \
     --dek-envelope-file dek.envelope \
     --fingerprint <fingerprint from provision>
 
 # ...or on stdin (a pipe or a file, never a terminal)
-hkdfguard wrap -kf /var/lib/app/key.bin -sn com.company.orders \
+hkdfguard wrap -kf /var/lib/hkdfguard/keys/app/key.bin -sn com.company.orders \
     --dek-envelope-stdin < dek.envelope
 ```
 
@@ -1981,11 +1992,11 @@ failure.
 
 ```sh
 # A value from encrypted configuration: strip the port's prefix first.
-hkdfguard decrypt -kf /var/lib/orders/key.bin -sn com.company.orders \
+hkdfguard decrypt -kf /var/lib/hkdfguard/keys/orders/key.bin -sn com.company.orders \
     -alg aesgcm256 -sid ConnectionStrings:Db -v "${VALUE#enc::v*::}"
 
 # Straight into the program that needs it, as exact bytes.
-printf '%s' "$VALUE" | hkdfguard decrypt -kf /var/lib/orders/key.bin \
+printf '%s' "$VALUE" | hkdfguard decrypt -kf /var/lib/hkdfguard/keys/orders/key.bin \
     -sn com.company.orders -alg chachapoly --purpose none --value-stdin --raw | consumer
 ```
 

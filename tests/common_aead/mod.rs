@@ -37,11 +37,11 @@ pub fn world(service: &str, session: &str) -> World {
     let policy = dir.path().join("policy.toml");
     std::fs::write(
         &policy,
-        format!(
+        test_tmp::with_key_roots(&format!(
             "security_model = \"developer\"\n[selection]\nmode = \"require\"\nprovider = \"external-secret\"\n\
              [external_secret]\ndir = \"{}\"\n[session]\n{session}\n",
             mount.display()
-        ),
+        )),
     )
     .unwrap();
     std::fs::set_permissions(&policy, std::fs::Permissions::from_mode(0o644)).unwrap();

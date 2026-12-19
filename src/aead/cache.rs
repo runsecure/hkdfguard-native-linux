@@ -1110,7 +1110,15 @@ pub(crate) fn read_key_file(op: Op, path: &Path) -> Result<(crate::secure_file::
             return Err(e.status_code());
         }
     };
-    match key_file::read_identified(path, &trust) {
+    let roots = match crate::policy::key_file_roots() {
+        Ok(roots) => roots,
+        Err(e) => {
+            log::error!("hkdfguard: {} can't decide where key files may be: {e}", op_name(op));
+            audit::policy_refused(op, e.status_code(), Some(path));
+            return Err(e.status_code());
+        }
+    };
+    match key_file::read_identified(path, &trust, &roots) {
         Ok(read) => {
             if trust.model() == crate::security_model::SecurityModel::Developer {
                 audit::developer_model_key_file(op, path);

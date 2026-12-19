@@ -468,7 +468,15 @@ so none of these commands writes one there, and each refuses before
 reading the DEK or secret. Under the developer security model only the folders' modes
 are checked, not who owns them; under production each folder must also be
 owned by root or a deployer, and may be group-writable only through a
-deployer group.
+deployer group. The file must also be beneath a folder the policy allows
+key files in
+.RB ( key_files.roots ;
+by default
+.I /etc/hkdfguard/keys
+and
+.IR /var/lib/hkdfguard/keys ),
+at any depth: the library opens no key file anywhere else
+.RB ( HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS ).
 .TP
 .B \-\-dek\-stdin
 Read the DEK, base64 of exactly 32 bytes, from standard input. Refused
@@ -824,6 +832,15 @@ policy's
 .BR tpm.auth_groups ,
 or root alone. Back up both together.
 .TP
+.IR /etc/hkdfguard/keys/ ", " /var/lib/hkdfguard/keys/
+The folders key files may be in when the policy's
+.B key_files.roots
+names none. A key file whose real path, symbolic links resolved, is not
+beneath one of the roots is refused. The packages create both,
+root:root mode 0755, and leave existing ones as they are. Make a folder
+per service inside one: root's, not writable by group or others, or
+root:hkdfguard\-deployers mode 2775 for deployers to share.
+.TP
 .I /etc/hkdfguard/pkcs11.pin
 Default PKCS#11 user PIN file.
 .TP
@@ -871,18 +888,18 @@ which are never removed.
 .nf
 sudo hkdfguard provision \-sn com.company.orders
 printf '%s' "$DEK_B64" | sudo hkdfguard wrap \e
-    \-kf /var/lib/app/key.bin \-sn com.company.orders \-\-dek\-stdin \-g app
-hkdfguard wrap \-kf /var/lib/app/key.bin \e
+    \-kf /var/lib/hkdfguard/keys/app/key.bin \-sn com.company.orders \-\-dek\-stdin \-g app
+hkdfguard wrap \-kf /var/lib/hkdfguard/keys/app/key.bin \e
     \-sn com.company.orders \-\-dek\-file "$CREDENTIALS_DIRECTORY/dek"
 printf '%s' "$PASS" | sudo hkdfguard protect \-sn com.company.orders \e
-    \-sid ssl.certificate \-\-secret\-stdin \-kf /var/lib/app/cert.pass \-g app
+    \-sid ssl.certificate \-\-secret\-stdin \-kf /var/lib/hkdfguard/keys/app/cert.pass \-g app
 hkdfguard protect \-sn com.company.orders \-sid vault.password \e
     \-\-secret\-file /run/secrets/vault \-\-stdout
-sudo hkdfguard rewrap \-kf /var/lib/app/key.bin \-sn com.company.orders
+sudo hkdfguard rewrap \-kf /var/lib/hkdfguard/keys/app/key.bin \-sn com.company.orders
 hkdfguard retire \-sn com.company.orders \-fp <fingerprint from provision>
-hkdfguard decrypt \-kf /var/lib/app/key.bin \-sn com.company.orders \e
+hkdfguard decrypt \-kf /var/lib/hkdfguard/keys/app/key.bin \-sn com.company.orders \e
     \-alg aesgcm256 \-sid ConnectionStrings:Db \-v "${VALUE#enc::v*::}"
-printf '%s' "$VALUE" | hkdfguard decrypt \-kf /var/lib/app/key.bin \e
+printf '%s' "$VALUE" | hkdfguard decrypt \-kf /var/lib/hkdfguard/keys/app/key.bin \e
     \-sn com.company.orders \-alg chachapoly \-\-purpose none \-\-value\-stdin \-\-raw | consumer
 .fi
 .PP
@@ -919,7 +936,7 @@ hkdfguard attach\-signature \-\-envelope dek.unsigned \e
 On the host, for each DEK, and to rotate the delivery key:
 .PP
 .nf
-sudo hkdfguard wrap \-kf /var/lib/app/key.bin \-sn com.company.orders \e
+sudo hkdfguard wrap \-kf /var/lib/hkdfguard/keys/app/key.bin \-sn com.company.orders \e
     \-\-dek\-envelope\-file dek.envelope \-g app
 sudo hkdfguard delivery\-key rotate \-sn com.company.orders \e
     \-\-public\-key\-out orders\-2.ek

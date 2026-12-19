@@ -23,6 +23,14 @@
 //!   alone, normally without its contents being read into this process. No
 //!   such form can be mistaken for a payload: all are shorter than the
 //!   smallest one.
+//! - **Where it is.** The file's real path -- every symlink resolved --
+//!   must lie beneath a folder the policy allows key files in
+//!   (`key_files.roots`, by default `/etc/hkdfguard/keys` and
+//!   `/var/lib/hkdfguard/keys`; see [`KeyFileRoots`]); otherwise
+//!   [`KeyFileError::OutsideRoots`], decided before the file is opened. An
+//!   allow list on top of the integrity checks below, never instead of
+//!   them: they are made first, so a file someone else could have replaced
+//!   is [`KeyFileError::Untrusted`] wherever it is.
 //! - **A real file.** Only a regular file is opened, and what is read must
 //!   be as long as the file says it is: a file whose filesystem makes its
 //!   contents up when read (procfs, sysfs) has an owner and a mode, but
@@ -68,6 +76,7 @@ use crate::crypto::{
 };
 use crate::error::status;
 use crate::payload::{Payload, DEK_CREATED_AT_LEN, NONCE_LEN, SALT_LEN, VERSION};
+use crate::policy::KeyFileRoots;
 use crate::provider::ProviderType;
 use crate::secure_file::{self, FileRequirements, PrincipalTrust, SecretBuffer};
 use std::io;
@@ -135,6 +144,10 @@ pub enum KeyFileError {
     Malformed,
     /// Looks like an unwrapped DEK: treat it as a key exposure.
     PlaintextKey,
+    /// The file's real path, every symlink resolved, is not beneath any
+    /// folder the policy allows key files in (`key_files.roots`). Nothing
+    /// at the path was opened.
+    OutsideRoots,
 }
 
 impl KeyFileError {
@@ -148,6 +161,7 @@ impl KeyFileError {
             KeyFileError::TooLong => status::FILE_TOO_LONG,
             KeyFileError::Malformed => status::FILE_MALFORMED,
             KeyFileError::PlaintextKey => status::FILE_PLAINTEXT_KEY,
+            KeyFileError::OutsideRoots => status::FILE_OUTSIDE_ROOTS,
         }
     }
 
@@ -168,6 +182,10 @@ impl KeyFileError {
             KeyFileError::PlaintextKey => {
                 "the file looks like an UNWRAPPED DEK (32 raw bytes, optionally followed by one line ending, or its \
                  base64 or hex); treat it as a key exposure"
+            }
+            KeyFileError::OutsideRoots => {
+                "the file is not under a folder the policy allows key files in (key_files.roots, every symlink \
+                 resolved); it was not opened"
             }
         }
     }
@@ -201,8 +219,8 @@ impl KeyFileError {
 /// come back in a [`SecretBuffer`]: a payload is ciphertext, but a refused
 /// file may have held a plaintext key, and either way the buffer is wiped
 /// when dropped.
-pub fn read(path: &Path, trust: &dyn PrincipalTrust) -> Result<SecretBuffer, KeyFileError> {
-    read_with_proc_root(path, trust, Path::new("/proc"), Kind::Dek).map(|(contents, _)| contents)
+pub fn read(path: &Path, trust: &dyn PrincipalTrust, roots: &KeyFileRoots) -> Result<SecretBuffer, KeyFileError> {
+    read_with_proc_root(path, trust, roots, Path::new("/proc"), Kind::Dek).map(|(contents, _)| contents)
 }
 
 /// Which file a key file read was: the opened descriptor's device and
@@ -216,14 +234,14 @@ pub struct FileId {
 }
 
 /// [`read`], with the identity of the file that was read.
-pub fn read_identified(path: &Path, trust: &dyn PrincipalTrust) -> Result<(SecretBuffer, FileId), KeyFileError> {
-    read_with_proc_root(path, trust, Path::new("/proc"), Kind::Dek)
+pub fn read_identified(path: &Path, trust: &dyn PrincipalTrust, roots: &KeyFileRoots) -> Result<(SecretBuffer, FileId), KeyFileError> {
+    read_with_proc_root(path, trust, roots, Path::new("/proc"), Kind::Dek)
 }
 
 /// [`read`], for a file holding a wrapped secret: the same trust rules,
 /// with the secret payload's sizes, and no plaintext-key detection.
-pub fn read_secret(path: &Path, trust: &dyn PrincipalTrust) -> Result<SecretBuffer, KeyFileError> {
-    read_with_proc_root(path, trust, Path::new("/proc"), Kind::Secret).map(|(contents, _)| contents)
+pub fn read_secret(path: &Path, trust: &dyn PrincipalTrust, roots: &KeyFileRoots) -> Result<SecretBuffer, KeyFileError> {
+    read_with_proc_root(path, trust, roots, Path::new("/proc"), Kind::Secret).map(|(contents, _)| contents)
 }
 
 // `read`, with where `/proc` is mounted made a parameter so tests can run
@@ -231,6 +249,7 @@ pub fn read_secret(path: &Path, trust: &dyn PrincipalTrust) -> Result<SecretBuff
 fn read_with_proc_root(
     path: &Path,
     trust: &dyn PrincipalTrust,
+    roots: &KeyFileRoots,
     proc_root: &Path,
     kind: Kind,
 ) -> Result<(SecretBuffer, FileId), KeyFileError> {
@@ -249,6 +268,15 @@ fn read_with_proc_root(
         Err(e) if e.raw_os_error().is_none() => return Err(KeyFileError::Untrusted),
         Err(e) => return Err(open_error(e)),
     };
+    // Only beneath a folder the policy allows key files in, judged on the
+    // real path just resolved -- so a symlink inside a root that leads out
+    // of every root is refused, and nothing outside them is opened, not
+    // even to see what it is. Checked again below, on the opened
+    // descriptor, by `verify_opened`: what is read is the file at
+    // `target_real`.
+    if !roots.contains(&target_real) {
+        return Err(KeyFileError::OutsideRoots);
+    }
     let untrusted = |e: io::Error| match e.raw_os_error() {
         Some(libc::ELOOP) => KeyFileError::Untrusted, // became a symlink after it was resolved
         // No OS error behind it: a check on the opened descriptor refused
@@ -538,12 +566,18 @@ mod tests {
     // read under the developer model's rule (root or this user), which
     // `Owner::RootOrCurrentUser` is. The production model's own tests pass a
     // `Trust` explicitly.
+    // Every root allowed: the tests below are of the trust and form
+    // checks, which apply wherever the file is; the roots have their own.
+    fn everywhere() -> KeyFileRoots {
+        KeyFileRoots::of(&[Path::new("/")])
+    }
+
     fn read(path: &Path) -> Result<SecretBuffer, KeyFileError> {
-        super::read(path, &Owner::RootOrCurrentUser)
+        super::read(path, &Owner::RootOrCurrentUser, &everywhere())
     }
 
     fn read_with_proc_root(path: &Path, proc_root: &Path) -> Result<SecretBuffer, KeyFileError> {
-        super::read_with_proc_root(path, &Owner::RootOrCurrentUser, proc_root, super::Kind::Dek).map(|(contents, _)| contents)
+        super::read_with_proc_root(path, &Owner::RootOrCurrentUser, &everywhere(), proc_root, super::Kind::Dek).map(|(contents, _)| contents)
     }
 
     fn payload_with_key_id(key_id_len: usize) -> Vec<u8> {
@@ -971,6 +1005,57 @@ mod tests {
         assert_eq!(read(&link).err(), Some(KeyFileError::Untrusted));
     }
 
+    // `key_files.roots`: only a file whose real path lies beneath a root is
+    // opened -- judged after every symlink is resolved, and before
+    // anything at the path is opened.
+    #[test]
+    fn only_a_file_beneath_a_key_file_root_is_read() {
+        let base = secure_file::private_tempdir();
+        let base = std::fs::canonicalize(base.path()).unwrap();
+        let (inside, sibling, outside) = (base.join("keys"), base.join("keys-old"), base.join("elsewhere"));
+        for dir in [&inside, &sibling, &outside, &inside.join("orders")] {
+            std::fs::create_dir(dir).unwrap();
+            chmod(dir, 0o700); // whatever the umask
+        }
+        let roots = KeyFileRoots::of(&[&inside]);
+        let read = |path: &Path| super::read(path, &Owner::RootOrCurrentUser, &roots);
+
+        assert!(read(&write(&inside, "a.key", &valid())).is_ok());
+        assert!(read(&write(&inside.join("orders"), "a.key", &valid())).is_ok(), "any depth");
+        assert_eq!(read(&write(&outside, "a.key", &valid())).err(), Some(KeyFileError::OutsideRoots));
+        assert_eq!(read(&write(&sibling, "a.key", &valid())).err(), Some(KeyFileError::OutsideRoots), "a shared prefix is not a root");
+        assert_eq!(read(&inside).err(), Some(KeyFileError::OutsideRoots), "the root itself");
+
+        // A link is judged by where it leads.
+        let out_link = inside.join("leads-out.key");
+        std::os::unix::fs::symlink(outside.join("a.key"), &out_link).unwrap();
+        assert_eq!(read(&out_link).err(), Some(KeyFileError::OutsideRoots), "a link in a root leading out of it");
+        let in_link = outside.join("leads-in.key");
+        std::os::unix::fs::symlink(inside.join("a.key"), &in_link).unwrap();
+        assert!(read(&in_link).is_ok(), "a link elsewhere leading into a root");
+        let dotdot = inside.join("orders/../../elsewhere/a.key");
+        assert_eq!(read(&dotdot).err(), Some(KeyFileError::OutsideRoots), "`..` is resolved before the roots are asked");
+
+        // Nothing outside the roots is opened, not even to see what it is:
+        // an unreadable file is not AccessDenied, a 32-byte file not a
+        // plaintext key, a directory not an I/O error.
+        let plaintext = write(&outside, "dek.raw", &[0x5A; DEK_LEN]);
+        assert_eq!(read(&plaintext).err(), Some(KeyFileError::OutsideRoots));
+        assert_eq!(read(&outside).err(), Some(KeyFileError::OutsideRoots));
+        if !secure_file::skip_as_root() {
+            let locked = write(&outside, "locked.key", &valid());
+            chmod(&locked, 0o000);
+            assert_eq!(read(&locked).err(), Some(KeyFileError::OutsideRoots));
+        }
+        // ...and the trust checks still come first: a root listed by
+        // mistake holds nothing someone else could have replaced.
+        chmod(&inside, 0o777);
+        assert_eq!(read(&inside.join("a.key")).err(), Some(KeyFileError::Untrusted));
+        chmod(&inside, 0o700);
+        // A missing file is missing, wherever it would have been.
+        assert_eq!(read(&outside.join("absent.key")).err(), Some(KeyFileError::NotFound));
+    }
+
     fn chmod(path: &Path, mode: u32) {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
     }
@@ -1245,14 +1330,14 @@ mod tests {
         let gid = std::fs::metadata(&path).unwrap().gid();
         assert!(read(&path).is_ok(), "the developer model trusts this user's own file");
         assert_eq!(
-            super::read(&path, &Trust::production_for_tests(&[])).err(),
+            super::read(&path, &Trust::production_for_tests(&[]), &everywhere()).err(),
             Some(KeyFileError::Untrusted),
             "production: the application's own account may not persist a key file it would accept"
         );
         let deployer = Trust::production_for_tests(&[(gid.wrapping_add(4242), &[name.as_str()])]);
-        assert!(super::read(&path, &deployer).is_ok(), "production: a deployer's file is trusted");
+        assert!(super::read(&path, &deployer, &everywhere()).is_ok(), "production: a deployer's file is trusted");
         let someone_else = Trust::production_for_tests(&[(gid.wrapping_add(4242), &["someone-else"])]);
-        assert_eq!(super::read(&path, &someone_else).err(), Some(KeyFileError::Untrusted));
+        assert_eq!(super::read(&path, &someone_else, &everywhere()).err(), Some(KeyFileError::Untrusted));
     }
 
     #[test]
@@ -1270,8 +1355,8 @@ mod tests {
         // `root:hkdfguard-deployers 2775`: deployers share the folder.
         for mode in [0o770, 0o775, 0o2775] {
             chmod(&dir, mode);
-            assert!(super::read(&path, &deployers).is_ok(), "dir mode {mode:o}, group a deployer group");
-            assert_eq!(super::read(&path, &other_group).err(), Some(KeyFileError::Untrusted), "dir mode {mode:o}, another group");
+            assert!(super::read(&path, &deployers, &everywhere()).is_ok(), "dir mode {mode:o}, group a deployer group");
+            assert_eq!(super::read(&path, &other_group, &everywhere()).err(), Some(KeyFileError::Untrusted), "dir mode {mode:o}, another group");
             if uid != 0 {
                 assert_eq!(read(&path).err(), Some(KeyFileError::Untrusted), "dir mode {mode:o}: developer trusts no group");
             }
@@ -1279,16 +1364,16 @@ mod tests {
         // Writable by others is never trusted, deployer group or not.
         for mode in [0o777, 0o1777, 0o757] {
             chmod(&dir, mode);
-            assert_eq!(super::read(&path, &deployers).err(), Some(KeyFileError::Untrusted), "dir mode {mode:o}");
+            assert_eq!(super::read(&path, &deployers, &everywhere()).err(), Some(KeyFileError::Untrusted), "dir mode {mode:o}");
         }
         chmod(&dir, 0o700);
 
         // The same for the file itself.
         chmod(&path, 0o660);
-        assert!(super::read(&path, &deployers).is_ok(), "file group-writable by a deployer group");
-        assert_eq!(super::read(&path, &other_group).err(), Some(KeyFileError::Untrusted));
+        assert!(super::read(&path, &deployers, &everywhere()).is_ok(), "file group-writable by a deployer group");
+        assert_eq!(super::read(&path, &other_group, &everywhere()).err(), Some(KeyFileError::Untrusted));
         chmod(&path, 0o662);
-        assert_eq!(super::read(&path, &deployers).err(), Some(KeyFileError::Untrusted), "file writable by others");
+        assert_eq!(super::read(&path, &deployers, &everywhere()).err(), Some(KeyFileError::Untrusted), "file writable by others");
     }
 
     #[test]

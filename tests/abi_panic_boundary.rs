@@ -63,8 +63,10 @@ fn setup() -> &'static tempfile::TempDir {
         let policy = dir.path().join("policy.toml");
         fs::write(
             &policy,
-            "security_model = \"developer\"\n[selection]\nmode = \"require\"\nprovider = \"ephemeral\"\n\
-             [startup_behavior]\nsetup_min_delay_ms = 0\n",
+            test_tmp::with_key_roots(
+                "security_model = \"developer\"\n[selection]\nmode = \"require\"\nprovider = \"ephemeral\"\n\
+                 [startup_behavior]\nsetup_min_delay_ms = 0\n",
+            ),
         )
         .unwrap();
         fs::set_permissions(&policy, fs::Permissions::from_mode(0o644)).unwrap();

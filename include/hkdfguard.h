@@ -67,7 +67,7 @@ extern "C" {
  *     -9           policy
  *    -10 ..  -15   wrapped payload
  *    -16 ..  -31   KEK
- *    -32 ..  -63   key file (hkdfguard_open_file); -40..-63 reserved
+ *    -32 ..  -63   key file (hkdfguard_open_file); -41..-63 reserved
  *    -64 ..  -79   Windows-specific
  *    -80 ..  -95   Linux-specific
  *    -96 .. -111   macOS-specific
@@ -118,7 +118,8 @@ extern "C" {
 #define HKDFGUARD_ERR_FILE_PLAINTEXT_KEY (-37)  /* key file looks like an UNWRAPPED DEK (32 raw bytes, optionally followed by one line ending (LF or CRLF), or its base64 or hex): treat as a key exposure */
 #define HKDFGUARD_ERR_FILE_MALFORMED (-38)      /* key file is the right length but not a well-formed wrapped DEK */
 #define HKDFGUARD_ERR_FILE_UNTRUSTED (-39)      /* key file, or a directory deciding what its path names, is owned by someone the security model doesn't trust, or writable by someone else (sticky, /tmp-style, included), or the file is on a FUSE filesystem served by someone it doesn't trust: someone else could have replaced it */
-/* -40..-63 reserved for future common codes. */
+#define HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS (-40) /* key file's real path (symlinks resolved) is not under a folder the policy allows key files in (key_files.roots; default /etc/hkdfguard/keys and /var/lib/hkdfguard/keys): it was not opened */
+/* -41..-63 reserved for future common codes. */
 
 /* Windows-specific (-64..-79). Not returned on Linux. */
 #define HKDFGUARD_ERR_WIN_GROUP_INVALID (-64)   /* refines HKDFGUARD_ERR_POLICY_INVALID; Windows only */
@@ -713,6 +714,15 @@ int hkdfguard_key_file_principal_trusted(
  *           key files 0600, and refuses to write one into a folder this
  *           check would refuse -- or at all, under
  *           the production model, unless it runs as root or a deployer.
+ *           And the file's real path -- every symlink resolved -- must lie
+ *           beneath a folder the policy allows key files in
+ *           (key_files.roots; by default /etc/hkdfguard/keys and
+ *           /var/lib/hkdfguard/keys), at any depth:
+ *           HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS otherwise, decided before the
+ *           file is opened. A symlink inside a root that leads out of
+ *           every root is refused. The checks above come first: a file
+ *           someone else could have replaced is HKDFGUARD_ERR_FILE_UNTRUSTED
+ *           wherever it is.
  * out:      buffer to receive the wrapped payload. May be NULL only if
  *           *out_len is 0 (to probe the size).
  * out_len:  in: capacity of `out` in bytes.
@@ -746,7 +756,9 @@ int hkdfguard_key_file_principal_trusted(
  * HKDFGUARD_ERR_FILE_NOT_FOUND, HKDFGUARD_ERR_FILE_ACCESS_DENIED (the OS
  * refused the open, e.g. EACCES) and HKDFGUARD_ERR_FILE_IO report why the
  * file couldn't be opened or read; HKDFGUARD_ERR_FILE_UNTRUSTED, that it
- * could be, but failed the ownership/permission checks above.
+ * could be, but failed the ownership/permission checks above;
+ * HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS, that it is not where the policy allows
+ * key files (it was not opened).
  * HKDFGUARD_ERR_POLICY_INVALID and HKDFGUARD_ERR_LINUX_GROUP_INVALID, that
  * whose files to trust can't be decided (see hkdfguard_security_model).
  *
@@ -768,7 +780,7 @@ int hkdfguard_open_file(
  * hkdfguard_wrap_secret -- as `hkdfguard protect --key-file-path` writes.
  * Reading it never unwraps it: pass the bytes to hkdfguard_unwrap_secret.
  *
- * The same ownership, permission and directory checks as
+ * The same ownership, permission, directory and key_files.roots checks as
  * hkdfguard_open_file, and the same status codes, with these differences:
  *   - sizes: HKDFGUARD_SECRET_WRAPPED_MAX_LEN is the capacity that always
  *     fits, and the one a too-small capacity is answered with;

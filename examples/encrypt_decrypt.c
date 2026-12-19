@@ -6,14 +6,14 @@
  *
  *   sudo hkdfguard provision -sn com.company.orders
  *   head -c 32 /dev/urandom | base64 -w0 | sudo hkdfguard wrap \
- *       -kf /var/lib/orders/key.bin -sn com.company.orders --dek-stdin -g orders
+ *       -kf /var/lib/hkdfguard/keys/orders/key.bin -sn com.company.orders --dek-stdin -g orders
  *
  * Build (after `cargo build --release` and
  *   `ln -sf libhkdfguard.so ../target/release/libhkdfguard.so.1`,
  *   the library's SONAME; with the packages installed, use
  *   `pkg-config --cflags --libs hkdfguard` instead):
  *   cc -I../include encrypt_decrypt.c -L../target/release -lhkdfguard -o encrypt_decrypt
- *   LD_LIBRARY_PATH=../target/release ./encrypt_decrypt com.company.orders /var/lib/orders/key.bin
+ *   LD_LIBRARY_PATH=../target/release ./encrypt_decrypt com.company.orders /var/lib/hkdfguard/keys/orders/key.bin
  *
  * The process needs RLIMIT_MEMLOCK room for the library's key pages (see
  * docs/configuration.md, "Encrypt and decrypt sessions").
