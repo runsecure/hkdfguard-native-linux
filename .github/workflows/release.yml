@@ -15,9 +15,10 @@
 #     --source-ref refs/tags/v<version>
 # (--repo alone accepts an attestation from any workflow on any branch.)
 #
-# Two rules are enforced here rather than left to repository settings: a
-# tag is released only if its commit is on main (the `on-main` job), and an
-# overlay image tag that already exists is never pushed over. The publish
+# Three rules are enforced here rather than left to repository settings: a
+# tag is released only if it is an annotated tag signed by a key in main's
+# .github/release-signers and its commit is on main (the `trusted-tag`
+# job), and an overlay image tag that already exists is never pushed over. The publish
 # and overlay jobs also run in the `release` environment: give it required
 # reviewers and restrict it to v* tags in the repository settings, and
 # protect v* tags so only maintainers can push them.
@@ -32,10 +33,11 @@ permissions:
 
 jobs:
   # A v* tag on a commit that never reached main -- an unreviewed branch,
-  # a fork's commit pushed as a tag -- is not a release: nothing below may
-  # sign or publish it.
-  on-main:
-    name: the tagged commit is on main
+  # a fork's commit pushed as a tag -- is not a release, and neither is one
+  # not signed by a trusted release key: nothing below may sign or publish
+  # either.
+  trusted-tag:
+    name: the tag is signed by a release signer and its commit is on main
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -43,6 +45,25 @@ jobs:
         with:
           fetch-depth: 0   # every branch, so origin/main is here to compare with
           persist-credentials: false
+
+      # Signed by a key main lists. The tag is fetched again as itself:
+      # checkout can leave it as a plain ref without its signature. The
+      # allowed signers come from main, so a tag can't bring its own.
+      - name: Refuse a tag not signed by a key in main's .github/release-signers
+        run: |
+          git fetch --force origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
+          [ "$(git cat-file -t "refs/tags/$GITHUB_REF_NAME")" = tag ] \
+            || { echo "::error::$GITHUB_REF_NAME is not an annotated, signed tag"; exit 1; }
+          # The tag fetched now must be the one this run was started for: a
+          # tag moved since the push would otherwise vouch for another commit.
+          [ "$(git rev-parse "refs/tags/$GITHUB_REF_NAME^{commit}")" = "$(git rev-parse "$GITHUB_SHA^{commit}")" ] \
+            || { echo "::error::$GITHUB_REF_NAME no longer points at $GITHUB_SHA"; exit 1; }
+          git show refs/remotes/origin/main:.github/release-signers > "$RUNNER_TEMP/release-signers" \
+            || { echo "::error::main has no .github/release-signers"; exit 1; }
+          git -c gpg.format=ssh -c gpg.ssh.allowedSignersFile="$RUNNER_TEMP/release-signers" \
+            verify-tag "$GITHUB_REF_NAME" \
+            || { echo "::error::$GITHUB_REF_NAME is not signed by a key in main's .github/release-signers"; exit 1; }
+
       - name: Refuse a tag whose commit is not on main
         run: |
           git rev-parse --verify --quiet refs/remotes/origin/main >/dev/null \
@@ -55,11 +76,11 @@ jobs:
           echo "$GITHUB_REF_NAME ($GITHUB_SHA) is on main"
 
   build:
-    needs: on-main
+    needs: trusted-tag
     uses: ./.github/workflows/build.yml
 
   publish:
-    needs: [on-main, build]
+    needs: [trusted-tag, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     environment: release
@@ -111,7 +132,7 @@ jobs:
 
   overlay:
     name: publish the scratch overlay images
-    needs: [on-main, build]
+    needs: [trusted-tag, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     environment: release
