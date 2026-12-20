@@ -1414,6 +1414,23 @@ the first release, create it under Settings -> Environments with required
 reviewers and a deployment rule allowing only `v*` tags, and protect `v*`
 tags with a tag ruleset so only maintainers can create them.
 
+Release tags must be **signed** by a key in
+[`.github/release-signers`](.github/release-signers) on `main` (git's
+`allowed_signers` format), and their commit must be on `main`. The
+workflow's first job, `trusted-tag`, reads the signers file from `main`,
+not from the tag's commit, and refuses a tag that is unsigned, lightweight,
+or signed by any other key; nothing is built, signed or published for it.
+To sign with an SSH key, once:
+
+```sh
+git config gpg.format ssh
+git config user.signingkey ~/.ssh/id_ed25519.pub
+git config gpg.ssh.allowedSignersFile .github/release-signers  # so git tag -v checks it locally
+```
+
+then tag with `git tag -s v<version> -m v<version>`. Add or remove a
+release signer only in a reviewed commit to `main`.
+
 To verify a download -- a release tarball, or a `.deb`, `.rpm` or binary
 taken out of one -- with the [GitHub CLI](https://cli.github.com/):
 
@@ -2517,6 +2534,7 @@ debian/                      Debian packaging (dpkg-buildpackage)
 .github/
   workflows/build.yml        CI: lint, cargo deny, test matrix, packages, binaries
   workflows/release.yml      v* tags: build, attest (Sigstore), draft release, signed overlay images
+  release-signers            SSH keys release.yml accepts on a v* tag (read from main)
   dependabot.yml             Weekly updates to the pinned action SHAs
 packaging/
   build-packages.sh          Builds and smoke-tests the .deb and .rpm packages
