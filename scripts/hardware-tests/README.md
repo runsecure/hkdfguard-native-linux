@@ -43,6 +43,13 @@ and it can drive several targets over SSH.
      then log in again. Don't use root, because the tests that prove another
      user's file is refused skip as root. The runner refuses root unless
      given `--allow-root`.
+   - Hyper-V guests, if you have none yet: from an elevated PowerShell,
+     `scripts\hardware-tests\New-HyperVTestVms.ps1` downloads and verifies
+     installer ISOs for Ubuntu 24.04, AlmaLinux 9 and openSUSE Leap 16, and
+     uses RHEL 9 and 10 ISOs you download from Red Hat into `~\Downloads`. It
+     then creates one Generation 2 VM
+     per ISO with 2048 MB of RAM, Secure Boot and a vTPM. Install each OS from
+     its console.
    - Hyper-V guests: on the host, from an elevated PowerShell, run
      `scripts\hardware-tests\Enable-HyperVTpm.ps1 -VMName <vm>,<vm>`. It
      enables a vTPM on each Generation 2 VM, takes a `pre-hkdfguard`
