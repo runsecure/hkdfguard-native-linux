@@ -1,0 +1,37 @@
+[package]
+name = "hkdfguard-pipeline"
+version = "0.9.4"
+edition = "2021"
+license = "MPL-2.0"
+description = "HKDFGuard's pipeline agent (ADR-0006): generates a DEK in protected memory, encrypts values under it, and exports it sealed to hosts (ML-KEM-1024, ML-DSA-87) or in plaintext for legacy hosts."
+repository = "https://github.com/runsecure/hkdfguard-native-linux"
+publish = false
+
+[lib]
+name = "hkdfguard_pipeline"
+path = "src/lib.rs"
+
+[[bin]]
+name = "hkdfguard-pipeline"
+path = "src/main.rs"
+
+[dependencies]
+# Exactly the library's version: the pipeline depends on its envelope and
+# value formats. No provider feature: no tss-esapi, no cryptoki.
+hkdfguard = { path = "..", version = "=0.9.4", default-features = false, features = ["delivery", "pipeline"] }
+# The same versions and features the library uses: nothing new in the tree.
+serde = { version = "1", features = ["derive"] }
+toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
+zeroize = "1"
+libc = "0.2"
+
+[dev-dependencies]
+# All already in the library's tree, at its versions: test fixtures only.
+tempfile = "3"
+aes-gcm = { version = "0.11", features = ["zeroize"] }
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["zeroize"] }
+hmac = "0.13"
+sha2 = "0.11"
+base64ct = { version = "1.8", features = ["alloc"] }
+ml-kem = { version = "=0.3.8", default-features = false, features = ["alloc", "zeroize"] }
+ml-dsa = { version = "=0.1.3", default-features = false, features = ["alloc", "zeroize"] }

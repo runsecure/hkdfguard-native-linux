@@ -24,6 +24,12 @@ check() {
     fi
 }
 check debian/changelog "$deb_v"
+# hkdfguard-pipeline (ADR-0006) is versioned with the library, and depends
+# on exactly that version of it.
+pipeline_v=$(sed -n 's/^version = "\(.*\)"$/\1/p' pipeline/Cargo.toml | head -n 1)
+pipeline_dep_v=$(sed -n 's/^hkdfguard = {.*version = "=\([^"]*\)".*/\1/p' pipeline/Cargo.toml)
+check "pipeline/Cargo.toml version" "$pipeline_v"
+check "pipeline/Cargo.toml's hkdfguard dependency" "$pipeline_dep_v"
 check "packaging/rpm/hkdfguard.spec Version" "$rpm_v"
 check "packaging/rpm/hkdfguard.spec %changelog" "$rpm_log_v"
 [ $# -eq 0 ] || check "tag $1" "${1#v}"

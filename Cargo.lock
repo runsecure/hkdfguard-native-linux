@@ -377,6 +377,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "hkdfguard-pipeline"
+version = "0.9.4"
+dependencies = [
+ "aes-gcm",
+ "base64ct",
+ "chacha20poly1305",
+ "hkdfguard",
+ "hmac",
+ "libc",
+ "ml-dsa",
+ "ml-kem",
+ "serde",
+ "sha2",
+ "tempfile",
+ "toml",
+ "zeroize",
+]
+
+[[package]]
 name = "hmac"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

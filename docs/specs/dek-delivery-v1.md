@@ -38,6 +38,9 @@ Out of scope for v1:
 - hybrid suites, remote attestation of the delivery key, and sealing libraries for the
   language ports;
 - a separate executable for sealing or opening. Everything here is in `hkdfguard`.
+  (Amended for the pipeline side by [ADR-0006](../adr/0006-pipeline-sealing-package.md):
+  `hkdfguard-pipeline` generates a DEK in protected memory and seals it with this
+  spec's envelope, unchanged. Opening stays in `hkdfguard`.)
 
 ### 1.1 Sources of truth
 

@@ -115,6 +115,7 @@ pub(crate) fn software_prf_into(key: &[u8; KEK_LEN], inputs: &[&[u8]], outputs: 
 }
 
 /// `outputs` must hold exactly one buffer per input.
+#[cfg_attr(not(any(feature = "external-secret", feature = "ephemeral", feature = "tpm2", feature = "pkcs11", test)), allow(dead_code))]
 pub(crate) fn check_output_count(inputs: &[&[u8]], outputs: &[[u8; 32]]) -> Result<()> {
     if inputs.len() != outputs.len() {
         return Err(Error::Provider("the KEK was given the wrong number of PRF output buffers".into()));

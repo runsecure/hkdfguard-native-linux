@@ -27,6 +27,8 @@ mod security_model; // production/developer: who may create and retire KEKs, and
 mod test_tmp; // where tests make temp dirs: a private root, not the sticky /tmp nothing this crate reads may live under
 mod wall_clock; // the wall clock a payload's dek_created_at comes from (ADR-0005 decision 11)
 mod dek_age; // the [payloads] age limits on a DEK, from its dek_created_at (spec §17.3-17.4)
+#[cfg(feature = "pipeline")]
+mod pipeline; // the pipeline package's DEK in protected memory (ADR-0006); Rust only, never in the C ABI
 mod rewrap; // hkdfguard_rewrap_dek: a DEK moved to its service's current KEK, in protected memory (spec §17.5)
 
 pub use error::status; // re-export the status-code constants as part of this crate's public (Rust-side) surface
@@ -47,6 +49,21 @@ pub mod admin {
     pub use crate::rewrap::PendingRewrap;
     pub use secure_file::{acl_grants_of_file, acl_problem, strip_acl, AclGrant, AclWho, DirProblem, Owner, PrincipalTrust};
     pub use security_model::{DEPLOYERS_GROUP, OVER_BROAD_GROUPS};
+
+    /// The pipeline package (ADR-0006 decision 3): a DEK generated in
+    /// protected memory, the hardened reader for the files it reads, and
+    /// the process hardening its agent applies. Only with the `pipeline`
+    /// feature, which nothing that ships to a host enables.
+    #[cfg(feature = "pipeline")]
+    pub use crate::pipeline::{
+        block_termination_signals, check_encapsulation_key, effective_uid, memlock_limit, wait_for_termination_signal, normalize_service_name, peer_uid, private_file_requirements,
+        PipelineSealRequest, PipelineSigner, ProtectedDek, ProtectedSigningKey, ValueAlgorithm, DEK_LEN, EXPORTED_DEK_LEN,
+        MAX_ENCRYPTIONS, MAX_VALUE_PLAINTEXT_LEN,
+    };
+    #[cfg(feature = "pipeline")]
+    pub use secure_file::{open_checked, FileRequirements, SecretBuffer};
+    #[cfg(feature = "pipeline")]
+    pub use delivery::FINGERPRINT_LEN;
 
     /// Envelope delivery (ADR-0004; docs/specs/dek-delivery-v1.md §9.1):
     /// delivery keys, `wrap` from an envelope, the plaintext refusal, and

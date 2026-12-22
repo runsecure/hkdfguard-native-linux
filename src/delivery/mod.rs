@@ -341,6 +341,20 @@ pub struct SealedDek {
 pub fn seal_dek(request: &SealRequest<'_>) -> Result<SealedDek, AdminError> {
     #[cfg(feature = "delivery")]
     {
+        seal_dek_with(request, wiped_stack::StackLock::AsPolicySays)
+    }
+    #[cfg(not(feature = "delivery"))]
+    {
+        let _ = request;
+        Err(unsupported())
+    }
+}
+
+/// [`seal_dek`], with the protected stacks' lock rule given: the pipeline
+/// package's `ProtectedDek` requires the lock and never reads a policy.
+#[cfg(feature = "delivery")]
+pub(crate) fn seal_dek_with(request: &SealRequest<'_>, lock: wiped_stack::StackLock) -> Result<SealedDek, AdminError> {
+    {
         use zeroize::Zeroizing;
 
         let service = normalized_service(request.service)?;
@@ -378,7 +392,7 @@ pub fn seal_dek(request: &SealRequest<'_>) -> Result<SealedDek, AdminError> {
             ));
         }
         let signer_pubkey: Box<[u8; SIGNER_PUBLIC_KEY_LEN]> = match request.signer {
-            SealSigner::Key(seed) => wiped_stack::run(|| Box::new(seal::signer_public_from_seed(seed)))?,
+            SealSigner::Key(seed) => wiped_stack::run_with(lock, || Box::new(seal::signer_public_from_seed(seed)))?,
             SealSigner::External(file) => Box::new(*seal::signer_public_key(file).map_err(|why| {
                 refusal(status::INVALID_ARGUMENT, format!("the signer's public key can't be used: {why}"))
             })?),
@@ -399,7 +413,7 @@ pub fn seal_dek(request: &SealRequest<'_>) -> Result<SealedDek, AdminError> {
 
         // On a stack of its own, wiped when the call returns: the shared
         // secret and K pass through the crates' frames (see `wiped_stack`).
-        let unsigned = wiped_stack::run(|| {
+        let unsigned = wiped_stack::run_with(lock, || {
             seal::seal_unsigned(&seal::SealInputs {
             service: &service,
             ek,
@@ -418,7 +432,7 @@ pub fn seal_dek(request: &SealRequest<'_>) -> Result<SealedDek, AdminError> {
             SealSigner::Key(seed) => {
                 let mut rnd = Zeroizing::new([0u8; 32]);
                 getrandom::fill(&mut rnd[..]).map_err(rng_failed)?;
-                let signature = wiped_stack::run(|| Box::new(seal::sign(seed, &message, &rnd)))?;
+                let signature = wiped_stack::run_with(lock, || Box::new(seal::sign(seed, &message, &rnd)))?;
                 let mut envelope = unsigned;
                 envelope.extend_from_slice(&signature[..]);
                 Ok(SealedDek { envelope, signing_input: None, envelope_id, created_at, expires_at })
@@ -428,11 +442,6 @@ pub fn seal_dek(request: &SealRequest<'_>) -> Result<SealedDek, AdminError> {
                 Ok(SealedDek { envelope: unsigned, signing_input: Some((message, mu)), envelope_id, created_at, expires_at })
             }
         }
-    }
-    #[cfg(not(feature = "delivery"))]
-    {
-        let _ = request;
-        Err(unsupported())
     }
 }
 

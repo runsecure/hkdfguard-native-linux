@@ -1,6 +1,7 @@
 # ADR-0004: Deliver DEKs encrypted to a host ML-KEM key and signed by a pinned signer
 
 **Status:** Accepted, implemented on Linux in 0.9.4 (macOS and Windows to follow)
+**Amended by:** [ADR-0006](0006-pipeline-sealing-package.md) (a separate pipeline package that generates the DEK; the host side stays in one executable)
 **Date:** 2026-12-13
 **Deciders:** HKDFGuard maintainers
 **Related:** [ADR-0001](0001-post-quantum-wrapping-suite.md) (post-quantum wrapping suite),

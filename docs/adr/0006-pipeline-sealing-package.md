@@ -118,34 +118,47 @@ impl ProtectedDek {
     pub fn generate() -> Result<ProtectedDek, AdminError>;
 
     /// One value in the sealed-value format of aead-sessions-v1 §3, on a wiped stack.
-    pub fn encrypt_value(&self, algorithm: ValueAlgorithm, aad: &[u8], plaintext: &[u8])
+    /// Counts toward the 2^31 limit (decision 7).
+    pub fn encrypt_value(&mut self, algorithm: ValueAlgorithm, aad: &[u8], plaintext: &[u8])
         -> Result<String, AdminError>;
 
     /// admin::seal_dek for this DEK: one envelope for one host.
     /// Refused once the DEK has been exported in plaintext.
-    pub fn seal(&self, request: &PipelineSealRequest<'_>) -> Result<SealedDek, AdminError>;
+    pub fn seal(&mut self, request: &PipelineSealRequest<'_>) -> Result<SealedDek, AdminError>;
 
     /// The DEK as `wrap --dek-stdin` reads it: strict padded base64.
-    /// Consumes the DEK. Refused if any envelope was sealed for it.
-    pub fn export_plaintext(self) -> Result<Zeroizing<String>, AdminError>;
+    /// Refused if any envelope was sealed (or a seal attempted) for it;
+    /// afterwards `seal` is refused.
+    pub fn export_plaintext(&mut self) -> Result<Zeroizing<String>, AdminError>;
 }
 
 impl Drop for ProtectedDek { /* wipes and unmaps */ }
+
+/// A signing key file's 32-byte seed, read straight from the file into a
+/// locked mapping of its own; `PipelineSigner::Key` takes it.
+pub struct ProtectedSigningKey { /* a SecurePages mapping */ }
 ```
 
-The `pipeline` feature also exports the library's hardened file reader
-(`secure_file::open_checked` with `FileRequirements`, and `SecretBuffer`), so the new
-crate reads signing keys and secret files with the same checks as `hkdfguard`, without
-copying them.
+The `pipeline` feature also exports, so that the new crate needs no `unsafe` code and
+copies none of the library's checks:
 
-- **The DEK leaves the type only through `export_plaintext`**, which consumes it. No other
+- the hardened file reader (`secure_file::open_checked`, `FileRequirements`,
+  `SecretBuffer`) and the private-file rules `--sign-key` and `--dek-file` use;
+- `check_encapsulation_key` and `normalize_service_name`, so `start` refuses a wrong key
+  or service name with `seal_dek`'s own checks before any DEK exists;
+- four thin system calls, audited with the rest (`docs/unsafe-audit.md`): `peer_uid`
+  (`SO_PEERCRED`), `effective_uid`, `memlock_limit` (`RLIMIT_MEMLOCK`), and
+  `block_termination_signals` / `wait_for_termination_signal` (`pthread_sigmask`,
+  `sigwait`).
+
+- **The DEK leaves the type only through `export_plaintext`.** No other
   method returns, prints, compares, hashes or serializes its bytes. The type implements
   neither `Clone` nor `Debug` with content, `Serialize` nor `Deref`. There is no
   constructor from caller-supplied bytes: a DEK the caller already holds goes through
   `hkdfguard seal-dek` as today.
 - **Sealed and plain are exclusive for one DEK, and the type enforces it.** A DEK that was
-  sealed for a host cannot then be exported in plaintext. A DEK exported in plaintext no
-  longer exists. Otherwise a post-quantum host would be exactly as safe as the
+  sealed for a host, or for which a seal was attempted, cannot then be exported in
+  plaintext, and a DEK exported in plaintext cannot then be sealed. Otherwise a post-quantum host would be exactly as safe as the
   plaintext channel to a legacy host that shares its DEK.
 - **The mapping** is a `SecurePages` with guard pages, excluded from core dumps, wiped on
   fork, and **locked**. If it cannot be locked, `generate` fails with
@@ -215,10 +228,13 @@ The agent's life:
    socket and directory, and exits.
 
 The agent also ends, wiping the DEK and producing nothing, on `stop`, when `--ttl` runs
-out (default 1 hour, at most 24 hours), and on `SIGTERM`, `SIGINT` or `SIGHUP`. A CI
+out (default 1 hour, at most 24 hours), and on `SIGTERM`, `SIGINT` or `SIGHUP`: the agent
+blocks those three before it starts any thread, and one thread waits for them
+(`sigwait`) and then wipes the DEK and removes the socket, as `stop` does. A CI
 runner that kills the job's processes at the end of the job ends it too. A crashed agent
-leaves nothing on disk except an empty directory and a dead socket, which the next
-`start` in the same directory removes. A lost DEK costs nothing: no host has it yet, and
+(or one killed with `SIGKILL`) leaves nothing on disk except its directory and a dead
+socket, which the next `start` in the same directory removes. Its pages, locked and
+excluded from core dumps, are released by the kernel and never written to swap or disk. A lost DEK costs nothing: no host has it yet, and
 the pipeline runs again.
 
 - **One agent, one DEK, one service.** An envelope is sealed for one service
@@ -264,8 +280,8 @@ every third-party action it runs, is the same user. While the agent runs, such c
   spends the agent, and the legitimate `export` then fails.
 - **in plain mode, can call `export` first and take the DEK.** That is the weakness of
   plain mode itself, no worse than a DEK in a pipeline variable. Export happens only
-  once, so a stolen export makes the legitimate `export` fail with
-  `the DEK was already exported`. The theft cannot go unnoticed.
+  once and the agent ends with it, so a stolen export makes the legitimate `export` fail
+  (`no agent answers`). The theft cannot go unnoticed.
 
 ### 6. The export mode and the hosts are fixed at `start`
 
@@ -283,9 +299,12 @@ fingerprint = "<64 hex>"                       # pinned out of band
 
 - The file is parsed strictly: unknown keys, duplicate names and duplicate
   fingerprints are refused, as are 0 hosts or more than 256.
-- It holds nothing secret, so it is read as `--value-file` reads a value (no symlink at
-  the final component, a regular file, a bounded read), without the private-file owner
-  and mode checks. A file checked out by git is `0644`, and that must not be refused.
+- It holds nothing secret, but it decides where the DEK may go, so it must be what was
+  committed: no symlink at the final component, a regular file, a bounded read, owned by
+  root or this user, and writable by nobody else (mode bits or ACL). Group and others may
+  read it: a file checked out by git is `0644`, and that must not be refused.
+- `encapsulation_key` paths are relative to the hosts file's folder. The key files need
+  no owner or mode check: each is checked against its pin.
 - The agent keeps the encapsulation keys it checked. `export` takes no host arguments, so
   it cannot seal to a key that was not pinned at `start`.
 
@@ -306,7 +325,8 @@ hkdfguard-pipeline encrypt
   refused, as `decrypt` refuses it.
 - **The plaintext** comes from standard input (refused from a terminal) or from a file
   checked under the private-file rules: owner the caller, no group or other access, no
-  symlink, a bounded read. It is at most 1 MiB. It is read into a `SecretBuffer`, sent
+  symlink, a bounded read. It is at most 1 MiB, and taken byte for byte: no trailing
+  newline is stripped (`printf '%s'`, not `echo`). It is read into a `SecretBuffer`, sent
   to the agent, and wiped on both sides. Plaintext values are **not** held in protected
   memory: they come from the pipeline's own secret store, which is outside this tool's
   control. There is no environment-variable source. A secret already in an environment
@@ -356,10 +376,15 @@ with it.
   `hkdfguard attach-signature` as today. The DEK no longer exists by then, and nothing in
   the unsigned files reveals it. The envelope's lifetime is counted from the export, so
   signing must fit inside it.
-- After a successful export the agent exits. If the export fails part-way (for example
-  `--out` cannot be written), the agent stays up so that the call can be repeated. In
-  plain mode the DEK is consumed only once its file or standard output has been written in
-  full.
+- The client checks its destinations (`--out` and `--plain-dek-file` free, their folders
+  present, standard output not a terminal) before it asks the agent. If the agent refuses
+  (the wrong mode, an unreadable signing key, a seal that fails), it stays up and the call
+  can be repeated. Once the agent has answered with the envelopes or the DEK it has
+  ended, so a write that still fails after that means starting a new agent; the message
+  says so.
+- Every file's mode is set explicitly, not left to the umask. The client processes
+  (`encrypt`, `export`) are hardened like the agent (non-dumpable, no core dumps), since
+  they briefly hold a value or the exported DEK.
 
 ### 9. Delivery is bounded by the envelope's lifetime
 
@@ -566,3 +591,33 @@ If accepted:
       `wiped_stack`, the file-reader exports, and their tests;
    3. the `hkdfguard-pipeline` crate: the agent, the protocol and the CLI;
    4. the release workflow and docs.
+
+### Where the work stands (2026-12-22)
+
+Steps 3.1 to 3.3 are implemented; 3.4 is in part.
+
+- **Done.** The workspace and the CI job of decision 2 (`pipeline` in
+  `.github/workflows/build.yml`: clippy, tests, the end-to-end script, and the check that
+  the binary links no provider library); `packaging/check-version.sh` covers
+  `pipeline/Cargo.toml`. The `pipeline` feature (`src/pipeline.rs`) with its tests,
+  checked under Miri. The crate (`pipeline/`): agent, protocol, hosts file, manifest and
+  CLI, with tests that run the real binary (`pipeline/tests/agent.rs`) and
+  `scripts/pipeline-e2e.sh`, which runs both modes against a real `hkdfguard` host
+  (`delivery-key create`, `wrap --dek-envelope-file` or `--dek-file`, `decrypt`).
+- **Tested by execution.** Values open under the exported DEK and on a host after `wrap`,
+  for both algorithms and all three purposes: the end-to-end script seals one DEK over at
+  least five random secrets (random bytes, length and name), and the host decrypts each and
+  compares it byte for byte with the original; a replayed envelope is refused; the mode
+  fixed at `start` is the only export; the agent's memory cannot be read by its own user
+  (`/proc/<pid>/mem`); a memory-lock limit under 4 MiB, a wrong pin, a hosts file others
+  can write and an agent folder others can write all fail before a DEK exists; the agent
+  wipes and removes its socket on `stop`, its TTL, `SIGTERM`, `SIGINT` and `SIGHUP`; a
+  `SIGKILL`ed agent's leftovers are removed by the next `start`; malformed frames are
+  refused and the agent carries on.
+- **Code-checked only.** A peer of another UID is refused (`SO_PEERCRED`): this needs a
+  second account, which the development machine does not have. The Docker test image
+  can run it as root with a second user.
+- **Left to do.** The spec (`docs/specs/pipeline-agent-v1.md`); fuzz targets for the
+  protocol and hosts-file parsers; the reveal-path probe test of step 1; the release
+  workflow and user documentation (step 3.4). Step 2's notes in ADR-0004 and
+  dek-delivery-v1 §1 are made.

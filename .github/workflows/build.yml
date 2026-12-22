@@ -38,6 +38,42 @@ jobs:
       - run: packaging/check-version.sh
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
+  pipeline:
+    # hkdfguard-pipeline (ADR-0006): built and tested on its own, with `-p`,
+    # so its `pipeline` feature never reaches the library the other jobs
+    # build. The end-to-end script runs the agent against a real
+    # `hkdfguard` host (wrap from the envelope, then decrypt).
+    name: pipeline package (${{ matrix.arch }})
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the toolchain pinned in rust-toolchain.toml
+        run: rustup toolchain install
+      - run: cargo clippy --locked -p hkdfguard-pipeline --all-targets -- -D warnings
+      - name: Tests (the agent needs 4 MiB of lockable memory)
+        run: |
+          echo "RLIMIT_MEMLOCK: $(ulimit -l) KiB"
+          umask 077
+          export HKDFGUARD_TEST_TMPDIR="$RUNNER_TEMP/hkdfguard-tests"
+          cargo test --locked -p hkdfguard --features pipeline --lib pipeline::
+          cargo test --locked -p hkdfguard-pipeline -- --include-ignored
+      - name: End to end against a hkdfguard host
+        run: HKDFGUARD_TEST_TMPDIR="$RUNNER_TEMP/hkdfguard-e2e" scripts/pipeline-e2e.sh
+      - name: The pipeline binary links no provider library
+        run: |
+          cargo build --locked --release -p hkdfguard-pipeline
+          if ldd target/release/hkdfguard-pipeline | grep -Ei 'tss2|pkcs11|softhsm'; then
+            echo "error: hkdfguard-pipeline links a provider library" >&2
+            exit 1
+          fi
+
   deny:
     name: cargo deny
     runs-on: ubuntu-24.04

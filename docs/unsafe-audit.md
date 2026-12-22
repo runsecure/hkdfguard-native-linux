@@ -529,6 +529,29 @@ The socket is `SOCK_NONBLOCK | SOCK_CLOEXEC`, so the call never waits,
 and a forked or exec'd child inherits nothing. The tests (`audit::tests`)
 call `listen(2)` again on a listener they own, to shrink its backlog.
 
+### Pipeline package (ADR-0006, unreleased)
+
+`src/pipeline.rs`, compiled only with the `pipeline` feature (which no
+distribution package and not the `hkdfguard` CLI enables), adds nine
+blocks. The `hkdfguard-pipeline` crate itself has none
+(`#![forbid(unsafe_code)]`): every system call it needs is one of these.
+
+| Invariant | Where it is established |
+|---|---|
+| **`ProtectedDek::slot` and `ProtectedSigningKey::slot` turn the base of a `SecurePages` mapping into `&mut Slot` / `&mut SeedSlot`; `ProtectedSigningKey::seed` into `&SeedSlot`.** The pointer is the mapping's own base, mapped for as long as the owner lives. | `locked_mapping` makes the mapping and the type owns it; the methods borrow `self`, so the reference cannot outlive it. |
+| The mapping is at least the slot's size. | It is asked for by that size, and a mapping is whole pages; a `debug_assert` restates it. |
+| Any bytes are a valid slot, at any address. | `Slot` and `SeedSlot` are `repr(C)` byte arrays: alignment 1, no padding, no invalid bit pattern. The mapping starts zero-filled. |
+| No second reference to those bytes exists. | `slot` takes `&mut self`, `seed` `&self`, so the borrow checker keeps them apart. The `&mut Slot` that `encrypt_value`, `seal` and `export_plaintext` move into a wiped-stack closure lives no longer than that call, which joins the thread before returning. |
+| **`peer_uid`: `getsockopt(SO_PEERCRED)` writes a `ucred` into a live local of the size passed.** | `len` is `size_of::<ucred>()`; the result is used only on success and only if the kernel wrote the whole structure. |
+| **`effective_uid`, `memlock_limit`**: `geteuid` takes nothing; `getrlimit` fills a live local `rlimit`. | Read only on success. |
+| **The termination signals**: `sigemptyset`/`sigaddset` initialize a zeroed local `sigset_t` before it is read; `pthread_sigmask` takes it and no old mask; `sigwait` fills a live local. | `termination_set` builds the set in one place. Blocking only defers the three signals to the waiting thread; it changes no handler, so no async-signal-safety question arises. |
+
+Miri ran the module's tests that it can execute (8 of 15; the others do
+ML-KEM and ML-DSA work it would take hours over, or system calls it does
+not model: `SO_PEERCRED`, the file checks, `mlock`). It found nothing.
+Under Miri the mappings are ordinary ones (no `memfd_secret`, no guard
+pages), as elsewhere in the crate.
+
 ### Calls with no preconditions
 
 `geteuid`, `getuid`, `getegid`, `getpid` and `sysconf` take no pointers
