@@ -46,10 +46,10 @@ sha256sum --check --ignore-missing SHA256SUMS
 
 # Needs the GitHub CLI (https://cli.github.com). Works on a tarball, or on a
 # .deb, .rpm or binary taken out of one.
-gh attestation verify hkdfguard-0.9.4-ubuntu24.04-amd64.tar.gz \
+gh attestation verify hkdfguard-0.9.5-ubuntu24.04-amd64.tar.gz \
     --repo runsecure/hkdfguard-native-linux \
     --signer-workflow runsecure/hkdfguard-native-linux/.github/workflows/release.yml \
-    --source-ref refs/tags/v0.9.4
+    --source-ref refs/tags/v0.9.5
 ```
 
 Without network access to GitHub, add
@@ -64,7 +64,7 @@ no GitHub account. Name the exact workflow and tag the file must have been
 signed by:
 
 ```sh
-v=0.9.4
+v=0.9.5
 cosign verify-blob-attestation --new-bundle-format \
     --bundle "hkdfguard-$v.sigstore.json" \
     --type https://slsa.dev/provenance/v1 \
@@ -91,7 +91,7 @@ ARG UBUNTU=ubuntu:24.04@sha256:<digest>
 FROM ${COSIGN} AS cosign
 
 FROM ${UBUNTU} AS verify
-ARG HKDFGUARD_VERSION=0.9.4
+ARG HKDFGUARD_VERSION=0.9.5
 ARG TARGETARCH
 COPY --from=cosign /ko-app/cosign /usr/local/bin/cosign
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl
@@ -135,8 +135,8 @@ together. Install the development packages only on build machines.
 **Debian and Ubuntu**
 
 ```sh
-tar -xzf hkdfguard-0.9.4-ubuntu24.04-amd64.tar.gz
-cd hkdfguard-0.9.4-ubuntu24.04-amd64
+tar -xzf hkdfguard-0.9.5-ubuntu24.04-amd64.tar.gz
+cd hkdfguard-0.9.5-ubuntu24.04-amd64
 sudo apt install ./libhkdfguard1_*.deb ./hkdfguard_*.deb
 ```
 
@@ -146,8 +146,8 @@ instead of using the local files.
 **RHEL 10 and compatibles, Amazon Linux 2023**
 
 ```sh
-tar -xzf hkdfguard-0.9.4-el10-amd64.tar.gz
-cd hkdfguard-0.9.4-el10-amd64
+tar -xzf hkdfguard-0.9.5-el10-amd64.tar.gz
+cd hkdfguard-0.9.5-el10-amd64
 sudo dnf install ./hkdfguard-libs-0*.rpm ./hkdfguard-0*.rpm
 ```
 
@@ -157,8 +157,8 @@ the CRB repository (`sudo dnf config-manager --set-enabled crb`).
 **SLES 16 and openSUSE Leap 16**
 
 ```sh
-tar -xzf hkdfguard-0.9.4-sles16-amd64.tar.gz
-cd hkdfguard-0.9.4-sles16-amd64
+tar -xzf hkdfguard-0.9.5-sles16-amd64.tar.gz
+cd hkdfguard-0.9.5-sles16-amd64
 sudo zypper install --allow-unsigned-rpm ./libhkdfguard1-*.rpm ./hkdfguard-0*.rpm
 ```
 
@@ -200,8 +200,8 @@ tpm2-tss 4.x runtime libraries from your distribution (on Debian and Ubuntu:
 To install it under `/usr/local`:
 
 ```sh
-tar -xzf hkdfguard-0.9.4-linux-amd64.tar.gz
-cd hkdfguard-0.9.4-linux-amd64
+tar -xzf hkdfguard-0.9.5-linux-amd64.tar.gz
+cd hkdfguard-0.9.5-linux-amd64
 sudo install -m 0644 lib/libhkdfguard.so.1 /usr/local/lib/
 sudo ln -sf libhkdfguard.so.1 /usr/local/lib/libhkdfguard.so
 sudo install -m 0755 bin/hkdfguard /usr/local/bin/
@@ -240,7 +240,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         libtss2-esys-3.0.2-0t64 libtss2-mu-4.0.1-0t64 libtss2-tctildr0t64 \
     && rm -rf /var/lib/apt/lists/*
-COPY --from=ghcr.io/runsecure/hkdfguard-overlay:0.9.4 / /
+COPY --from=ghcr.io/runsecure/hkdfguard-overlay:0.9.5 / /
 ```
 
 Things to know:
@@ -257,10 +257,10 @@ Things to know:
 - **Verify the image** before using it:
 
   ```sh
-  gh attestation verify oci://ghcr.io/runsecure/hkdfguard-overlay:0.9.4 \
+  gh attestation verify oci://ghcr.io/runsecure/hkdfguard-overlay:0.9.5 \
       --repo runsecure/hkdfguard-native-linux \
       --signer-workflow runsecure/hkdfguard-native-linux/.github/workflows/release.yml \
-      --source-ref refs/tags/v0.9.4
+      --source-ref refs/tags/v0.9.5
   ```
 
   Each image is also signed with cosign. To check that signature with
@@ -269,7 +269,7 @@ Things to know:
   from:
 
   ```sh
-  v=0.9.4
+  v=0.9.5
   image=ghcr.io/runsecure/hkdfguard-overlay
   digest=$(docker buildx imagetools inspect "$image:$v" --format '{{json .Manifest.Digest}}' | tr -d '"')
   cosign verify "$image@$digest" \
@@ -290,7 +290,7 @@ Things to know:
   gh attestation verify "$lib" --bundle "$lib.sigstore.json" \
       --repo runsecure/hkdfguard-native-linux \
       --signer-workflow runsecure/hkdfguard-native-linux/.github/workflows/release.yml \
-      --source-ref refs/tags/v0.9.4
+      --source-ref refs/tags/v0.9.5
   ```
 
 ## Building from source

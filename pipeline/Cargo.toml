@@ -1,6 +1,6 @@
 [package]
 name = "hkdfguard-pipeline"
-version = "0.9.4"
+version = "0.9.5"
 edition = "2021"
 license = "MPL-2.0"
 description = "HKDFGuard's pipeline agent (ADR-0006): generates a DEK in protected memory, encrypts values under it, and exports it sealed to hosts (ML-KEM-1024, ML-DSA-87) or in plaintext for legacy hosts."
@@ -18,7 +18,7 @@ path = "src/main.rs"
 [dependencies]
 # Exactly the library's version: the pipeline depends on its envelope and
 # value formats. No provider feature: no tss-esapi, no cryptoki.
-hkdfguard = { path = "..", version = "=0.9.4", default-features = false, features = ["delivery", "pipeline"] }
+hkdfguard = { path = "..", version = "=0.9.5", default-features = false, features = ["delivery", "pipeline"] }
 # The same versions and features the library uses: nothing new in the tree.
 serde = { version = "1", features = ["derive"] }
 toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }

@@ -1,3 +1,21 @@
+hkdfguard (0.9.5-1) trixie; urgency=medium
+
+  * The pipeline package, hkdfguard-pipeline (ADR-0006): a separate
+    executable for build machines that generates a DEK in protected
+    memory, encrypts configuration values under it, and seals it to hosts
+    (ML-KEM-1024, signed with ML-DSA-87) or exports it for legacy hosts.
+    It is built from a new Cargo workspace member and is not part of these
+    packages.
+  * The library gains a `pipeline` Cargo feature for that package
+    (admin::ProtectedDek, Rust only). It is off in every distribution
+    package and in the hkdfguard CLI, and never in the C ABI: the shared
+    library, the header and the exported symbols are unchanged from 0.9.4.
+  * Envelope sealing takes its protected stacks' lock rule from its
+    caller; `seal-dek` still follows [session] require_locked_memory, as
+    in 0.9.4.
+
+ -- runsecure <torin@torinblair.com>  Tue, 22 Dec 2026 12:00:00 +0000
+
 hkdfguard (0.9.4-1) trixie; urgency=medium
 
   * Envelope delivery (ADR-0004; docs/specs/dek-delivery-v1.md): a DEK can

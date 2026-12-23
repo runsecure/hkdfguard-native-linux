@@ -21,7 +21,7 @@
 %global linked_licenses Apache-2.0 AND BSD-3-Clause AND ISC AND MIT AND (Apache-2.0 OR MIT) AND (MIT OR Unlicense)
 
 Name:           hkdfguard
-Version:        0.9.4
+Version:        0.9.5
 Release:        1%{?dist}
 Summary:        DEK wrapping under a TPM2, PKCS#11 or external-secret KEK (CLI)
 License:        MPL-2.0 AND %{linked_licenses}
@@ -274,6 +274,13 @@ done
 %{_libdir}/libhkdfguard.a
 
 %changelog
+* Tue Dec 22 2026 runsecure <torin@torinblair.com> - 0.9.5-1
+- The pipeline package, hkdfguard-pipeline (ADR-0006), for build machines:
+  generates a DEK in protected memory, encrypts values under it and seals it
+  to hosts. A new Cargo workspace member, not part of this package.
+- The library's new `pipeline` Cargo feature is off in this package; the
+  shared library, header and exported symbols are unchanged from 0.9.4.
+
 * Wed Dec 16 2026 runsecure <torin@torinblair.com> - 0.9.4-1
 - Envelope delivery (ADR-0004): a DEK can be delivered to `hkdfguard wrap`
   encrypted to an ML-KEM-1024 delivery key the host holds and signed with an
