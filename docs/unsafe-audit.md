@@ -440,8 +440,8 @@ cannot reach another mapping. Under Miri, which has no
 `pthread_attr_setstack`, `run` calls the closure directly.
 
 - **The CLI's `isatty(STDIN_FILENO)` and `File::from_raw_fd(STDIN_FILENO)`
-  in `read_envelope`** are the two calls `load_dek` makes, for
-  `--dek-envelope-stdin`: a descriptor number, and descriptor 0 wrapped
+  in `read_delivery`** (`read_envelope` in 0.9.4) are the two calls `load_dek` makes, for
+  `--dek-envelope-stdin` and `--secret-envelope-stdin`: a descriptor number, and descriptor 0 wrapped
   in `ManuallyDrop` so that it is never closed (see "Process state").
 - **`key_dir::running_as_root` and the `flock` in `key_dir::Lock`** are
   the TPM provider's, moved (see "File locking" and "Calls with no
@@ -532,15 +532,16 @@ call `listen(2)` again on a listener they own, to shrink its backlog.
 ### Pipeline package (ADR-0006, unreleased)
 
 `src/pipeline.rs`, compiled only with the `pipeline` feature (which no
-distribution package and not the `hkdfguard` CLI enables), adds nine
-blocks. The `hkdfguard-pipeline` crate itself has none
+distribution package and not the `hkdfguard` CLI enables), adds eleven
+blocks, two of them for `seal-secret` (ADR-0008). The `hkdfguard-pipeline` crate itself has none
 (`#![forbid(unsafe_code)]`): every system call it needs is one of these.
 
 | Invariant | Where it is established |
 |---|---|
 | **`ProtectedDek::slot` and `ProtectedSigningKey::slot` turn the base of a `SecurePages` mapping into `&mut Slot` / `&mut SeedSlot`; `ProtectedSigningKey::seed` into `&SeedSlot`.** The pointer is the mapping's own base, mapped for as long as the owner lives. | `locked_mapping` makes the mapping and the type owns it; the methods borrow `self`, so the reference cannot outlive it. |
 | The mapping is at least the slot's size. | It is asked for by that size, and a mapping is whole pages; a `debug_assert` restates it. |
-| Any bytes are a valid slot, at any address. | `Slot` and `SeedSlot` are `repr(C)` byte arrays: alignment 1, no padding, no invalid bit pattern. The mapping starts zero-filled. |
+| **`ProtectedSecret::slot` and `ends_with_newline` turn such a base into `&mut SecretSlot` and `&SecretSlot`.** | As the rows around this one: its own `locked_mapping` of `size_of::<SecretSlot>()`, borrowed from `&mut self` and `&self`. |
+| Any bytes are a valid slot, at any address. | `Slot`, `SeedSlot` and `SecretSlot` are `repr(C)` byte arrays: alignment 1, no padding, no invalid bit pattern. The mapping starts zero-filled. |
 | No second reference to those bytes exists. | `slot` takes `&mut self`, `seed` `&self`, so the borrow checker keeps them apart. The `&mut Slot` that `encrypt_value`, `seal` and `export_plaintext` move into a wiped-stack closure lives no longer than that call, which joins the thread before returning. |
 | **`peer_uid`: `getsockopt(SO_PEERCRED)` writes a `ucred` into a live local of the size passed.** | `len` is `size_of::<ucred>()`; the result is used only on success and only if the kernel wrote the whole structure. |
 | **`effective_uid`, `memlock_limit`**: `geteuid` takes nothing; `getrlimit` fills a live local `rlimit`. | Read only on success. |

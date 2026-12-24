@@ -1,7 +1,8 @@
 # Specification: signed, ML-KEM-encrypted DEK delivery, version 1 (Linux)
 
-**Status:** Implemented in 0.9.4 · **Date:** 2026-12-15, amended 2026-12-18 (an envelope older than the newest accepted is refused, §5.3)
-**Decision record:** [ADR-0004](../adr/0004-signed-ml-kem-dek-delivery.md)
+**Status:** Implemented in 0.9.4 · **Date:** 2026-12-15, amended 2026-12-18 (an envelope older than the newest accepted is refused, §5.3), and 2026-12-24 (the time rule, §7.1 step 6; implemented after 0.9.5)
+**Decision record:** [ADR-0004](../adr/0004-signed-ml-kem-dek-delivery.md), amended by [ADR-0008](../adr/0008-sealed-secrets.md)
+**Time rule:** releases up to 0.9.5 refuse an envelope whose `expires_at − created_at` is over T. From ADR-0008 on, T limits the envelope's age instead.
 **Applies to:** hkdfguard-native-linux, the reference implementation.
 **Shared contract:** §4 (the envelope), the meaning of the §6 settings, §10 (reason codes)
 and §11 (audit IDs) are what the macOS and Windows libraries must reproduce exactly. The
@@ -34,7 +35,8 @@ Out of scope for v1:
 
 - any C function. The C ABI does not change (§3, R2);
 - any change to the wrapped-payload or key-file format;
-- delivering anything but a 32-byte DEK;
+- delivering anything but a 32-byte DEK. (Secrets have their own format:
+  [secret-delivery-v1](secret-delivery-v1.md).)
 - hybrid suites, remote attestation of the delivery key, and sealing libraries for the
   language ports;
 - a separate executable for sealing or opening. Everything here is in `hkdfguard`.
@@ -90,7 +92,7 @@ maintainers to confirm.
 | Host | The machine that holds the service's KEK and runs `wrap`. |
 | Pipeline | Whatever generates the DEK and seals it. It needs no policy, provider or KEK. |
 | Deployer | As in the README: root, or a direct member of `hkdfguard-deployers` or of a `deployer_groups` group. |
-| T | The policy's `max_envelope_lifetime_seconds`. |
+| T | The policy's `max_envelope_lifetime_seconds`: the greatest age the host accepts. |
 | S | The policy's `clock_skew_seconds`. |
 
 ---
@@ -314,8 +316,8 @@ What this does and does not stop:
 - The state is per service, not per key file. A service with several key files shares
   one sequence.
 - **A deployer can delete or rewrite the state file**, since deployers write it. The
-  protection then falls back to the envelope's own expiry: a deployer can replay only an
-  envelope that has not yet expired, one hour at most by default. Whoever is neither root
+  protection then falls back to the time rule (§7.1 step 6): a deployer can replay only an
+  envelope that still passes it, for one hour at most by default. Whoever is neither root
   nor a deployer cannot change it. Restoring the file from a backup has the same effect.
 - A deployer can also refuse deliveries: by not making them, by holding the service's
   delivery lock (§5.4), or by writing a state whose floor is the present, which refuses
@@ -392,7 +394,7 @@ require_signed_delivery = ["com.company.orders"]
 | Key | Default | Allowed | Meaning |
 |---|---|---|---|
 | `key_dir` | `/var/lib/hkdfguard/delivery` | an absolute path | the delivery directory (§5.1) |
-| `max_envelope_lifetime_seconds` | 3600 | 60 to 86400 | T: the longest `expires_at − created_at` accepted. One setting for the host. |
+| `max_envelope_lifetime_seconds` | 3600 | 60 to 86400 | T: the greatest age accepted, counted from `created_at`. It applies as well as the envelope's own `expires_at`. One setting for the host. |
 | `clock_skew_seconds` | 300 | 0 to 3600 | S: how far in the future `created_at` may be |
 | `require_signed_delivery` | absent (nobody) | `true`, `false`, or a list of service names | the services for which `wrap` refuses a plaintext DEK |
 | `[delivery.pinned_signers]` | empty | per service: 1 to 16 signer fingerprints, each 64 hex characters | who may sign envelopes for the service |
@@ -443,7 +445,7 @@ call with the reason shown and one audit record (§11).
 | 3 | **Delivery key.** Take the service's delivery lock (§5.4). The service has a delivery key, and `delivery_key_id` is the ID of its current or previous one. | `DELIVERY_KEY_NOT_FOUND`, `ENVELOPE_WRONG_DELIVERY_KEY` |
 | 4 | **Signer.** `SHA-256(signer_pubkey)` is pinned for this service. | `ENVELOPE_SIGNER_UNTRUSTED` |
 | 5 | **Signature.** It verifies over `M` (§4.3). | `ENVELOPE_SIGNATURE_INVALID` |
-| 6 | **Time.** With `now` from `CLOCK_REALTIME`: `created_at ≤ now + S`; `now < expires_at`; `expires_at − created_at ≤ T`. | `ENVELOPE_EXPIRED` |
+| 6 | **Time.** With `now` from `CLOCK_REALTIME`: `created_at ≤ now + S`; `now < expires_at`; `now < created_at + T`. | `ENVELOPE_EXPIRED` |
 | 7 | **Replay.** The replay check of §5.3 passes. | `ENVELOPE_REPLAYED`; `FILE_MALFORMED` for a floor ahead of the clock |
 | 8 | **Decrypt.** Unwrap the seed, check it against `ek` (§5.2), decapsulate, derive `K`, decrypt the DEK. | `ENVELOPE_AUTH_FAILED`, or the unwrap's own code |
 | 9 | **Wrap.** Seal the DEK under the service's KEK with the existing wrap code. | the wrap's own code |
@@ -456,8 +458,8 @@ Rules:
   seed. A test proves it (§12.3).
 - A `.dk`, `.dk-prev` or `.state` file that exists but is untrusted or malformed is
   `FILE_UNTRUSTED` or `FILE_MALFORMED`, never "not found".
-- The time message says which of the three failed: not yet valid, expired, or a lifetime
-  longer than the policy allows.
+- The time message says which of the three failed: not yet valid, past the sender's expiry,
+  or older than the policy allows. A lifetime longer than T is not refused for that alone.
 - Step 8 uses the provider selection `hkdfguard_unwrap_dek` uses, and step 9 the one
   `hkdfguard_wrap_dek` uses.
 - ML-KEM rejects implicitly, so a damaged `kem_ciphertext` under a valid signature
@@ -664,8 +666,8 @@ hkdfguard seal-dek
    check, and `SHA-256` of it equals `--to-fingerprint`. This is how the pipeline pins
    the host.
 2. Parse `--expires-in`: digits, then an optional `s`, `m` or `h` (seconds when absent).
-   It must be from 60 seconds to 24 hours. The host may allow less (T), which the sender
-   cannot see, so the pipeline's value is kept at or below the host's.
+   It must be from 60 seconds to 24 hours. The host's own limit (T) applies as well, and
+   the earlier of the two decides.
 3. Read the DEK under the same rules as `wrap --dek-*`.
 4. Build the envelope (§4): the normalized service name, `created_at` from
    `CLOCK_REALTIME`, `expires_at = created_at + duration`, and `envelope_id` and `nonce`
@@ -765,11 +767,12 @@ and numbers on every platform.
 | -132 | `ENVELOPE_WRONG_DELIVERY_KEY` | sealed to a key that is not this service's current or previous one |
 | -133 | `ENVELOPE_SIGNER_UNTRUSTED` | the signer is not pinned for this service |
 | -134 | `ENVELOPE_SIGNATURE_INVALID` | the signature does not verify |
-| -135 | `ENVELOPE_EXPIRED` | expired, not yet valid, or a lifetime longer than the policy allows |
+| -135 | `ENVELOPE_EXPIRED` | not yet valid, past the sender's expiry, or older than the policy allows |
 | -136 | `ENVELOPE_REPLAYED` | already accepted, or older than one already accepted |
 | -137 | `ENVELOPE_AUTH_FAILED` | the DEK failed AES-GCM authentication after decapsulation |
 | -138 | `SIGNED_DELIVERY_REQUIRED` | a plaintext DEK was refused by `require_signed_delivery` |
-| -139 to -143 | reserved | |
+| -139 | `ENVELOPE_WRONG_SECRET` | assigned by [secret-delivery-v1](secret-delivery-v1.md) §10 |
+| -140 to -143 | reserved | |
 
 - `src/error.rs` gains them in its `status` module, and `include/hkdfguard.h` gains the
   matching `#define HKDFGUARD_ERR_*` lines, each commented "CLI reason code: no function
@@ -877,8 +880,9 @@ Unit tests beside the code, with the audit capture hook, and end-to-end tests in
 - An envelope wrong in two ways is refused for the earlier step.
 - With a KEK provider that counts its calls, a refusal at any of steps 1 to 7 makes
   **no** provider call.
-- Time: each of the three conditions at its boundary (`now + S`, `expires_at`, T), with
-  the clock seam.
+- Time: each of the three conditions at its boundary (`now + S`, `expires_at`,
+  `created_at + T`), with the clock seam. A lifetime longer than T is accepted while the
+  envelope is younger than T.
 - Replay: the same envelope twice; an older envelope after a newer one, including one
   dated above the floor but before a fast-clock envelope accepted earlier; after an
   envelope dated ahead of the clock, a correctly dated one refused until the clock passes
@@ -1005,7 +1009,8 @@ Resolved by ADR-0004:
 - Both delivery paths are supported, and only the policy can require envelopes.
 - Requiring signed delivery without a pinned signer is an invalid policy.
 - Linux uses RustCrypto `ml-kem` and `ml-dsa`.
-- An envelope lives one hour at most by default, settable from 60 seconds to 24 hours.
+- A host accepts an envelope for one hour at most by default, settable from 60 seconds to
+  24 hours.
 - The signature uses an empty FIPS 204 context, with the label in the signed bytes.
 - One executable. The host side is not split out.
 

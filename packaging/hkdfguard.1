@@ -30,8 +30,9 @@ under it, and decrypt values
 .BR \-\-secret\-name | \-sid
 .I name
 .RB ( \-\-secret\-stdin " | " \-\-secret\-file
+.I path
+.RB [ \-\-base64 "] | " \-\-secret\-envelope\-stdin " | " \-\-secret\-envelope\-file
 .IR path )
-.RB [ \-\-base64 ]
 .RB [ \-\-fingerprint | \-fp
 .IR hex ]
 .RB ( \-\-key\-file\-path | \-kf
@@ -220,6 +221,22 @@ it is printed as base64 instead, for the caller to store; nothing on disk
 is checked then, and whoever stores it must keep it writable only by root
 or a deployer: anyone who can replace the payload, and can wrap under the
 service's KEK, can substitute a secret they know.
+.IP
+With
+.B \-\-secret\-envelope\-stdin
+or
+.BR \-\-secret\-envelope\-file ,
+the secret arrives sealed by
+.BR "hkdfguard\-pipeline seal\-secret" :
+encrypted to the service's delivery key, signed by a pinned signer, and
+bound to its name. It is held to the checks
+.B wrap
+makes for an envelope (see below), accepted once, and no secret older than
+one already accepted under the same name is accepted after it. The policy's
+.B require_signed_secrets
+makes
+.B protect
+refuse a plaintext secret for the services it covers.
 .TP
 .B retire
 Permanently deletes the service's KEK, only if its fingerprint is the one
@@ -392,7 +409,8 @@ string. A signer given only
 cannot see what it is signing: access to it is as sensitive as the key.
 .TP
 .B attach\-signature
-In the pipeline: completes an unsigned envelope with a signature made
+In the pipeline: completes an unsigned envelope, or an unsigned sealed
+secret, with a signature made
 elsewhere. The signature is verified against the signer public key in the
 envelope before anything is written.
 .PP
@@ -543,9 +561,27 @@ For
 read the secret from a file, held to the same rules as
 .BR \-\-dek\-file .
 .TP
-.B \-\-base64
+.B \-\-secret\-envelope\-stdin
 For
 .BR protect :
+read a sealed secret from standard input, under the rules of
+.BR \-\-dek\-envelope\-stdin .
+.TP
+.BI \-\-secret\-envelope\-file " path"
+For
+.BR protect :
+read a sealed secret from a file, under the rules of
+.BR \-\-dek\-envelope\-file .
+.B protect
+takes exactly one source.
+.TP
+.B \-\-base64
+For
+.BR protect ,
+with
+.B \-\-secret\-stdin
+or
+.BR \-\-secret\-file :
 the input is base64 of the secret rather than the secret itself. Needed
 for a binary secret, or one that ends in a newline.
 .TP
@@ -700,8 +736,8 @@ or
 (seconds when absent), from 60 seconds to 24 hours. The host has its own
 limit, the policy's
 .B delivery.max_envelope_lifetime_seconds
-(3600 by default), which the sender cannot see: an envelope that lives
-longer is refused there.
+(3600 by default), counted from when the envelope was sealed, which the
+sender cannot see: the earlier of the two limits ends the envelope.
 .TP
 .BI \-\-out " path"
 .B seal\-dek
@@ -747,7 +783,8 @@ is written, mode 0600, for a signer that cannot take the message.
 .BR attach\-signature :
 the unsigned envelope
 .B "seal\-dek \-\-unsigned"
-wrote.
+wrote, or the unsigned file of
+.BR "hkdfguard\-pipeline seal\-secret \-\-unsigned" .
 .TP
 .BI \-\-signature " path"
 .BR attach\-signature :
@@ -788,9 +825,11 @@ to handle key material.
 .B 2
 Invalid command line.
 .PP
-An envelope that is refused, and a plaintext DEK refused because the
-policy's
+An envelope or sealed secret that is refused, and a plaintext DEK or secret
+refused because the policy's
 .B require_signed_delivery
+or
+.B require_signed_secrets
 covers the service, exit 1. Every failure other than an invalid command
 line prints a message starting
 .BR "error: " .
@@ -875,6 +914,11 @@ ran
 mode 0640. The
 .I state/
 directory is root:hkdfguard\-deployers, mode 2770.
+.TP
+.BI state/ service @ secret .state
+In the delivery directory: the same for one sealed secret, written by
+whoever ran
+.BR protect .
 .B retire
 removes a service's delivery keys and replay state with its KEK.
 .TP
@@ -938,6 +982,8 @@ On the host, for each DEK, and to rotate the delivery key:
 .nf
 sudo hkdfguard wrap \-kf /var/lib/hkdfguard/keys/app/key.bin \-sn com.company.orders \e
     \-\-dek\-envelope\-file dek.envelope \-g app
+sudo hkdfguard protect \-sn com.company.orders \-sid ssl.certificate \e
+    \-\-secret\-envelope\-file ssl.certificate.sealed \-kf /var/lib/hkdfguard/keys/app/cert.pass \-g app
 sudo hkdfguard delivery\-key rotate \-sn com.company.orders \e
     \-\-public\-key\-out orders\-2.ek
 sudo hkdfguard delivery\-key retire \-sn com.company.orders \e

@@ -3,7 +3,8 @@
 //! ML-KEM-1024 delivery key and signs the envelope with an ML-DSA-87 key
 //! the host's policy pins; the host verifies everything public first,
 //! decrypts inside protected memory, and wraps the DEK exactly as it wraps
-//! a plaintext one.
+//! a plaintext one. A named secret travels the same way, one to a file, as
+//! a sealed secret (ADR-0008; docs/specs/secret-delivery-v1.md).
 //!
 //! This file is the interface the `hkdfguard` CLI reaches through
 //! [`crate::admin`] -- never the C ABI, which this feature does not touch.
@@ -11,14 +12,15 @@
 //! Cargo feature:
 //!
 //! - `format`: the envelope's layout and its parser (§4);
+//! - `sealed_secret`: the same for a sealed secret;
 //! - `seal`: sealing, signing, verifying, decapsulating (§4.2, §4.3);
 //! - `files`: the delivery key file and the replay state file (§5.2, §5.3);
 //! - `host`: the delivery directory, the delivery-key lifecycle, and
 //!   `wrap` from an envelope (§5, §7).
 //!
 //! In a build without the feature every operation here fails with
-//! `DELIVERY_UNSUPPORTED`, except [`refuse_plaintext_delivery`], which
-//! only reads the policy (and such a build treats a policy that requires
+//! `DELIVERY_UNSUPPORTED`, except [`refuse_plaintext_delivery`] and
+//! [`refuse_plaintext_secret`], which only read the policy (and such a build treats a policy that requires
 //! signed delivery as invalid).
 
 use crate::admin::AdminError;
@@ -34,8 +36,12 @@ pub(crate) mod format;
 pub(crate) mod host;
 #[cfg(feature = "delivery")]
 pub(crate) mod seal;
+#[cfg(feature = "delivery")]
+pub(crate) mod sealed_secret;
 #[cfg(all(test, feature = "delivery"))]
 mod review;
+#[cfg(all(test, feature = "delivery"))]
+mod secret_tests;
 #[cfg(all(test, feature = "delivery"))]
 mod tests;
 #[cfg(feature = "delivery")]
@@ -60,8 +66,15 @@ pub const ENVELOPE_ID_LEN: usize = 16;
 pub const MAX_ENVELOPE_LEN: usize = 9047;
 /// The largest unsigned envelope.
 pub const MAX_UNSIGNED_ENVELOPE_LEN: usize = 4420;
-/// The shortest and longest lifetime `seal-dek` gives an envelope, in
-/// seconds. A host may allow less (`delivery.max_envelope_lifetime_seconds`).
+/// The largest sealed secret: one for a 128-byte service name and a
+/// 64-byte secret name.
+pub const MAX_SEALED_SECRET_LEN: usize = 9338;
+/// The largest unsigned sealed secret, and so the largest file
+/// [`attach_signature`] takes.
+pub const MAX_UNSIGNED_SEALED_SECRET_LEN: usize = 4711;
+/// The shortest and longest lifetime the sealing commands give a delivery,
+/// in seconds. A host also refuses one older than its policy allows
+/// (`delivery.max_envelope_lifetime_seconds`), whatever its lifetime.
 pub const MIN_LIFETIME_SECONDS: u64 = 60;
 pub const MAX_LIFETIME_SECONDS: u64 = 86_400;
 
@@ -77,6 +90,8 @@ const _: () = {
     assert!(ENVELOPE_ID_LEN == format::ENVELOPE_ID_LEN);
     assert!(MAX_ENVELOPE_LEN == format::MAX_ENVELOPE_LEN);
     assert!(MAX_UNSIGNED_ENVELOPE_LEN == format::MAX_UNSIGNED_LEN);
+    assert!(MAX_SEALED_SECRET_LEN == sealed_secret::MAX_SEALED_SECRET_LEN);
+    assert!(MAX_UNSIGNED_SEALED_SECRET_LEN == sealed_secret::MAX_UNSIGNED_LEN);
 };
 
 fn refusal(status: i32, message: impl Into<String>) -> AdminError {
@@ -88,7 +103,7 @@ fn unsupported() -> AdminError {
     refusal(
         status::DELIVERY_UNSUPPORTED,
         "this build of hkdfguard has no envelope delivery: it was built without the `delivery` feature. Plaintext \
-         delivery (wrap --dek-stdin | --dek-file) works as before",
+         delivery (wrap --dek-stdin | --dek-file, protect --secret-stdin | --secret-file) works as before",
     )
 }
 
@@ -145,6 +160,31 @@ pub fn refuse_plaintext_delivery(service: &str) -> Option<AdminError> {
             "the policy requires signed delivery for service \"{service}\" (delivery.require_signed_delivery): a plaintext \
              DEK is refused, and was not read. Deliver it in an envelope, with --dek-envelope-stdin or \
              --dek-envelope-file <path>"
+        ),
+    ))
+}
+
+/// Whether the policy lets `protect` take the plaintext secret
+/// `secret_name` for `service`: [`refuse_plaintext_delivery`], for
+/// `delivery.require_signed_secrets`. An invalid secret name also decides
+/// nothing here: `protect`'s own check reports it.
+pub fn refuse_plaintext_secret(service: &str, secret_name: &str) -> Option<AdminError> {
+    let service = normalized_service(service).ok()?;
+    if !crate::crypto::is_valid_secret_name(secret_name) {
+        return None;
+    }
+    let _policy = crate::policy::snapshot_for_call();
+    let settings = crate::policy::delivery_settings().ok()?;
+    if !settings.requires_signed_secrets(&service) {
+        return None;
+    }
+    crate::audit::plaintext_secret_refused(&service, secret_name);
+    Some(refusal(
+        status::SIGNED_DELIVERY_REQUIRED,
+        format!(
+            "the policy requires signed secrets for service \"{service}\" (delivery.require_signed_secrets): a plaintext \
+             secret is refused, and was not read. Deliver it sealed, with --secret-envelope-stdin or \
+             --secret-envelope-file <path>"
         ),
     ))
 }
@@ -217,9 +257,10 @@ pub fn retire_delivery_key(service: &str, fingerprint: &[u8; FINGERPRINT_LEN]) -
     }
 }
 
-/// A DEK wrapped from an envelope whose key file is not yet written. It
-/// holds the delivery directory's lock: no other delivery on this host can
-/// check or record an envelope until this one is committed or dropped.
+/// A DEK or secret wrapped from a delivery whose output is not yet
+/// written. It holds the service's delivery lock: no other delivery to that
+/// service can be checked or recorded until this one is committed or
+/// dropped.
 ///
 /// Dropping it without [`PendingDelivery::commit`] records nothing and
 /// releases the lock: the envelope may be delivered again.
@@ -255,8 +296,8 @@ impl PendingDelivery {
     }
 
     /// Once the key file is written: records the envelope as accepted, so
-    /// it is never accepted again, writes audit event 1015, and releases
-    /// the lock. If this fails the key file is written all the same, and
+    /// it is never accepted again, writes audit event 1015 (1017 for a
+    /// sealed secret), and releases the lock. If this fails the key file is written all the same, and
     /// the envelope is not recorded.
     pub fn commit(self) -> Result<(), AdminError> {
         #[cfg(feature = "delivery")]
@@ -288,6 +329,26 @@ pub fn wrap_from_envelope(service: &str, envelope: &[u8]) -> Result<(Vec<u8>, Pe
     #[cfg(not(feature = "delivery"))]
     {
         let _ = (service, envelope);
+        Err(unsupported())
+    }
+}
+
+/// Wraps the secret inside `sealed` for `service` under `secret_name`:
+/// steps 0 to 9 of docs/specs/secret-delivery-v1.md §7.1, which are
+/// [`wrap_from_envelope`]'s with the secret's name checked after the
+/// service's. The payload is the one `hkdfguard_wrap_secret` makes.
+pub fn wrap_from_sealed_secret(service: &str, secret_name: &str, sealed: &[u8]) -> Result<(Vec<u8>, PendingDelivery), AdminError> {
+    let service = normalized_service(service)?;
+    if !crate::crypto::is_valid_secret_name(secret_name) {
+        return Err(refusal(status::INVALID_ARGUMENT, "invalid secret name"));
+    }
+    #[cfg(feature = "delivery")]
+    {
+        host::wrap_from_sealed_secret(&service, secret_name, sealed).map(|(wrapped, inner)| (wrapped, PendingDelivery { inner }))
+    }
+    #[cfg(not(feature = "delivery"))]
+    {
+        let _ = (service, sealed);
         Err(unsupported())
     }
 }
@@ -354,107 +415,140 @@ pub fn seal_dek(request: &SealRequest<'_>) -> Result<SealedDek, AdminError> {
 /// package's `ProtectedDek` requires the lock and never reads a policy.
 #[cfg(feature = "delivery")]
 pub(crate) fn seal_dek_with(request: &SealRequest<'_>, lock: wiped_stack::StackLock) -> Result<SealedDek, AdminError> {
-    {
-        use zeroize::Zeroizing;
+    let to = SealTo {
+        service: request.service,
+        encapsulation_key: request.encapsulation_key,
+        encapsulation_key_fingerprint: request.encapsulation_key_fingerprint,
+        lifetime_seconds: request.lifetime_seconds,
+        signer: &request.signer,
+    };
+    seal_content_with(&to, seal::Content::Dek(request.dek), unix_now()?, lock)
+}
 
-        let service = normalized_service(request.service)?;
-        let ek: &[u8; ENCAPSULATION_KEY_LEN] = request.encapsulation_key.try_into().map_err(|_| {
-            refusal(
-                status::INVALID_ARGUMENT,
-                format!(
-                    "the encapsulation key is {} bytes; an ML-KEM-1024 encapsulation key is {ENCAPSULATION_KEY_LEN}",
-                    request.encapsulation_key.len()
-                ),
-            )
-        })?;
-        if !seal::encapsulation_key_is_valid(ek) {
-            return Err(refusal(status::INVALID_ARGUMENT, "the encapsulation key is not a valid ML-KEM-1024 key"));
-        }
-        let actual = seal::fingerprint(ek);
-        if actual != *request.encapsulation_key_fingerprint {
-            return Err(refusal(
-                status::INVALID_ARGUMENT,
-                format!(
-                    "the encapsulation key's fingerprint is {}, not the {} given: this is not the delivery key that was \
-                     pinned for the host; nothing was sealed",
-                    hex(&actual),
-                    hex(request.encapsulation_key_fingerprint)
-                ),
-            ));
-        }
-        if !(MIN_LIFETIME_SECONDS..=MAX_LIFETIME_SECONDS).contains(&request.lifetime_seconds) {
-            return Err(refusal(
-                status::INVALID_ARGUMENT,
-                format!(
-                    "an envelope's lifetime is {MIN_LIFETIME_SECONDS} seconds to 24 hours, not {} seconds",
-                    request.lifetime_seconds
-                ),
-            ));
-        }
-        let signer_pubkey: Box<[u8; SIGNER_PUBLIC_KEY_LEN]> = match request.signer {
-            SealSigner::Key(seed) => wiped_stack::run_with(lock, || Box::new(seal::signer_public_from_seed(seed)))?,
-            SealSigner::External(file) => Box::new(*seal::signer_public_key(file).map_err(|why| {
-                refusal(status::INVALID_ARGUMENT, format!("the signer's public key can't be used: {why}"))
-            })?),
-        };
+/// Where a delivery goes, for how long, and who signs it.
+#[cfg(feature = "delivery")]
+pub(crate) struct SealTo<'a> {
+    pub service: &'a str,
+    pub encapsulation_key: &'a [u8],
+    pub encapsulation_key_fingerprint: &'a [u8; FINGERPRINT_LEN],
+    pub lifetime_seconds: u64,
+    pub signer: &'a SealSigner<'a>,
+}
 
-        let rng_failed = |_| refusal(status::CRYPTO_ERROR, "the OS random number generator failed");
-        let mut m = Zeroizing::new([0u8; 32]); // as secret as the shared secret it decides
-        getrandom::fill(&mut m[..]).map_err(rng_failed)?;
-        let mut envelope_id = [0u8; ENVELOPE_ID_LEN];
-        getrandom::fill(&mut envelope_id).map_err(rng_failed)?;
-        let mut nonce = [0u8; format::NONCE_LEN];
-        getrandom::fill(&mut nonce).map_err(rng_failed)?;
-        let created_at = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .map_err(|_| refusal(status::INTERNAL_ERROR, "this machine's clock is set before 1970"))?;
-        let expires_at = created_at + request.lifetime_seconds;
+/// Unix seconds, for `created_at`.
+#[cfg(feature = "delivery")]
+pub(crate) fn unix_now() -> Result<u64, AdminError> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .map_err(|_| refusal(status::INTERNAL_ERROR, "this machine's clock is set before 1970"))
+}
 
-        // On a stack of its own, wiped when the call returns: the shared
-        // secret and K pass through the crates' frames (see `wiped_stack`).
-        let unsigned = wiped_stack::run_with(lock, || {
-            seal::seal_unsigned(&seal::SealInputs {
-            service: &service,
-            ek,
-            signer_pubkey: &signer_pubkey,
-            envelope_id: &envelope_id,
-            created_at,
-            expires_at,
-            encapsulation_randomness: &m,
-            nonce: &nonce,
-            dek: request.dek,
-        })
-        })?
+/// Seals a DEK or a secret's block for one service on one host.
+#[cfg(feature = "delivery")]
+pub(crate) fn seal_content_with(
+    request: &SealTo<'_>,
+    content: seal::Content<'_>,
+    created_at: u64,
+    lock: wiped_stack::StackLock,
+) -> Result<SealedDek, AdminError> {
+    use zeroize::Zeroizing;
+
+    let service = normalized_service(request.service)?;
+    let ek: &[u8; ENCAPSULATION_KEY_LEN] = request.encapsulation_key.try_into().map_err(|_| {
+        refusal(
+            status::INVALID_ARGUMENT,
+            format!(
+                "the encapsulation key is {} bytes; an ML-KEM-1024 encapsulation key is {ENCAPSULATION_KEY_LEN}",
+                request.encapsulation_key.len()
+            ),
+        )
+    })?;
+    if !seal::encapsulation_key_is_valid(ek) {
+        return Err(refusal(status::INVALID_ARGUMENT, "the encapsulation key is not a valid ML-KEM-1024 key"));
+    }
+    let actual = seal::fingerprint(ek);
+    if actual != *request.encapsulation_key_fingerprint {
+        return Err(refusal(
+            status::INVALID_ARGUMENT,
+            format!(
+                "the encapsulation key's fingerprint is {}, not the {} given: this is not the delivery key that was \
+                 pinned for the host; nothing was sealed",
+                hex(&actual),
+                hex(request.encapsulation_key_fingerprint)
+            ),
+        ));
+    }
+    if !(MIN_LIFETIME_SECONDS..=MAX_LIFETIME_SECONDS).contains(&request.lifetime_seconds) {
+        return Err(refusal(
+            status::INVALID_ARGUMENT,
+            format!(
+                "an envelope's lifetime is {MIN_LIFETIME_SECONDS} seconds to 24 hours, not {} seconds",
+                request.lifetime_seconds
+            ),
+        ));
+    }
+    let signer_pubkey: Box<[u8; SIGNER_PUBLIC_KEY_LEN]> = match *request.signer {
+        SealSigner::Key(seed) => wiped_stack::run_with(lock, || Box::new(seal::signer_public_from_seed(seed)))?,
+        SealSigner::External(file) => Box::new(*seal::signer_public_key(file).map_err(|why| {
+            refusal(status::INVALID_ARGUMENT, format!("the signer's public key can't be used: {why}"))
+        })?),
+    };
+
+    let rng_failed = |_| refusal(status::CRYPTO_ERROR, "the OS random number generator failed");
+    let mut m = Zeroizing::new([0u8; 32]); // as secret as the shared secret it decides
+    getrandom::fill(&mut m[..]).map_err(rng_failed)?;
+    let mut envelope_id = [0u8; ENVELOPE_ID_LEN];
+    getrandom::fill(&mut envelope_id).map_err(rng_failed)?;
+    let mut nonce = [0u8; format::NONCE_LEN];
+    getrandom::fill(&mut nonce).map_err(rng_failed)?;
+    let expires_at = created_at + request.lifetime_seconds;
+
+    // On a stack of its own, wiped when the call returns: the shared
+    // secret and K pass through the crates' frames (see `wiped_stack`).
+    let fields = seal::SealFields {
+        service: &service,
+        ek,
+        signer_pubkey: &signer_pubkey,
+        envelope_id: &envelope_id,
+        created_at,
+        expires_at,
+        encapsulation_randomness: &m,
+        nonce: &nonce,
+    };
+    let unsigned = wiped_stack::run_with(lock, || seal::seal_content(&fields, content))?
         .map_err(|why| refusal(status::CRYPTO_ERROR, why))?;
-        let message = format::message(&unsigned);
-        match request.signer {
-            SealSigner::Key(seed) => {
-                let mut rnd = Zeroizing::new([0u8; 32]);
-                getrandom::fill(&mut rnd[..]).map_err(rng_failed)?;
-                let signature = wiped_stack::run_with(lock, || Box::new(seal::sign(seed, &message, &rnd)))?;
-                let mut envelope = unsigned;
-                envelope.extend_from_slice(&signature[..]);
-                Ok(SealedDek { envelope, signing_input: None, envelope_id, created_at, expires_at })
-            }
-            SealSigner::External(_) => {
-                let mu = seal::mu(&signer_pubkey, &message);
-                Ok(SealedDek { envelope: unsigned, signing_input: Some((message, mu)), envelope_id, created_at, expires_at })
-            }
+    let message = format::message(&unsigned);
+    match *request.signer {
+        SealSigner::Key(seed) => {
+            let mut rnd = Zeroizing::new([0u8; 32]);
+            getrandom::fill(&mut rnd[..]).map_err(rng_failed)?;
+            let signature = wiped_stack::run_with(lock, || Box::new(seal::sign(seed, &message, &rnd)))?;
+            let mut envelope = unsigned;
+            envelope.extend_from_slice(&signature[..]);
+            Ok(SealedDek { envelope, signing_input: None, envelope_id, created_at, expires_at })
+        }
+        SealSigner::External(_) => {
+            let mu = seal::mu(&signer_pubkey, &message);
+            Ok(SealedDek { envelope: unsigned, signing_input: Some((message, mu)), envelope_id, created_at, expires_at })
         }
     }
 }
 
-/// `attach-signature`: completes an unsigned envelope with an external
-/// signer's signature (§8.7). The signature is verified against the
+/// `attach-signature`: completes an unsigned envelope or sealed secret,
+/// told apart by its magic, with an external signer's signature (§8.7). The signature is verified against the
 /// envelope's own `signer_pubkey`, over `M` with an empty context, before
 /// anything is returned: one made over the wrong input, with a non-empty
 /// context, or by another key is caught here and not on the host.
 pub fn attach_signature(unsigned_envelope: &[u8], signature: &[u8]) -> Result<Vec<u8>, AdminError> {
     #[cfg(feature = "delivery")]
     {
-        let envelope = format::parse_unsigned(unsigned_envelope)
-            .map_err(|why| refusal(status::ENVELOPE_MALFORMED, format!("this is not an unsigned delivery envelope: {why}")))?;
+        let kind = format::Kind::of(unsigned_envelope);
+        let (parsed, what, sealer) = match kind {
+            format::Kind::Dek => (format::parse_unsigned(unsigned_envelope), "delivery envelope", "seal-dek"),
+            format::Kind::Secret => (sealed_secret::parse_unsigned(unsigned_envelope), "sealed secret", "seal-secret"),
+        };
+        let envelope = parsed.map_err(|why| refusal(status::ENVELOPE_MALFORMED, format!("this is not an unsigned {what}: {why}")))?;
         let signature: &[u8; SIGNATURE_LEN] = signature.try_into().map_err(|_| {
             refusal(
                 status::INVALID_ARGUMENT,
@@ -465,9 +559,10 @@ pub fn attach_signature(unsigned_envelope: &[u8], signature: &[u8]) -> Result<Ve
             return Err(refusal(
                 status::ENVELOPE_SIGNATURE_INVALID,
                 format!(
-                    "the signature does not verify under the envelope's signer key ({}); nothing was written. The usual \
+                    "the signature does not verify under the {}'s signer key ({}); nothing was written. The usual \
                      causes: the signer used a non-empty context string, signed something other than the message or mu \
-                     that seal-dek wrote, or is not the key given to seal-dek as --signer-public-key",
+                     that {sealer} wrote, or is not the key given to {sealer} as --signer-public-key",
+                    kind.noun(),
                     hex(&seal::fingerprint(envelope.signer_pubkey()))
                 ),
             ));

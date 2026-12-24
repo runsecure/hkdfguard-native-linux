@@ -89,6 +89,7 @@ jobs:
           - decrypt_wrapped
           - wrapped_threads
           - envelope
+          - sealed_secret
           - delivery_key_file
           - delivery_state_file
     steps:

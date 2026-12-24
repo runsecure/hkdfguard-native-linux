@@ -22,6 +22,8 @@
 "--public-key-out"
 "--purpose"
 "--raw"
+"--secret-envelope-file"
+"--secret-envelope-stdin"
 "--secret-file"
 "--secret-name"
 "--secret-stdin"

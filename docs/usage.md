@@ -9,6 +9,7 @@ and the host is configured ([configuration.md](configuration.md)).
 - [The deployment workflow](#the-deployment-workflow)
 - [The CLI: `hkdfguard`](#the-cli-hkdfguard)
 - [Delivering a DEK in an envelope](#delivering-a-dek-in-an-envelope)
+- [Delivering a sealed secret](#delivering-a-sealed-secret)
 - [The C API](#the-c-api)
 - [Building and linking](#building-and-linking)
 - [The application's account](#the-applications-account)
@@ -413,13 +414,16 @@ replaces an existing file. It prints the signer's fingerprint.
 Give exactly one of `--sign-key` and `--unsigned`. Every output file is
 created with mode `0600` and never replaces an existing file.
 
-The host has its own limit on an envelope's lifetime
-(`max_envelope_lifetime_seconds`, one hour by default), which may be lower
-than what `seal-dek` accepts and which the sender cannot see. An envelope
-sealed with a longer `--expires-in` is refused on the host
-(`ENVELOPE_EXPIRED`), so keep the pipeline's value at or below the host's.
+The host has a limit of its own, `max_envelope_lifetime_seconds` (one hour
+by default), counted from when the envelope was sealed. The sender cannot
+see it. Whichever limit passes first ends the envelope
+(`ENVELOPE_EXPIRED`): one sealed with `--expires-in 24h` is accepted by a
+default host for its first hour and refused after that. Keep the
+pipeline's value below the host's, so that the expiry the pipeline states
+is the one that applies.
 
-**`attach-signature`** completes an unsigned envelope with a signature made
+**`attach-signature`** completes an unsigned envelope, or an unsigned
+[sealed secret](#delivering-a-sealed-secret), with a signature made
 elsewhere. `--signature` is the 4627 raw bytes of an ML-DSA-87 signature.
 The command verifies it against the signer's public key in the envelope
 before it writes anything, so a signature made over the wrong input is
@@ -592,6 +596,109 @@ wrote, or is not the key given to `seal-dek` as `--signer-public-key`.
   without a volume for it loses its delivery keys and replay state on
   restart, and the pipeline must then pin a new key.
 
+## Delivering a sealed secret
+
+A secret of 1 to 256 bytes, such as a certificate's password, can travel
+sealed as a DEK does: encrypted to the host's delivery key, signed by the
+pinned signer, and accepted once, for a limited time. It uses the same
+delivery key, `[delivery.pinned_signers]` list and time limits, so a host
+set up for envelopes needs nothing more. Each secret is sealed on its own
+and delivered on its own.
+
+| | Command | Where |
+|---|---|---|
+| Seal | `hkdfguard-pipeline seal-secret` | the pipeline; no agent, policy, provider or KEK |
+| Sign elsewhere (optional) | `hkdfguard attach-signature` | the pipeline |
+| Open and wrap | `hkdfguard protect --secret-envelope-file` or `--secret-envelope-stdin` | the host, as root or a deployer in the delivery directory's group |
+
+```
+hkdfguard-pipeline seal-secret --service-name <name> --secret-name <name> \
+                   --hosts <hosts.toml> --expires-in <duration> --out <dir> \
+                   (--value-stdin | --value-file <path>) \
+                   (--sign-key <path> | --unsigned --signer-public-key <path>)
+
+hkdfguard protect --service-name|-sn <name> --secret-name|-sid <name> \
+                  (--secret-envelope-stdin | --secret-envelope-file <path>) \
+                  (--key-file-path|-kf <path> [--group|-g <name>] [--force|-f] | --stdout) \
+                  [--fingerprint|-fp <64 hex chars>]
+```
+
+**`seal-secret`** seals one secret to every host in `--hosts` and writes
+`<out>/hosts/<host>/<secret name>.sealed` for each, mode `0600`.
+
+- `--hosts` is the file `hkdfguard-pipeline start` takes: each host's name,
+  encapsulation key and pinned fingerprint. A key that doesn't match its
+  fingerprint stops the command.
+- `--out` may exist: run the command once per secret, with the same `--out`
+  as the DEK's `export`, which must run first because it needs a new
+  folder. No file is ever replaced. If one host's file can't be written,
+  the files this run wrote are removed.
+- The secret comes from standard input, never a terminal, or from a file
+  only you can read. It is held in locked memory; the command refuses to
+  run where that isn't possible.
+- **Every byte is kept, a trailing newline included.** The command warns
+  when there is one. Use `printf '%s'`, not `echo`. (`protect
+  --secret-stdin` differs: it strips one.)
+- `--expires-in` is 60 seconds to 24 hours; see `seal-dek` above for how it
+  combines with the host's own limit.
+- With `--unsigned`, `.sealed.message` and `.sealed.mu` are written beside
+  each file for an external signer, as `seal-dek --unsigned` does; then run
+  `attach-signature` on each.
+
+**`protect --secret-envelope-*`** makes the checks `wrap` makes for an
+envelope, and that the secret was sealed under the `--secret-name` given.
+The file is raw bytes, so `--base64` is refused with it. What it writes is
+what `protect` writes for a plaintext secret, and every other option means
+what it does there.
+
+### From the pipeline to the application
+
+```sh
+# --- the pipeline ---
+printf '%s' "$CERT_PASSWORD" | hkdfguard-pipeline seal-secret \
+    --service-name com.company.orders --secret-name ssl.certificate \
+    --hosts hosts.toml --expires-in 15m --out release \
+    --value-stdin --sign-key signer.key
+# Carry release/hosts/web-01/ to web-01, and so on.
+
+# --- each host ---
+set -e
+hkdfguard protect -sn com.company.orders -sid ssl.certificate \
+    --secret-envelope-file ssl.certificate.sealed \
+    -kf /var/lib/hkdfguard/keys/orders/cert.pass -g orders --force
+# Only when every install above has succeeded: restart the application.
+```
+
+```c
+/* --- the application: the calls it makes for any protected secret --- */
+uint8_t wrapped[HKDFGUARD_SECRET_WRAPPED_MAX_LEN], secret[HKDFGUARD_SECRET_MAX_LEN];
+int wrapped_len = sizeof wrapped, len = sizeof secret;
+int rc = hkdfguard_open_secret_file("/var/lib/hkdfguard/keys/orders/cert.pass", wrapped, &wrapped_len);
+if (rc == HKDFGUARD_OK)
+    rc = hkdfguard_unwrap_secret("com.company.orders", "ssl.certificate", wrapped, wrapped_len, secret, &len);
+/* use secret[0..len], then wipe it */
+```
+
+### Limits of sealed secrets
+
+- **The host cannot tell that something is missing.** Each file stands
+  alone, so nothing notices a secret that never arrived. Check the exit
+  status of every install before switching the application over.
+- **Install the versions of one secret in the order they were sealed.** An
+  older one after a newer one is refused (`ENVELOPE_REPLAYED`). Different
+  secrets, and the DEK, don't affect each other.
+- **Upgrade the hosts, then the policy, then the pipeline.** An older
+  `hkdfguard` doesn't know the flags, and an older library refuses a policy
+  that has `require_signed_secrets`.
+- **The secret's name is not hidden.** Whoever carries the file can read
+  the service's and the secret's names, but not the secret or its length.
+- **The signer is trusted for both.** A stolen signing key can deliver
+  secrets as well as DEKs to every host that pins it.
+- **`require_signed_secrets` does not bind applications.** It governs
+  `protect`; `hkdfguard_wrap_secret` keeps working for every service.
+- For anything over 256 bytes, such as a private key, encrypt it under the
+  DEK with `hkdfguard-pipeline encrypt` and deliver the DEK sealed.
+
 ## The C API
 
 ```c
@@ -697,10 +804,11 @@ header defines them so that the names and numbers are the same everywhere.
 | -132 | `HKDFGUARD_ERR_ENVELOPE_WRONG_DELIVERY_KEY` | The envelope was sealed to a key that is not this service's current or previous delivery key |
 | -133 | `HKDFGUARD_ERR_ENVELOPE_SIGNER_UNTRUSTED` | The envelope's signer is not pinned for this service in the policy |
 | -134 | `HKDFGUARD_ERR_ENVELOPE_SIGNATURE_INVALID` | The envelope's signature does not verify |
-| -135 | `HKDFGUARD_ERR_ENVELOPE_EXPIRED` | The envelope has expired, is not yet valid, or lives longer than the policy allows |
+| -135 | `HKDFGUARD_ERR_ENVELOPE_EXPIRED` | The delivery is past the sender's expiry, not yet valid, or older than the policy allows |
 | -136 | `HKDFGUARD_ERR_ENVELOPE_REPLAYED` | The envelope was accepted before, or is older than one that was |
-| -137 | `HKDFGUARD_ERR_ENVELOPE_AUTH_FAILED` | The envelope's DEK failed AES-GCM authentication after decapsulation |
-| -138 | `HKDFGUARD_ERR_SIGNED_DELIVERY_REQUIRED` | The CLI's `wrap` refused a plaintext DEK because the policy's `require_signed_delivery` covers the service. `hkdfguard_wrap_dek` never returns this: the setting does not bind the C API |
+| -137 | `HKDFGUARD_ERR_ENVELOPE_AUTH_FAILED` | The DEK or secret delivered failed AES-GCM authentication after decapsulation |
+| -138 | `HKDFGUARD_ERR_SIGNED_DELIVERY_REQUIRED` | The CLI refused a plaintext DEK (`wrap`) or secret (`protect`) because the policy's `require_signed_delivery` or `require_signed_secrets` covers the service. No C function returns this: the settings do not bind the C API |
+| -139 | `HKDFGUARD_ERR_ENVELOPE_WRONG_SECRET` | The sealed secret was sealed under another secret name |
 
 The numbers are the same in the Windows and macOS builds of this library,
 which share one status table. `hkdfguard.h` also defines the codes only

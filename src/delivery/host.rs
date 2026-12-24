@@ -1,11 +1,13 @@
 //! The host side of envelope delivery (docs/specs/dek-delivery-v1.md §5,
 //! §7): the delivery directory and its files, the delivery-key lifecycle,
 //! and `wrap` from an envelope -- the fixed order of checks that verifies
-//! everything public before any secret is touched.
+//! everything public before any secret is touched. `protect` from a sealed
+//! secret (docs/specs/secret-delivery-v1.md §7) is the same code.
 
 use super::files::{self, DeliveryKeyFile, ReplayState};
-use super::format::{self, Envelope, DEK_LEN, EK_LEN, ENVELOPE_ID_LEN, FINGERPRINT_LEN};
+use super::format::{self, Envelope, Kind, DEK_LEN, EK_LEN, ENVELOPE_ID_LEN, FINGERPRINT_LEN};
 use super::seal::{self, DELIVERY_SEED_LEN, KEY_LEN};
+use super::sealed_secret;
 use crate::admin::AdminError;
 use crate::error::{status, Error};
 use crate::key_dir::{self, Publish, Readers, WriteError};
@@ -56,8 +58,25 @@ fn previous_key_file_name(service: &str) -> String {
     format!("{service}.dk-prev")
 }
 
-fn state_file_name(service: &str) -> String {
-    format!("{service}.state")
+/// What a replay state file belongs to: a service's DEK, or one of its
+/// secrets. `@` can be in neither name, so no two share a file.
+fn state_item(service: &str, secret_name: Option<&str>) -> String {
+    match secret_name {
+        None => service.to_string(),
+        Some(name) => format!("{service}@{name}"),
+    }
+}
+
+/// The replay state file of a [`state_item`].
+fn state_file_name(item: &str) -> String {
+    format!("{item}.state")
+}
+
+/// Whether `file_name` is a replay state file of `service`: its DEK's, or
+/// one of its secrets'.
+fn is_state_file_of(service: &str, file_name: &str) -> bool {
+    let Some(item) = file_name.strip_prefix(service).and_then(|rest| rest.strip_suffix(".state")) else { return false };
+    item.is_empty() || item.strip_prefix('@').is_some_and(crypto::is_valid_secret_name)
 }
 
 /// The lock deliveries to `service` take, beside its replay state.
@@ -147,12 +166,12 @@ fn checked_state_dir(dir: &Path, trust: &dyn PrincipalTrust) -> Result<PathBuf, 
     Ok(path)
 }
 
-/// Reads `service`'s replay state. `Ok(None)` only when there is no file:
+/// Reads the replay state of `item` ([`state_item`]). `Ok(None)` only when there is no file:
 /// nothing has been accepted. Held to the key-file rule, as its directory.
-fn read_state(state_dir: &Path, service: &str, trust: &dyn PrincipalTrust) -> Result<Option<ReplayState>, AdminError> {
+fn read_state(state_dir: &Path, item: &str, trust: &dyn PrincipalTrust) -> Result<Option<ReplayState>, AdminError> {
     use std::io::Read;
 
-    let path = state_dir.join(state_file_name(service));
+    let path = state_dir.join(state_file_name(item));
     let untrusted = |why: String| refusal(status::FILE_UNTRUSTED, format!("replay state file {} can't be trusted: {why}", path.display()));
     let file = match std::fs::OpenOptions::new()
         .read(true)
@@ -249,15 +268,15 @@ fn service_lock(state_dir: &Path, service: &str, trust: &dyn PrincipalTrust) -> 
     )?)
 }
 
-/// Replaces `service`'s replay state: a temporary file, `fsync`, `rename`,
+/// Replaces the replay state of `item`: a temporary file, `fsync`, `rename`,
 /// `fsync` of the directory. Mode `0640`; when root writes it, the group
 /// is the state directory's, whatever root's own would have given it.
-fn write_state(state_dir: &Path, service: &str, state: &ReplayState) -> std::io::Result<()> {
+fn write_state(state_dir: &Path, item: &str, state: &ReplayState) -> std::io::Result<()> {
     use std::io::Write;
 
     let mut nonce = [0u8; 8];
     getrandom::fill(&mut nonce).map_err(|_| std::io::Error::other("the OS random number generator failed"))?;
-    let name = state_file_name(service);
+    let name = state_file_name(item);
     let temp = state_dir.join(format!(".{name}.{:016x}", u64::from_ne_bytes(nonce)));
     let target = state_dir.join(name);
     let written = (|| -> std::io::Result<()> {
@@ -302,6 +321,9 @@ struct Secrets {
     key: [u8; KEY_LEN],
     /// The DEK, until it has been sealed under the KEK.
     dek: [u8; DEK_LEN],
+    /// A secret's padded block, in place of the DEK. Sealed under the KEK
+    /// where it lies.
+    block: [u8; crypto::SECRET_BLOCK_LEN],
 }
 
 impl Secrets {
@@ -311,6 +333,7 @@ impl Secrets {
         self.shared_secret.zeroize();
         self.key.zeroize();
         self.dek.zeroize();
+        self.block.zeroize();
     }
 }
 
@@ -627,8 +650,8 @@ pub(crate) fn retire_delivery_key(service: &str, fingerprint: &[u8; FINGERPRINT_
     }
 }
 
-/// Removes `service`'s delivery files -- both key files and its replay
-/// state -- after its KEK has been retired: the seeds sealed under that
+/// Removes `service`'s delivery files -- both key files, and the replay
+/// state of its DEK and of each of its secrets -- after its KEK has been retired: the seeds sealed under that
 /// KEK can never be opened again. Best effort: returns one sentence per
 /// file that could not be removed, and nothing here undoes the retirement.
 pub(crate) fn remove_service_files(service: &str) -> Vec<String> {
@@ -672,10 +695,16 @@ pub(crate) fn remove_service_files(service: &str) -> Vec<String> {
     // keep its lock on the unlinked file while the next made a new one and
     // locked that -- two holders (security review N8).
     let state_dir = dir.join(STATE_DIR_NAME);
-    let state = state_dir.join(state_file_name(service));
-    if std::fs::symlink_metadata(&state).is_err() {
+    let states = || -> Vec<String> {
+        let Ok(entries) = std::fs::read_dir(&state_dir) else { return Vec::new() };
+        let names = entries.flatten().filter_map(|entry| entry.file_name().into_string().ok());
+        names.filter(|name| is_state_file_of(service, name)).collect()
+    };
+    let found = states();
+    if found.is_empty() {
         return problems; // nothing recorded (or nothing to look at)
     }
+    let left = found.iter().map(|name| state_dir.join(name).display().to_string()).collect::<Vec<_>>().join(", ");
     let lock_path = state_dir.join(service_lock_file_name(service));
     let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC;
     let _lock = match std::fs::OpenOptions::new().read(true).custom_flags(flags).open(&lock_path) {
@@ -685,23 +714,26 @@ pub(crate) fn remove_service_files(service: &str) -> Vec<String> {
                 problems.push(format!(
                     "{} was left: a delivery to the service holds its delivery lock ({}). Delete it by hand once that \
                      delivery has finished",
-                    state.display(),
+                    left,
                     lock_path.display()
                 ));
                 return problems;
             }
             Err(e) => {
-                problems.push(format!("{} was left: its delivery lock {} could not be taken ({e}). Delete it by hand", state.display(), lock_path.display()));
+                problems.push(format!("{} was left: its delivery lock {} could not be taken ({e}). Delete it by hand", left, lock_path.display()));
                 return problems;
             }
         },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None, // never delivered to under a lock: nobody to wait for
         Err(e) => {
-            problems.push(format!("{} was left: its delivery lock {} could not be opened ({e}). Delete it by hand", state.display(), lock_path.display()));
+            problems.push(format!("{} was left: its delivery lock {} could not be opened ({e}). Delete it by hand", left, lock_path.display()));
             return problems;
         }
     };
-    remove(&state_dir, state_file_name(service), &mut problems);
+    // Listed again: a delivery may have added one before the lock was ours.
+    for name in states() {
+        remove(&state_dir, name, &mut problems);
+    }
     problems
 }
 
@@ -714,7 +746,20 @@ pub(crate) fn check_service(envelope: &Envelope<'_>, service: &str) -> Result<()
     if envelope.service() != service {
         return Err(refusal(
             status::ENVELOPE_WRONG_SERVICE,
-            format!("the envelope was sealed for service \"{}\", not \"{service}\"", envelope.service()),
+            format!("the {} was sealed for service \"{}\", not \"{service}\"", envelope.kind().noun(), envelope.service()),
+        ));
+    }
+    Ok(())
+}
+
+/// Step 2 for a sealed secret, after [`check_service`]: it was sealed under
+/// the name asked for. The name is public, but not checked by signature yet.
+pub(crate) fn check_secret_name(sealed: &Envelope<'_>, secret_name: &str) -> Result<(), AdminError> {
+    let sealed_under = sealed.secret_name().unwrap_or_default();
+    if sealed_under != secret_name {
+        return Err(refusal(
+            status::ENVELOPE_WRONG_SECRET,
+            format!("the sealed secret was sealed under the name \"{sealed_under}\", not \"{secret_name}\""),
         ));
     }
     Ok(())
@@ -728,7 +773,7 @@ pub(crate) struct Acceptance<'a> {
     pub pinned_signers: &'a [[u8; FINGERPRINT_LEN]],
     /// Unix seconds.
     pub now: u64,
-    /// T.
+    /// T: the age from which a delivery is refused.
     pub max_lifetime_seconds: u64,
     /// S.
     pub clock_skew_seconds: u64,
@@ -737,12 +782,13 @@ pub(crate) struct Acceptance<'a> {
 /// Steps 3 (the ID half), 4, 5 and 6, in that order: the delivery key, the
 /// signer, the signature, the time. Pure, and needs nothing secret.
 pub(crate) fn check_public(envelope: &Envelope<'_>, a: &Acceptance<'_>) -> Result<(), AdminError> {
+    let noun = envelope.kind().noun();
     // 3. Sealed to one of this service's delivery keys.
     if !a.delivery_key_ids.contains(envelope.delivery_key_id()) {
         return Err(refusal(
             status::ENVELOPE_WRONG_DELIVERY_KEY,
             format!(
-                "the envelope was sealed to delivery key {}, which is not this service's current or previous delivery \
+                "the {noun} was sealed to delivery key {}, which is not this service's current or previous delivery \
                  key ({})",
                 hex(envelope.delivery_key_id()),
                 a.delivery_key_ids.iter().map(|id| hex(id)).collect::<Vec<_>>().join(", ")
@@ -756,53 +802,56 @@ pub(crate) fn check_public(envelope: &Envelope<'_>, a: &Acceptance<'_>) -> Resul
             status::ENVELOPE_SIGNER_UNTRUSTED,
             if a.pinned_signers.is_empty() {
                 format!(
-                    "the policy pins no signer for this service in [delivery.pinned_signers], so no envelope is accepted \
+                    "the policy pins no signer for this service in [delivery.pinned_signers], so no {noun} is accepted \
                      for it (this one was signed by {})",
                     hex(&signer)
                 )
             } else {
-                format!("the envelope's signer, {}, is not pinned for this service in [delivery.pinned_signers]", hex(&signer))
+                format!("the {noun}'s signer, {}, is not pinned for this service in [delivery.pinned_signers]", hex(&signer))
             },
         ));
     }
     // 5. The signature, over M, computed here from the envelope's bytes.
-    let signature = envelope.signature().ok_or_else(|| refusal(status::ENVELOPE_SIGNATURE_INVALID, "the envelope is not signed"))?;
+    let signature = envelope.signature().ok_or_else(|| refusal(status::ENVELOPE_SIGNATURE_INVALID, format!("the {noun} is not signed")))?;
     if !seal::verify(envelope.signer_pubkey(), &format::message(envelope.unsigned()), signature) {
         return Err(refusal(
             status::ENVELOPE_SIGNATURE_INVALID,
-            format!("the envelope's signature does not verify under its signer's key ({})", hex(&signer)),
+            format!("the {noun}'s signature does not verify under its signer's key ({})", hex(&signer)),
         ));
     }
-    // 6. Time. The parser has already bounded both times and their order.
-    let (created_at, expires_at) = (envelope.created_at(), envelope.expires_at());
-    if created_at > a.now.saturating_add(a.clock_skew_seconds) {
-        return Err(refusal(
-            status::ENVELOPE_EXPIRED,
-            format!(
-                "the envelope is not yet valid: it was created at {created_at}, more than {} seconds after this host's \
-                 clock ({})",
-                a.clock_skew_seconds, a.now
-            ),
-        ));
-    }
-    if a.now >= expires_at {
-        return Err(refusal(
-            status::ENVELOPE_EXPIRED,
-            format!("the envelope has expired: it expired at {expires_at}, and this host's clock is {}", a.now),
-        ));
-    }
-    if expires_at - created_at > a.max_lifetime_seconds {
-        return Err(refusal(
-            status::ENVELOPE_EXPIRED,
-            format!(
-                "the envelope's lifetime is {} seconds, longer than the {} the policy allows \
-                 (delivery.max_envelope_lifetime_seconds); seal it with a shorter --expires-in",
-                expires_at - created_at,
-                a.max_lifetime_seconds
-            ),
-        ));
-    }
-    Ok(())
+    // 6. Time.
+    check_time(noun, envelope.created_at(), envelope.expires_at(), a)
+}
+
+/// The time rule (docs/specs/secret-delivery-v1.md §6.1), the one both
+/// kinds of delivery are held to: not from the future, not past the
+/// sender's limit, and not of the age the host stops at. A lifetime longer
+/// than that is no reason to refuse by itself.
+///
+/// The parser has bounded both times and their order; the additions
+/// saturate all the same.
+fn check_time(noun: &str, created_at: u64, expires_at: u64, a: &Acceptance<'_>) -> Result<(), AdminError> {
+    let (now, skew, max_age) = (a.now, a.clock_skew_seconds, a.max_lifetime_seconds);
+    let problem = if created_at > now.saturating_add(skew) {
+        format!(
+            "the {noun} is not yet valid: it was created at {created_at}, more than {skew} seconds \
+             (delivery.clock_skew_seconds) after this host's clock ({now})"
+        )
+    } else if now >= expires_at {
+        format!(
+            "the {noun} has expired: it expired at {expires_at}, as its sender's --expires-in set, and this host's clock \
+             is {now}"
+        )
+    } else if now >= created_at.saturating_add(max_age) {
+        format!(
+            "the {noun} is too old: it was created {} seconds ago, and this host accepts none of {max_age} seconds or more \
+             (delivery.max_envelope_lifetime_seconds), whatever its own expiry; seal a new one",
+            now.saturating_sub(created_at)
+        )
+    } else {
+        return Ok(());
+    };
+    Err(refusal(status::ENVELOPE_EXPIRED, problem))
 }
 
 /// Step 7: not accepted before, and not created before the floor that the
@@ -823,14 +872,20 @@ pub(crate) fn check_replay(
     now: u64,
     clock_skew_seconds: u64,
 ) -> Result<ReplayState, AdminError> {
+    let (noun, content) = (envelope.kind().noun(), envelope.kind().content());
+    // Whose state it is: a secret's is its own.
+    let whose = match envelope.secret_name() {
+        None => "this service".to_string(),
+        Some(name) => format!("this service's secret \"{name}\""),
+    };
     if let Some(state) = state {
         if state.floor > now.saturating_add(clock_skew_seconds) {
             return Err(refusal(
                 status::FILE_MALFORMED,
                 format!(
-                    "this service's replay state says no envelope created before {} may be accepted, and this host's clock \
+                    "{whose}'s replay state says no {noun} created before {} may be accepted, and this host's clock \
                      is {now}: the state was not written by a delivery on this host, or the clock has been set back. \
-                     Nothing was accepted. Check the clock; if it is right, have root delete the state file -- envelopes \
+                     Nothing was accepted. Check the clock; if it is right, have root delete the state file -- {noun}s \
                      that have not yet expired can then be delivered again, once",
                     state.floor
                 ),
@@ -841,24 +896,23 @@ pub(crate) fn check_replay(
         Ok(next) => return Ok(next),
         Err(files::Replay::AlreadyAccepted) => "it has already been accepted".to_string(),
         Err(files::Replay::BeforeTheFloor) => format!(
-            "it was created at {}, before an envelope already accepted for this service (no envelope created before {} \
-             is accepted any more); envelopes are delivered in the order they were sealed",
+            "it was created at {}, before one already accepted for {whose} (none created before {} is accepted any more); \
+             {noun}s are delivered in the order they were sealed",
             envelope.created_at(),
             state.map(|s| s.floor).unwrap_or_default()
         ),
         Err(files::Replay::BeforeANewerOne { newest }) => format!(
-            "it was created at {}, before an envelope already accepted for this service, created at {newest}; accepting it \
-             would replace that envelope's DEK with an older one. Envelopes are delivered in the order they were sealed. \
-             If the newer envelope was sealed by a clock running ahead, envelopes are accepted again once this host's \
-             clock reaches {newest}",
+            "it was created at {}, before one already accepted for {whose}, created at {newest}; accepting it would replace \
+             that {content} with an older one. They are delivered in the order they were sealed. If the newer {noun} was \
+             sealed by a clock running ahead, {noun}s are accepted again once this host's clock reaches {newest}",
             envelope.created_at()
         ),
         Err(files::Replay::Full) => format!(
-            "{} envelopes created at or after that time are already remembered for this service, the most a host keeps",
+            "{} {noun}s created at or after that time are already remembered for {whose}, the most a host keeps",
             files::MAX_STATE_ENTRIES
         ),
     };
-    Err(refusal(status::ENVELOPE_REPLAYED, format!("envelope {} was refused as a replay: {why}", hex(envelope.envelope_id()))))
+    Err(refusal(status::ENVELOPE_REPLAYED, format!("{noun} {} was refused as a replay: {why}", hex(envelope.envelope_id()))))
 }
 
 // ---------------------------------------------------------------------
@@ -869,6 +923,7 @@ pub(crate) fn check_replay(
 #[derive(Clone, Debug)]
 struct EnvelopeRecord {
     service: String,
+    secret_name: Option<String>,
     envelope_id: [u8; ENVELOPE_ID_LEN],
     signer: [u8; FINGERPRINT_LEN],
     delivery_key_id: [u8; FINGERPRINT_LEN],
@@ -880,6 +935,7 @@ impl EnvelopeRecord {
     fn of(envelope: &Envelope<'_>) -> Self {
         EnvelopeRecord {
             service: envelope.service().to_string(),
+            secret_name: envelope.secret_name().map(str::to_string),
             envelope_id: *envelope.envelope_id(),
             signer: seal::fingerprint(envelope.signer_pubkey()),
             delivery_key_id: *envelope.delivery_key_id(),
@@ -900,12 +956,13 @@ impl EnvelopeRecord {
     }
 }
 
-/// A DEK wrapped from an envelope whose key file is not yet written. It
-/// holds the delivery directory's lock: no other delivery, on this host,
-/// can check or record an envelope until this one is committed or dropped.
+/// A DEK or secret wrapped from a delivery whose output is not yet
+/// written. It holds the service's delivery lock: no other delivery to it
+/// can be checked or recorded until this one is committed or dropped.
 ///
 /// [`PendingDelivery::commit`] records the envelope as accepted, so it can
-/// never be delivered again, and writes audit event 1015. Dropping the
+/// never be delivered again, and writes audit event 1015, or 1017 for a
+/// sealed secret. Dropping the
 /// value instead records nothing and releases the lock: the envelope may
 /// be delivered again.
 pub struct PendingDelivery {
@@ -934,19 +991,26 @@ impl PendingDelivery {
         self.record.signer
     }
 
-    /// Step 11, once the key file is written: records the envelope in the
-    /// service's replay state, writes event 1015, and releases the lock.
+    /// Step 11, once the key file is written: records the envelope in its
+    /// replay state, writes event 1015 or 1017, and releases the lock.
     pub fn commit(self) -> Result<(), AdminError> {
-        if let Err(e) = write_state(&self.state_dir, &self.service, &self.next_state) {
-            let message = format!(
-                "the envelope could not be recorded in {}: {e}",
-                self.state_dir.join(state_file_name(&self.service)).display()
-            );
+        // Step 2 has checked that the name is the one asked for.
+        let secret_name = self.record.secret_name.as_deref();
+        let item = state_item(&self.service, secret_name);
+        if let Err(e) = write_state(&self.state_dir, &item, &self.next_state) {
+            let (noun, op) = match secret_name {
+                None => (Kind::Dek.noun(), audit::Op::WrapEnvelope),
+                Some(_) => (Kind::Secret.noun(), audit::Op::ProtectEnvelope),
+            };
+            let message = format!("the {noun} could not be recorded in {}: {e}", self.state_dir.join(state_file_name(&item)).display());
             log::error!("hkdfguard: {message}");
-            audit::operation_failed(audit::Op::WrapEnvelope, &self.service, status::PROVIDER_ERROR);
+            audit::operation_failed(op, &self.service, status::PROVIDER_ERROR);
             return Err(refusal(status::PROVIDER_ERROR, message));
         }
-        audit::envelope_wrapped(&self.service, &self.record.fields(), &self.payload);
+        match secret_name {
+            None => audit::envelope_wrapped(&self.service, &self.record.fields(), &self.payload),
+            Some(name) => audit::sealed_secret_wrapped(&self.service, name, &self.record.fields(), &self.payload),
+        }
         Ok(())
     }
 }
@@ -961,13 +1025,32 @@ impl PendingDelivery {
 pub(crate) fn wrap_from_envelope(service: &str, envelope_bytes: &[u8]) -> Result<(Vec<u8>, PendingDelivery), AdminError> {
     let _policy = policy::snapshot_for_call(); // one read of the policy file serves the whole call
     let mut parsed: Option<EnvelopeRecord> = None;
-    let result = wrap_from_envelope_inner(service, envelope_bytes, &mut parsed);
+    let result = wrap_from_delivery(service, None, envelope_bytes, &mut parsed);
     if let Err(e) = &result {
         log::error!("hkdfguard: wrap from an envelope failed for service \"{service}\": {}", e.message);
         if is_envelope_reason(e.status) {
             audit::envelope_refused(service, e.status, parsed.as_ref().map(EnvelopeRecord::fields).as_ref());
         } else {
             audit::operation_failed(audit::Op::WrapEnvelope, service, e.status);
+        }
+    }
+    result
+}
+
+/// Steps 0 to 9 of docs/specs/secret-delivery-v1.md §7.1 for `sealed`,
+/// which the CLI read for `service` (valid and normalized) and the valid
+/// name `secret_name`: [`wrap_from_envelope`], for a secret.
+pub(crate) fn wrap_from_sealed_secret(service: &str, secret_name: &str, sealed: &[u8]) -> Result<(Vec<u8>, PendingDelivery), AdminError> {
+    let _policy = policy::snapshot_for_call();
+    let mut parsed: Option<EnvelopeRecord> = None;
+    let result = wrap_from_delivery(service, Some(secret_name), sealed, &mut parsed);
+    if let Err(e) = &result {
+        log::error!("hkdfguard: protect from a sealed secret failed for service \"{service}\", secret \"{secret_name}\": {}", e.message);
+        if is_envelope_reason(e.status) {
+            let fields = parsed.as_ref().map(|p| (p.secret_name.as_deref().unwrap_or_default(), p.fields()));
+            audit::sealed_secret_refused(service, secret_name, e.status, fields.as_ref().map(|(name, f)| (*name, f)));
+        } else {
+            audit::operation_failed(audit::Op::ProtectEnvelope, service, e.status);
         }
     }
     result
@@ -981,6 +1064,7 @@ fn is_envelope_reason(code: i32) -> bool {
         status::DELIVERY_KEY_NOT_FOUND
             | status::ENVELOPE_MALFORMED
             | status::ENVELOPE_WRONG_SERVICE
+            | status::ENVELOPE_WRONG_SECRET
             | status::ENVELOPE_WRONG_DELIVERY_KEY
             | status::ENVELOPE_SIGNER_UNTRUSTED
             | status::ENVELOPE_SIGNATURE_INVALID
@@ -990,8 +1074,11 @@ fn is_envelope_reason(code: i32) -> bool {
     )
 }
 
-fn wrap_from_envelope_inner(
+/// Both kinds' steps 0 to 9: a DEK's envelope, or with `secret_name` a
+/// sealed secret.
+fn wrap_from_delivery(
     service: &str,
+    secret_name: Option<&str>,
     envelope_bytes: &[u8],
     parsed: &mut Option<EnvelopeRecord>,
 ) -> Result<(Vec<u8>, PendingDelivery), AdminError> {
@@ -999,13 +1086,20 @@ fn wrap_from_envelope_inner(
     let settings = policy::delivery_settings()?;
 
     // 1. Structure.
-    let envelope = format::parse(envelope_bytes)
-        .map_err(|why| refusal(status::ENVELOPE_MALFORMED, format!("this is not a delivery envelope: {why}")))?;
+    let (parse_result, what) = match secret_name {
+        None => (format::parse(envelope_bytes), "delivery envelope"),
+        Some(_) => (sealed_secret::parse(envelope_bytes), "sealed secret"),
+    };
+    let envelope = parse_result.map_err(|why| refusal(status::ENVELOPE_MALFORMED, format!("this is not a {what}: {why}")))?;
+    let (noun, content) = (envelope.kind().noun(), envelope.kind().content());
     let record = EnvelopeRecord::of(&envelope);
     *parsed = Some(record.clone());
 
-    // 2. Service.
+    // 2. Service, and secret name.
     check_service(&envelope, service)?;
+    if let Some(secret_name) = secret_name {
+        check_secret_name(&envelope, secret_name)?;
+    }
 
     // 3. Delivery key: the service's delivery lock, then its key files.
     let dir = checked_dir(&settings.key_dir)?;
@@ -1031,7 +1125,7 @@ fn wrap_from_envelope_inner(
             status::DELIVERY_KEY_NOT_FOUND,
             format!(
                 "service \"{service}\" has no delivery key on this host; create one as root (delivery-key create \
-                 --service-name {service} --public-key-out <path>) and seal the envelope to it"
+                 --service-name {service} --public-key-out <path>) and seal the {noun} to it"
             ),
         ));
     }
@@ -1050,10 +1144,10 @@ fn wrap_from_envelope_inner(
     let key_file = &keys[ids.iter().position(|id| id == envelope.delivery_key_id()).expect("check_public found it")];
 
     // 7. Replay.
-    let state = read_state(&state_dir, service, &trust)?;
+    let state = read_state(&state_dir, &state_item(service, secret_name), &trust)?;
     let next_state = check_replay(&envelope, state.as_ref(), now, settings.clock_skew_seconds)?;
 
-    // 8. Only now: the seed, the shared secret, K and the DEK, each in the
+    // 8. Only now: the seed, the shared secret, K and the content, each in the
     // protected mapping and each wiped as soon as it has been used.
     let mut mapping = SecretMapping::new()?;
     let secrets = mapping.secrets();
@@ -1065,7 +1159,7 @@ fn wrap_from_envelope_inner(
     // pass the seed, the shared secret and K through their frames (see
     // `wiped_stack`). What they produce lands in the mapping.
     enum Opened {
-        Dek,
+        Content,
         SeedDoesNotMatch,
         AuthFailed,
     }
@@ -1077,12 +1171,16 @@ fn wrap_from_envelope_inner(
         }
         seal::derive_key(&secrets.shared_secret, envelope.header(), &mut secrets.key);
         secrets.shared_secret.zeroize();
-        let decrypted = seal::decrypt_dek(&secrets.key, &envelope, &mut secrets.dek);
+        let plaintext = match envelope.kind() {
+            Kind::Dek => &mut secrets.dek[..],
+            Kind::Secret => &mut secrets.block[..],
+        };
+        let decrypted = seal::decrypt_content(&secrets.key, &envelope, plaintext);
         secrets.key.zeroize();
-        if decrypted.is_ok() { Opened::Dek } else { Opened::AuthFailed }
+        if decrypted.is_ok() { Opened::Content } else { Opened::AuthFailed }
     });
     match opened {
-        Ok(Opened::Dek) => {}
+        Ok(Opened::Content) => {}
         Ok(Opened::SeedDoesNotMatch) => {
             return Err(refusal(
                 status::FILE_MALFORMED,
@@ -1093,16 +1191,31 @@ fn wrap_from_envelope_inner(
         Ok(Opened::AuthFailed) => {
             return Err(refusal(
                 status::ENVELOPE_AUTH_FAILED,
-                "the envelope's DEK failed authentication after decapsulation: its ciphertext is damaged, or it was sealed \
-                 with another key than the one it names",
+                format!(
+                    "the {noun}'s {content} failed authentication after decapsulation: its ciphertext is damaged, or it was \
+                     sealed with another key than the one it names"
+                ),
             ))
         }
         Err(e) => return Err(e), // the mapping, and whatever it holds, is wiped as it drops
     }
 
-    // 9. Wrap, exactly as a plaintext DEK is wrapped.
-    let wrapped = crypto::wrap(service, &secrets.dek);
+    // 9. Wrap, exactly as a plaintext DEK or secret is wrapped. The
+    // secret's block is encrypted where it lies.
+    let wrapped = match secret_name {
+        None => crypto::wrap(service, &secrets.dek),
+        Some(name) => {
+            if !sealed_secret::block_is_valid(&secrets.block) {
+                return Err(refusal(
+                    status::ENVELOPE_MALFORMED,
+                    "what the sealed secret holds is not a padded secret, so whatever sealed it is not a version of this tool",
+                ));
+            }
+            crypto::wrap_secret_block(service, name, &mut secrets.block, &mut secrets.prf_out)
+        }
+    };
     secrets.dek.zeroize();
+    secrets.block.zeroize();
     drop(mapping);
     let wrapped = wrapped?;
 

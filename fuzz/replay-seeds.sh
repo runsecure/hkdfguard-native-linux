@@ -28,10 +28,11 @@ for target in "$@"; do
     log=$(mktemp)
     # -runs=0: the seeds and nothing else. The seed directory is the only
     # corpus named, so nothing is read from or written to fuzz/corpus.
-    # An envelope is up to 9047 bytes: over libFuzzer's default -max_len,
+    # An envelope is up to 9047 bytes, and a sealed secret 9338: over libFuzzer's default -max_len,
     # past which a seed would be cut short, not run.
     extra=()
     [ "$target" = envelope ] && extra=(-max_len=9100)
+    [ "$target" = sealed_secret ] && extra=(-max_len=9400)
     if ! cargo "+${HKDFGUARD_FUZZ_TOOLCHAIN:-nightly}" fuzz run "$target" "fuzz/seeds/$target" -- -runs=0 -timeout=60 "${extra[@]}" >"$log" 2>&1; then
         cat "$log" >&2; rm -f "$log"
         echo "replay-seeds: FAIL: $target (the offending input is under fuzz/artifacts/$target/)" >&2

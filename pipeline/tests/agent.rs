@@ -372,6 +372,282 @@ fn sealed_mode_with_an_external_signer_writes_what_to_sign() {
     assert!(fs::read_to_string(out.join("manifest.json")).unwrap().contains("\"signed\": false"));
 }
 
+// ---------------------------------------------------------------------
+// seal-secret (docs/specs/secret-delivery-v1.md §8.1, §12.3).
+// ---------------------------------------------------------------------
+
+/// A pipeline's files: a hosts file for `names`, and a signing key.
+struct SealFiles {
+    dir: tempfile::TempDir,
+}
+
+impl SealFiles {
+    fn new(names: &[&str]) -> SealFiles {
+        let files = SealFiles { dir: test_tmp::private_tempdir() };
+        let mut entries = String::new();
+        for (i, name) in names.iter().enumerate() {
+            let ek = encapsulation_key(i as u8 + 1);
+            let fp: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(&ek).into();
+            let hex: String = fp.iter().map(|b| format!("{b:02x}")).collect();
+            fs::write(files.path(&format!("{name}.ek")), &ek).unwrap();
+            entries += &format!("[[hosts]]\nname = \"{name}\"\nencapsulation_key = \"{name}.ek\"\nfingerprint = \"{hex}\"\n");
+        }
+        files.private("hosts.toml", entries.as_bytes());
+        files.private("signer.key", &[3; 32]);
+        use ml_dsa::signature::Keypair;
+        fs::write(files.path("signer.pub"), signing_key().verifying_key().encode()).unwrap();
+        files
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+
+    fn arg(&self, name: &str) -> String {
+        self.path(name).to_str().unwrap().to_string()
+    }
+
+    fn private(&self, name: &str, bytes: &[u8]) {
+        fs::write(self.path(name), bytes).unwrap();
+        fs::set_permissions(self.path(name), fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    /// `seal-secret` for `name` into `out`, the value on standard input.
+    fn seal(&self, name: &str, out: &str, value: &[u8], signer: &[&str]) -> Output {
+        self.seal_with(&["--secret-name", name, "--expires-in", "15m", "--out", &self.arg(out), "--value-stdin"], value, signer)
+    }
+
+    fn seal_with(&self, args: &[&str], value: &[u8], signer: &[&str]) -> Output {
+        let mut child = bin()
+            .args(["seal-secret", "--service-name", SERVICE, "--hosts", &self.arg("hosts.toml")])
+            .args(args)
+            .args(signer)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let _ = child.stdin.take().unwrap().write_all(value); // a refusal may not read it
+        child.wait_with_output().unwrap()
+    }
+
+    fn signed(&self, name: &str, out: &str, value: &[u8]) -> Output {
+        self.seal(name, out, value, &["--sign-key", &self.arg("signer.key")])
+    }
+
+    /// Every file under `out`, by its path there.
+    fn written(&self, out: &str) -> Vec<String> {
+        fn walk(dir: &Path, root: &Path, found: &mut Vec<String>) {
+            for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+                if entry.file_type().unwrap().is_dir() {
+                    walk(&entry.path(), root, found);
+                } else {
+                    found.push(entry.path().strip_prefix(root).unwrap().to_str().unwrap().to_string());
+                }
+            }
+        }
+        let mut found = Vec::new();
+        walk(&self.path(out), &self.path(out), &mut found);
+        found.sort();
+        found
+    }
+}
+
+fn signing_key() -> ml_dsa::SigningKey<ml_dsa::MlDsa87> {
+    ml_dsa::SigningKey::from_seed(&ml_dsa::Seed::from([3; 32]))
+}
+
+/// Opens a sealed secret with the host's seed, from the spec alone.
+fn open_sealed(sealed: &[u8], name: &str, host_seed: u8) -> Vec<u8> {
+    use aes_gcm::aead::{Aead, KeyInit, Payload};
+    use hmac::Mac;
+    use ml_kem::Decapsulate;
+    use sha2::{Digest, Sha256};
+    let header = 9 + SERVICE.len() + name.len() + 32 + 2592 + 32 + 1568;
+    assert_eq!(sealed.len(), header + 12 + 258 + 16 + 4627);
+    let name_at = 8 + SERVICE.len();
+    assert_eq!(&sealed[..6], b"HKSE\x01\x01");
+    assert_eq!((sealed[name_at] as usize, &sealed[name_at + 1..name_at + 1 + name.len()]), (name.len(), name.as_bytes()));
+    let dk = ml_kem::DecapsulationKey::<ml_kem::MlKem1024>::from_seed(ml_kem::Seed::from([host_seed; 64]));
+    let shared = dk.decapsulate(sealed[header - 1568..header].try_into().unwrap());
+    let mut mac = <hmac::Hmac<Sha256> as hmac::KeyInit>::new_from_slice(&shared).unwrap();
+    for part in [&[0, 0, 0, 1][..], b"hkdfguard-sealed-secret-v1\0", &Sha256::digest(&sealed[..header]), &[0, 0, 1, 0]] {
+        mac.update(part);
+    }
+    let key: [u8; 32] = mac.finalize().into_bytes().into();
+    let nonce: [u8; 12] = sealed[header..header + 12].try_into().unwrap();
+    let payload = Payload { msg: &sealed[header + 12..header + 12 + 274], aad: &sealed[..header + 12] };
+    let block = aes_gcm::Aes256Gcm::new(&key.into()).decrypt(&nonce.into(), payload).expect("opens");
+    let len = u16::from_le_bytes([block[0], block[1]]) as usize;
+    assert!(block[2 + len..].iter().all(|&b| b == 0));
+    block[2..2 + len].to_vec()
+}
+
+#[test]
+fn seal_secret_seals_to_every_host_with_no_agent() {
+    let files = SealFiles::new(&["web-01", "web-02"]);
+    let sealed = files.signed("ssl.certificate", "release", b"correct horse");
+    ok(&sealed, "seal-secret");
+    assert!(sealed.stdout.is_empty());
+    let report = text(&sealed.stderr);
+    assert!(!report.contains("warning") && !report.contains("correct horse"), "{report}");
+    // A second secret goes into the same folder.
+    ok(&files.signed("vault.password", "release", b"hunter2"), "seal-secret again");
+    let mut expected = Vec::new();
+    for host in ["web-01", "web-02"] {
+        for name in ["ssl.certificate", "vault.password"] {
+            expected.push(format!("hosts/{host}/{name}.sealed"));
+        }
+    }
+    assert_eq!(files.written("release"), expected);
+    let mut times = Vec::new();
+    for (i, host) in ["web-01", "web-02"].iter().enumerate() {
+        let path = files.path(&format!("release/hosts/{host}/ssl.certificate.sealed"));
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(open_sealed(&bytes, "ssl.certificate", i as u8 + 1), b"correct horse");
+        let at = 9 + SERVICE.len() + "ssl.certificate".len() + 32 + 2592;
+        let id: String = bytes[at..at + 16].iter().map(|b| format!("{b:02x}")).collect();
+        let time = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+        assert_eq!(time(at + 24) - time(at + 16), 900);
+        for needle in [path.to_str().unwrap(), &id, &time(at + 24).to_string()] {
+            assert!(report.contains(needle), "{needle}: {report}");
+        }
+        times.push(time(at + 16));
+    }
+    assert_eq!(times[0], times[1], "one created_at for every host");
+
+    // No file is ever replaced, for any host.
+    fs::remove_file(files.path("release/hosts/web-01/ssl.certificate.sealed")).unwrap();
+    refused(&files.signed("ssl.certificate", "release", b"x"), "already exists");
+    assert!(!files.path("release/hosts/web-01/ssl.certificate.sealed").exists());
+}
+
+#[test]
+fn seal_secret_takes_1_to_256_bytes_and_keeps_every_one() {
+    let files = SealFiles::new(&["h"]);
+    let mut all: Vec<u8> = (0..=255).collect();
+    for (i, value) in [b"x".to_vec(), all.clone(), vec![0; 256]].into_iter().enumerate() {
+        let name = format!("s{i}");
+        ok(&files.signed(&name, "out", &value), "seal-secret");
+        assert_eq!(open_sealed(&fs::read(files.path(&format!("out/hosts/h/{name}.sealed"))).unwrap(), &name, 1), value);
+    }
+    // A newline is kept, with a warning.
+    let warned = files.signed("nl", "out", b"pw\n");
+    ok(&warned, "seal-secret");
+    assert!(text(&warned.stderr).contains("warning: the secret ends in a newline"), "{}", text(&warned.stderr));
+    assert_eq!(open_sealed(&fs::read(files.path("out/hosts/h/nl.sealed")).unwrap(), "nl", 1), b"pw\n");
+    let before = files.written("out");
+    refused(&files.signed("none", "out", b""), "empty");
+    all.push(0);
+    refused(&files.signed("long", "out", &all), "hkdfguard-pipeline encrypt");
+    // From a file only this user can read.
+    files.private("value", b"from a file");
+    let args = |value: &str| ["--secret-name", "f", "--expires-in", "60", "--out", &files.arg("out"), "--value-file", value].map(str::to_string);
+    let run = |value: &str| files.seal_with(&args(value).each_ref().map(|a| a.as_str()), b"", &["--sign-key", &files.arg("signer.key")]);
+    files.private("open", b"others can read it");
+    fs::set_permissions(files.path("open"), fs::Permissions::from_mode(0o644)).unwrap();
+    refused(&run(&files.arg("open")), "can't be used");
+    assert_eq!(files.written("out"), before);
+    ok(&run(&files.arg("value")), "seal-secret --value-file");
+    assert_eq!(open_sealed(&fs::read(files.path("out/hosts/h/f.sealed")).unwrap(), "f", 1), b"from a file");
+}
+
+#[test]
+fn seal_secret_refuses_bad_arguments_before_reading_the_value() {
+    let files = SealFiles::new(&["h"]);
+    let (key, public, out) = (files.arg("signer.key"), files.arg("signer.pub"), files.arg("out"));
+    let sign: &[&str] = &["--sign-key", &key];
+    let base = ["--secret-name", "pw", "--expires-in", "15m", "--out", &out, "--value-stdin"];
+    let with = |at: usize, value: &'static str| {
+        let mut args: Vec<&str> = base.to_vec();
+        args[at] = value;
+        files.seal_with(&args, b"v", sign)
+    };
+    for o in [
+        with(1, "SSL.Certificate"),
+        with(1, "a/b"),
+        with(1, "../x"),
+        with(3, "59"),
+        with(3, "25h"),
+        files.seal_with(&base, b"v", &[]),
+        files.seal_with(&base, b"v", &["--unsigned"]),
+        files.seal_with(&base, b"v", &["--sign-key", &key, "--unsigned", "--signer-public-key", &public]),
+        files.seal_with(&base[..6], b"v", sign),
+        files.seal_with(&[&base[..], &["--value-file", &key]].concat(), b"v", sign),
+    ] {
+        assert_eq!(o.status.code(), Some(2), "{}", text(&o.stderr));
+    }
+    // A host's key that is not the pinned one.
+    fs::write(files.path("h.ek"), encapsulation_key(9)).unwrap();
+    refused(&files.signed("pw", "out", b"v"), "host h");
+    assert!(!files.path("out").exists(), "nothing was made");
+}
+
+#[test]
+fn seal_secret_never_writes_through_a_link_and_cleans_up_after_a_failure() {
+    let files = SealFiles::new(&["a", "b"]);
+    fs::create_dir_all(files.path("out/hosts")).unwrap();
+    fs::create_dir(files.path("elsewhere")).unwrap();
+    std::os::unix::fs::symlink(files.path("elsewhere"), files.path("out/hosts/b")).unwrap();
+    refused(&files.signed("pw", "out", b"v"), "symlink");
+    assert_eq!(fs::read_dir(files.path("elsewhere")).unwrap().count(), 0);
+    fs::remove_file(files.path("out/hosts/b")).unwrap();
+    // The second host's folder can't be written: the first host's file goes too.
+    fs::create_dir(files.path("out/hosts/b")).unwrap();
+    fs::set_permissions(files.path("out/hosts/b"), fs::Permissions::from_mode(0o500)).unwrap();
+    let o = files.signed("pw", "out", b"v");
+    fs::set_permissions(files.path("out/hosts/b"), fs::Permissions::from_mode(0o700)).unwrap();
+    refused(&o, "pw.sealed");
+    assert_eq!(files.written("out"), Vec::<String>::new(), "no file from that call");
+    ok(&files.signed("pw", "out", b"v"), "and then it works");
+}
+
+#[test]
+fn seal_secret_unsigned_is_completed_by_a_signature_over_m_or_mu() {
+    let files = SealFiles::new(&["h"]);
+    ok(&files.seal("pw", "out", b"v", &["--unsigned", "--signer-public-key", &files.arg("signer.pub")]), "seal-secret --unsigned");
+    let read = |ending: &str| fs::read(files.path(&format!("out/hosts/h/pw.sealed{ending}"))).unwrap();
+    let (unsigned, message, mu) = (read(""), read(".message"), read(".mu"));
+    assert_eq!(message, [&b"hkdfguard-secret-delivery-v1\0"[..], &unsigned].concat());
+    let key = signing_key();
+    let rnd = [0u8; 32].into();
+    let from_m = key.expanded_key().sign_internal(&[&[0, 0], &message], &rnd).encode();
+    let from_mu = key.expanded_key().sign_mu_deterministic(mu[..].try_into().unwrap()).encode();
+    assert_eq!(from_m[..], from_mu[..], "mu is M's");
+    let complete = hkdfguard::admin::attach_signature(&unsigned, &from_mu).unwrap();
+    assert_eq!(open_sealed(&complete, "pw", 1), b"v");
+    let with_context = key.expanded_key().sign_internal(&[&[0, 1, b'x'], &message], &rnd).encode();
+    assert!(hkdfguard::admin::attach_signature(&unsigned, &with_context).is_err());
+}
+
+#[test]
+fn seal_secret_refuses_a_terminal_and_a_memlock_limit_too_low() {
+    let files = SealFiles::new(&["h"]);
+    let command = format!(
+        "ulimit -l 64 && exec \"$0\" seal-secret --service-name {SERVICE} --secret-name pw --hosts {} --expires-in 60 --out {} --value-stdin --sign-key {}",
+        files.arg("hosts.toml"),
+        files.arg("out"),
+        files.arg("signer.key")
+    );
+    let o = Command::new("sh").args(["-c", &command, env!("CARGO_BIN_EXE_hkdfguard-pipeline")]).stdin(Stdio::null()).output().unwrap();
+    refused(&o, "seal-secret needs at least");
+    let (mut controller, mut device) = (-1, -1);
+    // SAFETY: openpty writes two descriptors into the given ints; the rest are optional (NULL).
+    let rc = unsafe { libc::openpty(&mut controller, &mut device, std::ptr::null_mut(), std::ptr::null(), std::ptr::null()) };
+    assert_eq!(rc, 0);
+    use std::os::fd::{FromRawFd, OwnedFd};
+    // SAFETY: both descriptors were just returned by openpty and are owned here.
+    let (_controller, device) = unsafe { (OwnedFd::from_raw_fd(controller), OwnedFd::from_raw_fd(device)) };
+    let o = Command::new("sh")
+        .args(["-c", &command.replace("ulimit -l 64 && ", ""), env!("CARGO_BIN_EXE_hkdfguard-pipeline")])
+        .stdin(Stdio::from(device))
+        .output()
+        .unwrap();
+    refused(&o, "interactive terminal");
+    assert!(!files.path("out").exists());
+}
+
 /// The agent's process, found by its socket folder in its command line.
 fn agent_pid(agent: &Agent) -> u32 {
     let dir = Path::new(&agent.socket).parent().unwrap().parent().unwrap().to_str().unwrap().to_string();

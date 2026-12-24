@@ -52,8 +52,10 @@ options=("-max_total_time=$seconds" -timeout=20 -print_final_stats=1)
 case $target in
     policy)   options+=(-dict=fuzz/policy.dict) ;;
     cli_args) options+=(-dict=fuzz/cli.dict) ;;
-    # An envelope is up to 9047 bytes: over libFuzzer's default -max_len.
-    envelope) options+=(-max_len=9100) ;;
+    # An envelope is up to 9047 bytes, and a sealed secret 9338: over
+    # libFuzzer's default -max_len.
+    envelope)      options+=(-max_len=9100) ;;
+    sealed_secret) options+=(-max_len=9400) ;;
 esac
 # Findings from an earlier run are not this run's.
 rm -rf "fuzz/artifacts/$target" "fuzz/campaign-$target.sarif"

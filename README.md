@@ -750,8 +750,9 @@ same IDs, meanings and severities (1004, 1006 and 1007 aside), so one set of ale
 | 1013 | info | A delivery key was created (`hkdfguard delivery-key create`; not written when the service already had one): `delivery_key_id`, `provider`, `kek_fingerprint`. See "Delivering a DEK in an envelope". |
 | 1014 | warning | A delivery key was rotated or a previous one retired: `action=rotated` or `retired`, `delivery_key_id` (the new current key, or the one retired) and, for a rotation, `previous_delivery_key_id`. |
 | 1015 | info | A DEK was wrapped from an envelope, written once the key file is written and the envelope recorded: `delivery=envelope`, `envelope_id`, `signer` (the signer's fingerprint), `delivery_key_id`, `created_at`, `expires_at`, then `provider`, `kek_fingerprint` and `payload_sha256` as 1002 has them. An envelope delivery writes this and not 1002. |
-| 2012 | warning or error | An envelope was refused: `reason` (the reason code's name) and every public field that parsed: `envelope_service`, `envelope_id`, `signer`, `delivery_key_id`, `created_at`, `expires_at`. Error for `ENVELOPE_SIGNER_UNTRUSTED`, `ENVELOPE_SIGNATURE_INVALID`, `ENVELOPE_REPLAYED` and `ENVELOPE_AUTH_FAILED`; warning for the other reasons. It carries the signer's fingerprint even when that signer is not pinned, so an attempt by an unknown signer is visible. Until the signature has verified, these fields are whatever the sender wrote. |
-| 2013 | warning | `hkdfguard wrap` refused a plaintext DEK because the policy's `require_signed_delivery` covers the service (`SIGNED_DELIVERY_REQUIRED`). The DEK was not read. |
+| 1017 | info | A secret was wrapped from a sealed secret (`hkdfguard protect --secret-envelope-*`): 1015's fields, and `secret`. Written instead of 1002. |
+| 2012 | warning or error | An envelope or sealed secret was refused: `reason` (the reason code's name) and every public field that parsed: `envelope_service`, `envelope_id`, `signer`, `delivery_key_id`, `created_at`, `expires_at`. Error for `ENVELOPE_SIGNER_UNTRUSTED`, `ENVELOPE_SIGNATURE_INVALID`, `ENVELOPE_REPLAYED` and `ENVELOPE_AUTH_FAILED`; warning for the other reasons. It carries the signer's fingerprint even when that signer is not pinned, so an attempt by an unknown signer is visible. Until the signature has verified, these fields are whatever the sender wrote. For a sealed secret (`op=protect_envelope`), also `secret`, the name asked for, and `envelope_secret`, the name it was sealed under. |
+| 2013 | warning | `hkdfguard wrap` refused a plaintext DEK because the policy's `require_signed_delivery` covers the service (`SIGNED_DELIVERY_REQUIRED`), or `hkdfguard protect` a plaintext secret because `require_signed_secrets` does (`op=protect_plaintext_refused`, with `secret`). It was not read. |
 | 1016 | info; warning on a move | A DEK was re-wrapped under its service's current KEK (`hkdfguard_rewrap_dek`, or `hkdfguard rewrap`): `old_payload_sha256`, `payload_sha256`, `old_kek_fingerprint`, `kek_fingerprint`, `old_provider`, `provider`, `dek_created_at` (unchanged), and `key_file` when the CLI re-wrapped one. Logged as a warning when `old_provider` and `provider` differ: a payload moved between providers, which only `selection.allow_unwrap_from_lower_provider` allows. Check that each was meant to move. |
 | 2014 | warning | A DEK refused, or an open session ended, by a `[payloads]` age limit (docs/configuration.md "DEK age limits"): `result` (`PAYLOAD_EXPIRED` or `KEY_ROTATION_REQUIRED`), `dek_created_at`, `limit=max` or `limit=encrypt`, `future=true` for a payload dated ahead, and the key file or `payload_sha256`. Once per payload and limit per process. |
 
@@ -769,7 +770,9 @@ recorded as 1015, with `delivery=envelope`, so the audit trail shows which
 way each key file's DEK arrived. Records for generated DEKs
 (`hkdfguard_generate_and_wrap_dek`) carry no `delivery` field. The
 delivery records use `op=wrap_envelope`, `delivery_key_create`,
-`delivery_key_rotate`, `delivery_key_retire` and `wrap_plaintext_refused`.
+`delivery_key_rotate`, `delivery_key_retire` and `wrap_plaintext_refused`,
+and those of sealed secrets `op=protect_envelope` and
+`protect_plaintext_refused`.
 A delivery command that fails for a reason that is not an envelope's (a
 caller who is not root, the policy, the provider, a delivery key or replay
 state file that can't be trusted) is recorded with the existing failure
@@ -1863,7 +1866,7 @@ its reason code and one audit record, and nothing is written:
 | 3 | The service has a delivery key, and the envelope was sealed to its current or previous one | `DELIVERY_KEY_NOT_FOUND`, `ENVELOPE_WRONG_DELIVERY_KEY` |
 | 4 | The SHA-256 of the signer's public key is pinned for this service, in the policy as it reads now | `ENVELOPE_SIGNER_UNTRUSTED` |
 | 5 | The ML-DSA-87 signature verifies | `ENVELOPE_SIGNATURE_INVALID` |
-| 6 | It is not from the future (beyond `clock_skew_seconds`), has not expired, and its lifetime is at most `max_envelope_lifetime_seconds` | `ENVELOPE_EXPIRED` |
+| 6 | It is not from the future (beyond `clock_skew_seconds`), has not passed the sender's `expires_at`, and was created less than `max_envelope_lifetime_seconds` ago | `ENVELOPE_EXPIRED` |
 | 7 | It has not been accepted before, and is not older than the newest envelope accepted for the service | `ENVELOPE_REPLAYED` |
 | 8 | Only now: unwrap the delivery key's seed under the service's KEK, decapsulate, derive the envelope key, decrypt the DEK | `ENVELOPE_AUTH_FAILED`, or the unwrap's own code |
 | 9 | Wrap the DEK under the service's KEK, with the existing wrap code | the wrap's own code |
@@ -1925,6 +1928,40 @@ with no pinned signer, or sets `true` with no pinned signer at all, is
 invalid, and every call then fails (`POLICY_INVALID`), since nothing could
 be delivered.
 
+**Sealed secrets.** A password or other secret of 1 to 256 bytes can be
+delivered the same way. `hkdfguard-pipeline seal-secret`, the pipeline
+package's command, seals one secret to every host it is given, each file on
+its own: there is no bundle, and no order between different secrets.
+`hkdfguard protect` opens it on the host:
+
+```sh
+# In the pipeline. Needs no agent, policy or provider. Writes
+# release/hosts/<host>/ssl.certificate.sealed for each host in hosts.toml.
+printf '%s' "$CERT_PASSWORD" | hkdfguard-pipeline seal-secret \
+    --service-name com.company.orders --secret-name ssl.certificate \
+    --hosts hosts.toml --expires-in 15m --out release \
+    --value-stdin --sign-key signer.key
+
+# On each host, as root or a deployer.
+hkdfguard protect -sn com.company.orders -sid ssl.certificate \
+    --secret-envelope-file ssl.certificate.sealed \
+    -kf /var/lib/hkdfguard/keys/app/cert.pass -g app
+```
+
+It uses the service's delivery key and pinned signers, and the checks
+above, with one more after step 2: it must have been sealed under the name
+given as `--secret-name` (`ENVELOPE_WRONG_SECRET`). The result is what
+`protect` makes from a plaintext secret, and the application reads it with
+the same calls. Audit event 1017 records it. Replay is tracked per secret
+name. `require_signed_secrets`, in the policy's `[delivery]` table, makes
+`protect` refuse a plaintext secret for the services it names, as
+`require_signed_delivery` does for DEKs. Larger data, such as a private
+key, is encrypted under the DEK instead (`hkdfguard-pipeline encrypt`).
+[docs/usage.md](docs/usage.md#delivering-a-sealed-secret) has a worked
+example and the limits;
+[docs/specs/secret-delivery-v1.md](docs/specs/secret-delivery-v1.md) the
+format.
+
 **Limits.** What envelope delivery does not do:
 
 - **`require_signed_delivery` does not bind applications.** It is a rule of
@@ -1968,10 +2005,11 @@ name in parentheses.
 | -132 | `ENVELOPE_WRONG_DELIVERY_KEY` | Sealed to a key that is not this service's current or previous one |
 | -133 | `ENVELOPE_SIGNER_UNTRUSTED` | The signer is not pinned for this service |
 | -134 | `ENVELOPE_SIGNATURE_INVALID` | The signature does not verify |
-| -135 | `ENVELOPE_EXPIRED` | Expired, not yet valid, or a lifetime longer than the policy allows |
+| -135 | `ENVELOPE_EXPIRED` | Past the sender's expiry, not yet valid, or older than the policy allows |
 | -136 | `ENVELOPE_REPLAYED` | Already accepted, or older than one already accepted |
-| -137 | `ENVELOPE_AUTH_FAILED` | The DEK failed AES-GCM authentication after decapsulation |
-| -138 | `SIGNED_DELIVERY_REQUIRED` | A plaintext DEK was refused by `require_signed_delivery` |
+| -137 | `ENVELOPE_AUTH_FAILED` | The DEK or secret failed AES-GCM authentication after decapsulation |
+| -138 | `SIGNED_DELIVERY_REQUIRED` | A plaintext DEK was refused by `require_signed_delivery`, or a plaintext secret by `require_signed_secrets` |
+| -139 | `ENVELOPE_WRONG_SECRET` | A sealed secret was sealed under another secret name |
 
 **Build.** The code is behind a Cargo feature, `delivery`, which is on by
 default and in every package. It brings in RustCrypto `ml-kem` 0.3.8 and
@@ -2043,8 +2081,8 @@ event 1004, naming the fingerprint. Running `provision` afterwards creates
 a new, different KEK.
 
 Once the KEK is retired, `retire` also removes the service's envelope
-delivery files (`<service>.dk`, `<service>.dk-prev` and
-`state/<service>.state` in the delivery directory): the delivery keys were
+delivery files (`<service>.dk`, `<service>.dk-prev`,
+`state/<service>.state` and `state/<service>@<secret name>.state` in the delivery directory): the delivery keys were
 sealed under that KEK and can never be opened again. A file that can't be
 removed is reported in the log, and does not undo the retirement. The
 state file is removed only under the service's delivery lock, which
@@ -2218,11 +2256,12 @@ require_pinned_keys = true          # only services in pinned_keys have a key on
 
 [delivery]                          # envelope delivery; see "Delivering a DEK in an envelope". Every key is optional
 key_dir = "/var/lib/hkdfguard/delivery"   # absolute path; delivery keys and replay state. Never created by the library
-max_envelope_lifetime_seconds = 3600      # 60..86400: the longest expires_at - created_at accepted; one setting for the host
+max_envelope_lifetime_seconds = 3600      # 60..86400: the age from which a delivery is refused, whatever its own expiry
 clock_skew_seconds = 300                  # 0..3600: how far in the future an envelope's created_at may be
 require_signed_delivery = ["com.company.orders"]   # true | false | a list of services: `wrap` refuses a plaintext DEK
                                     # for them. Default: nobody. Each service named must have a pinned signer,
                                     # and `true` needs at least one pinned signer, or the policy is invalid
+require_signed_secrets = false      # the same, for `protect` and plaintext secrets
 
 [delivery.pinned_signers]           # per service: 1 to 16 SHA-256 fingerprints (64 hex characters each) of the
 "com.company.orders" = ["<64 hex>"] # ML-DSA-87 keys that may sign its envelopes; a service with none accepts no envelope.
@@ -2467,6 +2506,7 @@ src/
   delivery/                 Envelope delivery (feature `delivery`, default; docs/specs/dek-delivery-v1.md)
     mod.rs                  What the CLI calls: delivery keys, wrap from an envelope, sealing, signer keys
     format.rs               The envelope format and its parser
+    sealed_secret.rs        The sealed secret format and its parser (docs/specs/secret-delivery-v1.md)
     seal.rs                 ML-KEM-1024, the envelope key, AES-256-GCM, ML-DSA-87 signing and verification
     files.rs                The delivery key file and the replay state file
     host.rs                 The delivery directory, the delivery-key lifecycle, the host's check order

@@ -9,9 +9,12 @@
 //! hkdfguard-pipeline export  --out <dir> --expires-in <d> (--sign-key <path> | --unsigned --signer-public-key <path>)
 //! hkdfguard-pipeline export  --out <dir> (--plain-dek-file <path> | --plain-dek-stdout)
 //! hkdfguard-pipeline stop | status
+//! hkdfguard-pipeline seal-secret --service-name <name> --secret-name <name> --hosts <hosts.toml> --expires-in <d> --out <dir>
+//!                            (--value-stdin | --value-file <path>) (--sign-key <path> | --unsigned --signer-public-key <path>)
 //! ```
 //!
-//! Every call but `start` finds the agent through `--agent <socket>` or
+//! `seal-secret` (docs/specs/secret-delivery-v1.md §8.1) is one shot: it
+//! has nothing to do with an agent. Every other call but `start` finds the agent through `--agent <socket>` or
 //! `$HKDFGUARD_PIPELINE_AGENT`.
 
 #![forbid(unsafe_code)]
@@ -29,12 +32,15 @@ fn main() {
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use hkdfguard::admin::{self, PipelineSealRequest, PipelineSigner, ProtectedDek, ProtectedSigningKey, ValueAlgorithm};
+    use hkdfguard::admin::{
+        self, PipelineSealRequest, PipelineSecretSealRequest, PipelineSigner, ProtectedDek, ProtectedSecret, ProtectedSigningKey,
+        ValueAlgorithm,
+    };
     use hkdfguard_pipeline::hosts::{self, Host};
     use hkdfguard_pipeline::manifest::{Export, HostRecord, Manifest, ValueRecord};
     use hkdfguard_pipeline::protocol::{self, HostEnvelope, Request, Response, Signer};
     use hkdfguard_pipeline::values::{self, Purpose};
-    use hkdfguard_pipeline::{now, parse_duration, AGENT_VARIABLE, DEFAULT_TTL_SECONDS, MAX_TTL_SECONDS, MIN_MEMLOCK_BYTES};
+    use hkdfguard_pipeline::{hex, now, parse_duration, AGENT_VARIABLE, DEFAULT_TTL_SECONDS, MAX_TTL_SECONDS, MIN_MEMLOCK_BYTES};
     use std::io::{BufRead, IsTerminal, Read, Write};
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     use std::os::unix::net::{UnixListener, UnixStream};
@@ -95,8 +101,17 @@ usage:
                            (--sign-key <path> | --unsigned --signer-public-key <path>)
   hkdfguard-pipeline export --out <dir> (--plain-dek-file <path> | --plain-dek-stdout)
   hkdfguard-pipeline status | stop
+  hkdfguard-pipeline seal-secret --service-name <name> --secret-name <name>
+                           --hosts <hosts.toml> --expires-in <d> --out <dir>
+                           (--value-stdin | --value-file <path>)
+                           (--sign-key <path> | --unsigned --signer-public-key <path>)
 
-Every command but start takes --agent <socket>, or reads $HKDFGUARD_PIPELINE_AGENT,
+seal-secret seals one secret of 1 to 256 bytes (a password, say) to every host in
+--hosts, in one shot and with no agent: <out>/hosts/<host>/<secret name>.sealed, for
+hkdfguard protect --secret-envelope-file. --out may exist; no file is replaced. Every
+byte of the value is kept, a trailing newline included: use printf '%s', not echo.
+
+Every other command but start takes --agent <socket>, or reads $HKDFGUARD_PIPELINE_AGENT,
 which start prints as VAR=<socket> (append it to $GITHUB_ENV or the like).
 Durations: <seconds | Ns | Nm | Nh>. The agent ends after one export, on stop,
 or when --ttl (default 1h, at most 24h) runs out, wiping the DEK.
@@ -118,6 +133,7 @@ or when --ttl (default 1h, at most 24h) runs out, wiping the DEK.
             "export" => export(args),
             "status" => status(args),
             "stop" => stop(args),
+            "seal-secret" => seal_secret(args),
             other => Err(usage(format!("unknown command {other:?}"))),
         }
     }
@@ -295,18 +311,7 @@ or when --ttl (default 1h, at most 24h) runs out, wiping the DEK.
             }
             let service = admin::normalize_service_name(a.get("--service-name").unwrap_or_default()).map_err(|e| e.message)?;
             let ttl: u64 = a.get("--ttl").and_then(|t| t.parse().ok()).ok_or("bad --ttl")?;
-            match admin::memlock_limit() {
-                Ok(Some(limit)) if limit < MIN_MEMLOCK_BYTES => {
-                    return Err(format!(
-                        "RLIMIT_MEMLOCK is {} KiB; the agent needs at least {} MiB of lockable memory. Raise it (ulimit -l, \
-                         docker run --ulimit memlock=..., a Kubernetes securityContext) or grant CAP_IPC_LOCK",
-                        limit >> 10,
-                        MIN_MEMLOCK_BYTES >> 20
-                    ))
-                }
-                Ok(_) => {}
-                Err(e) => return Err(format!("could not read RLIMIT_MEMLOCK: {e}")),
-            }
+            check_memlock("the agent")?;
             // Everything public is checked before a DEK exists.
             let mode = match a.get("--export") {
                 Some("sealed") => Mode::Sealed(hosts::load(Path::new(a.get("--hosts").ok_or("missing --hosts")?))?),
@@ -334,6 +339,20 @@ or when --ttl (default 1h, at most 24h) runs out, wiping the DEK.
         };
         report(&format!("ready {}", place.socket.display()));
         serve(agent, listener, place)
+    }
+
+    /// Whether `who` may lock the memory its secrets and stacks take.
+    fn check_memlock(who: &str) -> Result<(), String> {
+        match admin::memlock_limit() {
+            Ok(Some(limit)) if limit < MIN_MEMLOCK_BYTES => Err(format!(
+                "RLIMIT_MEMLOCK is {} KiB; {who} needs at least {} MiB of lockable memory. Raise it (ulimit -l, \
+                 docker run --ulimit memlock=..., a Kubernetes securityContext) or grant CAP_IPC_LOCK",
+                limit >> 10,
+                MIN_MEMLOCK_BYTES >> 20
+            )),
+            Ok(_) => Ok(()),
+            Err(e) => Err(format!("could not read RLIMIT_MEMLOCK: {e}")),
+        }
     }
 
     /// A new `0700` folder for the socket, in a folder only this user (or
@@ -681,6 +700,8 @@ or when --ttl (default 1h, at most 24h) runs out, wiping the DEK.
         }
     }
 
+    /// Creates `path`, never replacing anything. A file it created but could
+    /// not write in full is removed.
     fn write_new(path: &Path, bytes: &[u8], mode: u32) -> Result<(), Failure> {
         let mut f = std::fs::OpenOptions::new()
             .write(true)
@@ -695,7 +716,10 @@ or when --ttl (default 1h, at most 24h) runs out, wiping the DEK.
         f.set_permissions(std::fs::Permissions::from_mode(mode))
             .and_then(|()| f.write_all(bytes))
             .and_then(|()| f.sync_all())
-            .map_err(|e| fail(format!("could not write {}: {e}", path.display())))
+            .map_err(|e| {
+                let _ = std::fs::remove_file(path);
+                fail(format!("could not write {}: {e}", path.display()))
+            })
     }
 
     fn export(args: Vec<String>) -> Outcome {
@@ -723,10 +747,14 @@ or when --ttl (default 1h, at most 24h) runs out, wiping the DEK.
         }
     }
 
-    fn export_sealed(a: &Args, socket: &Path, out: &Path) -> Outcome {
-        let lifetime = parse_duration(a.require("--expires-in")?)
+    fn lifetime(a: &Args) -> Result<u64, Failure> {
+        parse_duration(a.require("--expires-in")?)
             .filter(|s| (admin::MIN_LIFETIME_SECONDS..=admin::MAX_LIFETIME_SECONDS).contains(s))
-            .ok_or_else(|| usage("--expires-in is 60 seconds to 24 hours: <seconds | Ns | Nm | Nh>"))?;
+            .ok_or_else(|| usage("--expires-in is 60 seconds to 24 hours: <seconds | Ns | Nm | Nh>"))
+    }
+
+    fn export_sealed(a: &Args, socket: &Path, out: &Path) -> Outcome {
+        let lifetime = lifetime(a)?;
         let signer = match (a.get("--sign-key"), a.has("--unsigned"), a.get("--signer-public-key")) {
             (Some(key), false, None) => Signer::KeyFile(absolute(key)?.to_string_lossy().into_owned()),
             (None, true, Some(public)) => {
@@ -822,6 +850,183 @@ or when --ttl (default 1h, at most 24h) runs out, wiping the DEK.
             "exported the DEK in plaintext{}; the agent has ended. Wrap it on the legacy host (hkdfguard wrap --dek-stdin or \
              --dek-file) and then delete it",
             file.as_ref().map(|p| format!(" to {}", p.display())).unwrap_or_default()
+        );
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------
+    // seal-secret (docs/specs/secret-delivery-v1.md §8.1)
+    // -----------------------------------------------------------------
+
+    /// Standard input as a file of its own, read directly: `std::io::stdin`
+    /// would keep a copy of the secret in a buffer nothing wipes.
+    fn unbuffered_stdin() -> std::io::Result<std::fs::File> {
+        use std::os::fd::AsFd;
+        std::io::stdin().as_fd().try_clone_to_owned().map(std::fs::File::from)
+    }
+
+    /// `dir` as a real folder: made (`0755`) if missing. Never a symlink,
+    /// except that `--out` itself may be one (`follow`).
+    fn ensure_folder(dir: &Path, follow: bool) -> Outcome {
+        if let Err(e) = std::fs::DirBuilder::new().mode(0o755).create(dir) {
+            if e.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(fail(format!("could not create {}: {e}", dir.display())));
+            }
+        }
+        existing_folder(dir, follow).map(|_| ())
+    }
+
+    /// Whether `dir` exists; an error if it does but is not a folder that
+    /// may be written into.
+    fn existing_folder(dir: &Path, follow: bool) -> Result<bool, Failure> {
+        let meta = if follow { std::fs::metadata(dir) } else { std::fs::symlink_metadata(dir) };
+        match meta {
+            Ok(m) if m.is_dir() => Ok(true),
+            Ok(m) if m.is_symlink() => Err(fail(format!("{} is a symlink; refusing to write through it", dir.display()))),
+            Ok(_) => Err(fail(format!("{} is not a folder", dir.display()))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(fail(format!("{}: {e}", dir.display()))),
+        }
+    }
+
+    fn seal_secret(args: Vec<String>) -> Outcome {
+        let a = Args::parse(
+            args,
+            &["--service-name", "--secret-name", "--hosts", "--expires-in", "--out", "--value-file", "--sign-key", "--signer-public-key"],
+            &["--value-stdin", "--unsigned"],
+        )?;
+        // Everything public first.
+        let service = admin::normalize_service_name(a.require("--service-name")?).map_err(|e| usage(e.message))?;
+        let secret_name = a.require("--secret-name")?;
+        admin::check_secret_name(secret_name).map_err(|e| usage(format!("--secret-name: {}", e.message)))?;
+        let lifetime_seconds = lifetime(&a)?;
+        let hosts_file = absolute(a.require("--hosts")?)?;
+        let out = absolute(a.require("--out")?)?;
+        let value_file = match (a.has("--value-stdin"), a.get("--value-file")) {
+            (true, None) => None,
+            (false, Some(path)) => Some(path),
+            _ => return Err(usage("give exactly one of --value-stdin or --value-file <path>")),
+        };
+        let unsigned = match (a.has("--sign-key"), a.has("--unsigned"), a.has("--signer-public-key")) {
+            (true, false, false) => false,
+            (false, true, true) => true,
+            (false, true, false) => return Err(usage("--unsigned needs --signer-public-key <path>")),
+            _ => return Err(usage("give exactly one of --sign-key <path> or --unsigned --signer-public-key <path>")),
+        };
+        let hosts = hosts::load(&hosts_file).map_err(fail)?;
+        let endings: &[&str] = if unsigned { &["", ".message", ".mu"] } else { &[""] };
+        let folder = |host: &Host| out.join("hosts").join(&host.name);
+        let target = |host: &Host, ending: &str| folder(host).join(format!("{secret_name}.sealed{ending}"));
+        if existing_folder(&out, true)? && existing_folder(&out.join("hosts"), false)? {
+            for host in &hosts {
+                if existing_folder(&folder(host), false)? {
+                    for ending in endings {
+                        let path = target(host, ending);
+                        if std::fs::symlink_metadata(&path).is_ok() {
+                            return Err(fail(format!("{} already exists; nothing was sealed", path.display())));
+                        }
+                    }
+                }
+            }
+        }
+
+        harden_client()?;
+        check_memlock("seal-secret").map_err(fail)?;
+        let mut secret = match value_file {
+            None => {
+                if std::io::stdin().is_terminal() {
+                    return Err(fail(
+                        "refusing to read the secret from an interactive terminal, where it would be echoed; pipe it in, \
+                         e.g. printf '%s' \"$SECRET\" | hkdfguard-pipeline seal-secret ... --value-stdin",
+                    ));
+                }
+                let mut stdin = unbuffered_stdin().map_err(|e| fail(format!("could not read standard input: {e}")))?;
+                ProtectedSecret::read_from(&mut stdin).map_err(|e| fail(e.message))?
+            }
+            Some(path) => {
+                let mut file = admin::open_checked(Path::new(path), &admin::private_file_requirements())
+                    .map_err(|e| fail(format!("--value-file {path} can't be used: {e}")))?;
+                ProtectedSecret::read_from(&mut file).map_err(|e| fail(format!("--value-file {path}: {}", e.message)))?
+            }
+        };
+        let key;
+        let public;
+        let signer = match a.get("--sign-key") {
+            Some(path) => {
+                key = ProtectedSigningKey::read_file(&absolute(path)?).map_err(|e| fail(e.message))?;
+                PipelineSigner::Key(&key)
+            }
+            None => {
+                public = hosts::read_public(&absolute(a.require("--signer-public-key")?)?)
+                    .map_err(|e| fail(format!("--signer-public-key: {e}")))?;
+                PipelineSigner::External(&public)
+            }
+        };
+
+        // Every host's file is made before any is written.
+        let created_at = now();
+        let mut files: Vec<(PathBuf, Vec<u8>)> = Vec::with_capacity(hosts.len() * endings.len());
+        let mut summary = String::new();
+        for host in &hosts {
+            let sealed = secret
+                .seal(&PipelineSecretSealRequest {
+                    service: &service,
+                    secret_name,
+                    encapsulation_key: &host.encapsulation_key,
+                    encapsulation_key_fingerprint: &host.fingerprint,
+                    created_at,
+                    lifetime_seconds,
+                    signer: match &signer {
+                        PipelineSigner::Key(k) => PipelineSigner::Key(k),
+                        PipelineSigner::External(p) => PipelineSigner::External(p),
+                    },
+                })
+                .map_err(|e| fail(format!("could not seal the secret for host {}: {}", host.name, e.message)))?;
+            let path = target(host, "");
+            summary += &format!("{}: envelope_id {}, expires_at {}\n", path.display(), hex(&sealed.envelope_id), sealed.expires_at);
+            files.push((path, sealed.envelope));
+            if let Some((message, mu)) = sealed.signing_input {
+                files.push((target(host, ".message"), message));
+                files.push((target(host, ".mu"), mu.to_vec()));
+            }
+        }
+        let ends_with_newline = secret.ends_with_newline();
+        drop(secret); // wiped, as is the signing key when this returns
+
+        let mut written = 0;
+        let result = (|| -> Outcome {
+            ensure_folder(&out, true)?;
+            ensure_folder(&out.join("hosts"), false)?;
+            for host in &hosts {
+                ensure_folder(&folder(host), false)?;
+            }
+            for (path, bytes) in &files {
+                write_new(path, bytes, 0o600)?;
+                written += 1;
+            }
+            Ok(())
+        })();
+        if let Err(e) = result {
+            for (path, _) in &files[..written] {
+                let _ = std::fs::remove_file(path);
+            }
+            return Err(e);
+        }
+        if ends_with_newline {
+            eprintln!(
+                "{PROGRAM}: warning: the secret ends in a newline, which was sealed as part of it; if it is not, pipe the \
+                 value with printf '%s' instead of echo"
+            );
+        }
+        eprint!("{summary}");
+        eprintln!(
+            "sealed secret \"{secret_name}\" of service \"{service}\" for {} host(s){}",
+            hosts.len(),
+            if unsigned {
+                "; each file is unsigned: sign its .message (or .mu) and run hkdfguard attach-signature"
+            } else {
+                ""
+            }
         );
         Ok(())
     }

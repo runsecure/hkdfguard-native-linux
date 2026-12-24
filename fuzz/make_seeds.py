@@ -694,13 +694,13 @@ def aead_threads():
 # ---- envelope delivery ----
 
 
-def envelope():
-    """The spec's envelope vectors (docs/specs/dek-delivery-v1-vectors.json),
-    as they are: the target takes raw bytes. Every valid envelope, and
-    every invalid one with the reason it is refused for in its name."""
+def delivery_vectors(file):
+    """A spec's delivery vectors, as they are: the targets take raw bytes.
+    Every valid delivery, and every invalid one with the reason it is
+    refused for in its name."""
     import json
 
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "docs", "specs", "dek-delivery-v1-vectors.json")
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "docs", "specs", file)
     with open(path) as f:
         vectors = json.load(f)
     seeds = {f"valid-{case['name']}": bytes.fromhex(case["envelope"]) for case in vectors["valid"]}
@@ -708,6 +708,14 @@ def envelope():
         seeds[f"{case['reason'].lower()}-{case['name']}"] = bytes.fromhex(case["envelope"])
     seeds["unsigned"] = bytes.fromhex(vectors["valid"][0]["unsigned_envelope"])
     return seeds
+
+
+def envelope():
+    return delivery_vectors("dek-delivery-v1-vectors.json")
+
+
+def sealed_secret():
+    return delivery_vectors("secret-delivery-v1-vectors.json")
 
 
 TARGETS = {
@@ -723,14 +731,16 @@ TARGETS = {
     "encrypt_round_trip": encrypt_round_trip,
     "aead_threads": aead_threads,
     "envelope": envelope,
+    "sealed_secret": sealed_secret,
 }
 
 # libFuzzer's default: a longer input is never run.
 MAX_SEED_LEN = 4096
 # Targets whose inputs are longer, and are run with this -max_len
 # (fuzz/campaign.sh and fuzz/replay-seeds.sh pass it): an envelope is up
-# to 9047 bytes, and one byte more is the first length that is too long.
-MAX_SEED_LEN_FOR = {"envelope": 9100}
+# to 9047 bytes and a sealed secret 9338, and one byte more is the first
+# length that is too long.
+MAX_SEED_LEN_FOR = {"envelope": 9100, "sealed_secret": 9400}
 # Below an `Input`'s smallest encoding the harness skips the input unseen;
 # trailing zeros decode to nothing, so every seed is padded past it.
 MIN_SEED_LEN = 64

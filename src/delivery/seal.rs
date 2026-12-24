@@ -1,6 +1,7 @@
 //! The envelope's cryptography (docs/specs/dek-delivery-v1.md §4.2, §4.3):
 //! sealing a DEK to a delivery key, the signature over `M`, and the host's
-//! decapsulation and decryption. Pure: no file, policy, clock or provider,
+//! decapsulation and decryption. A sealed secret's is the same under labels
+//! of its own (docs/specs/secret-delivery-v1.md §4.3, §4.4). Pure: no file, policy, clock or provider,
 //! and every random value is an argument, so the vectors can fix them.
 //!
 //! ML-KEM-1024 and ML-DSA-87 are RustCrypto's `ml-kem` and `ml-dsa`
@@ -8,9 +9,10 @@
 //! (`super::acvp`).
 
 use super::format::{
-    self, Envelope, HeaderFields, DEK_LEN, EK_LEN, ENCRYPTED_DEK_LEN, FINGERPRINT_LEN, KEM_CIPHERTEXT_LEN, NONCE_LEN,
-    SIGNATURE_LEN, SIGNER_PUBKEY_LEN,
+    self, Envelope, HeaderFields, Kind, DEK_LEN, EK_LEN, FINGERPRINT_LEN, KEM_CIPHERTEXT_LEN, NONCE_LEN, SIGNATURE_LEN,
+    SIGNER_PUBKEY_LEN,
 };
+use crate::crypto::SECRET_BLOCK_LEN;
 use aes_gcm::{AeadInOut, Aes256Gcm, Key, KeyInit, Nonce, Tag};
 use ml_dsa::MlDsa87;
 use ml_kem::{Decapsulate, KeyExport, MlKem1024};
@@ -75,8 +77,10 @@ pub(crate) fn encapsulation_key_is_valid(ek: &[u8; EK_LEN]) -> bool {
 }
 
 /// `K` (§4.2), written straight into `out`:
-/// `HMAC-SHA-256(ss, [1]_32 || "hkdfguard-delivery-v1" || 0x00 || SHA-256(header) || [256]_32)`,
-/// the wrapping suite's SP 800-108 framing.
+/// `HMAC-SHA-256(ss, [1]_32 || label || 0x00 || SHA-256(header) || [256]_32)`,
+/// the wrapping suite's SP 800-108 framing. The label is that of the format
+/// `header` belongs to: `hkdfguard-delivery-v1` for a DEK's envelope,
+/// `hkdfguard-sealed-secret-v1` for a sealed secret.
 pub(crate) fn derive_key(shared_secret: &[u8; KEY_LEN], header: &[u8], out: &mut [u8; KEY_LEN]) {
     use hmac::digest::FixedOutput;
     use hmac::{Hmac, Mac};
@@ -90,7 +94,7 @@ pub(crate) fn derive_key(shared_secret: &[u8; KEY_LEN], header: &[u8], out: &mut
 
 /// The KDF's one PRF input. Public: it holds a hash of the header.
 pub(crate) fn kdf_input(header: &[u8]) -> Vec<u8> {
-    crate::crypto::kdf_block(format::KDF_LABEL, &Sha256::digest(header))
+    crate::crypto::kdf_block(Kind::of(header).kdf_label(), &Sha256::digest(header))
 }
 
 // The derived key as the cipher's key type, by reference.
@@ -98,11 +102,11 @@ fn aes_key(key: &[u8; KEY_LEN]) -> &Key<Aes256Gcm> {
     key.into()
 }
 
-/// Everything that goes into an unsigned envelope. The three random values
-/// (`encapsulation_randomness`, `envelope_id`, `nonce`) and the times are
-/// the caller's: the OS generator and the clock for `seal-dek`, fixed
-/// values for the vectors.
-pub(crate) struct SealInputs<'a> {
+/// Everything that goes into an unsigned delivery but what it carries. The
+/// three random values (`encapsulation_randomness`, `envelope_id`,
+/// `nonce`) and the times are the caller's: the OS generator and the clock
+/// for the sealing commands, fixed values for the vectors.
+pub(crate) struct SealFields<'a> {
     /// Valid and normalized.
     pub service: &'a str,
     /// The host's encapsulation key.
@@ -114,13 +118,28 @@ pub(crate) struct SealInputs<'a> {
     /// FIPS 203's `m`: 32 uniformly random bytes, never reused.
     pub encapsulation_randomness: &'a [u8; 32],
     pub nonce: &'a [u8; NONCE_LEN],
-    pub dek: &'a [u8; DEK_LEN],
 }
 
-/// Seals the DEK into an unsigned envelope (§4.1 without `signature`). The
-/// shared secret, `K` and this function's copy of the DEK are wiped before
-/// it returns. `Err` only for an encapsulation key that fails its check.
-pub(crate) fn seal_unsigned(i: &SealInputs<'_>) -> Result<Vec<u8>, &'static str> {
+/// What a delivery carries, in the clear: it decides the format.
+#[derive(Clone, Copy)]
+pub(crate) enum Content<'a> {
+    Dek(&'a [u8; DEK_LEN]),
+    /// A secret's valid name, and its padded block
+    /// (docs/specs/secret-delivery-v1.md §4.2). Only the pipeline package
+    /// seals one.
+    #[cfg_attr(not(any(test, feature = "pipeline")), allow(dead_code))]
+    Secret { name: &'a str, block: &'a [u8; SECRET_BLOCK_LEN] },
+}
+
+/// Seals `content` into an unsigned envelope or sealed secret (§4.1
+/// without `signature`). The shared secret, `K` and this function's copy of
+/// the plaintext are wiped before it returns. `Err` only for an
+/// encapsulation key that fails its check.
+pub(crate) fn seal_content(i: &SealFields<'_>, content: Content<'_>) -> Result<Vec<u8>, &'static str> {
+    let (secret_name, plaintext) = match content {
+        Content::Dek(dek) => (None, &dek[..]),
+        Content::Secret { name, block } => (Some(name), &block[..]),
+    };
     let ek = encapsulation_key(i.ek).ok_or("the encapsulation key is not a valid ML-KEM-1024 key")?;
     let m: &ml_kem::B32 = i.encapsulation_randomness[..].try_into().expect("32 bytes");
     let (kem_ciphertext, shared) = ek.encapsulate_deterministic(m);
@@ -134,6 +153,7 @@ pub(crate) fn seal_unsigned(i: &SealInputs<'_>) -> Result<Vec<u8>, &'static str>
 
     let mut out = format::write_header(&HeaderFields {
         service: i.service,
+        secret_name,
         delivery_key_id: &fingerprint(i.ek),
         signer_pubkey: i.signer_pubkey,
         envelope_id: i.envelope_id,
@@ -147,13 +167,15 @@ pub(crate) fn seal_unsigned(i: &SealInputs<'_>) -> Result<Vec<u8>, &'static str>
     out.extend_from_slice(i.nonce); // `out` is now the AAD
 
     // Encrypted in place in a self-wiping copy, as the wrapping suite does.
-    let mut buf = Zeroizing::new(*i.dek);
+    let mut whole = Zeroizing::new([0u8; SECRET_BLOCK_LEN]); // the larger of the two
+    let buf = &mut whole[..plaintext.len()];
+    buf.copy_from_slice(plaintext);
     let cipher = Aes256Gcm::new(aes_key(&key));
-    let tag = cipher.encrypt_inout_detached(&Nonce::from(*i.nonce), &out, (&mut buf[..]).into());
+    let tag = cipher.encrypt_inout_detached(&Nonce::from(*i.nonce), &out, (&mut *buf).into());
     drop(cipher); // wipes its key schedule
     key.zeroize();
     let tag: Tag = tag.map_err(|_| "AES-256-GCM encryption failed")?;
-    out.extend_from_slice(&buf[..]); // ciphertext now
+    out.extend_from_slice(buf); // ciphertext now
     out.extend_from_slice(&tag);
     Ok(out)
 }
@@ -261,20 +283,55 @@ pub(crate) fn decapsulate(
     Ok(())
 }
 
-/// Decrypts the envelope's DEK in place in `dek`, under `key`. On failure
-/// `dek` is wiped: it may hold unauthenticated bytes.
-pub(crate) fn decrypt_dek(key: &[u8; KEY_LEN], envelope: &Envelope<'_>, dek: &mut [u8; DEK_LEN]) -> Result<(), ()> {
-    let encrypted: &[u8; ENCRYPTED_DEK_LEN] = envelope.encrypted_dek();
-    let (ciphertext, tag) = encrypted.split_at(DEK_LEN);
+/// Decrypts what the envelope carries in place in `plaintext`, under
+/// `key`. On failure `plaintext` is wiped: it may hold unauthenticated
+/// bytes. `Err` also when `plaintext` is not the length of what this kind
+/// of delivery carries.
+pub(crate) fn decrypt_content(key: &[u8; KEY_LEN], envelope: &Envelope<'_>, plaintext: &mut [u8]) -> Result<(), ()> {
+    let (ciphertext, tag) = envelope.encrypted().split_at_checked(plaintext.len()).ok_or(())?;
     let tag = Tag::try_from(tag).map_err(|_| ())?;
-    dek.copy_from_slice(ciphertext); // still ciphertext
-    crate::reveal_probe::record(dek.as_ptr(), dek.len(), "DEK (envelope output)");
+    plaintext.copy_from_slice(ciphertext); // still ciphertext
+    let what = match envelope.kind() {
+        Kind::Dek => "DEK (envelope output)",
+        Kind::Secret => "secret (sealed secret output)",
+    };
+    crate::reveal_probe::record(plaintext.as_ptr(), plaintext.len(), what);
     let cipher = Aes256Gcm::new(aes_key(key));
-    let opened = cipher.decrypt_inout_detached(&Nonce::from(*envelope.nonce()), envelope.aad(), (&mut dek[..]).into(), &tag);
+    let opened = cipher.decrypt_inout_detached(&Nonce::from(*envelope.nonce()), envelope.aad(), (&mut *plaintext).into(), &tag);
     drop(cipher); // wipes its key schedule
     if opened.is_err() {
-        dek.zeroize();
+        plaintext.zeroize();
         return Err(());
     }
     Ok(())
+}
+
+/// [`SealFields`] and a DEK, for the tests that build envelopes.
+#[cfg(test)]
+pub(crate) struct SealInputs<'a> {
+    pub service: &'a str,
+    pub ek: &'a [u8; EK_LEN],
+    pub signer_pubkey: &'a [u8; SIGNER_PUBKEY_LEN],
+    pub envelope_id: &'a [u8; format::ENVELOPE_ID_LEN],
+    pub created_at: u64,
+    pub expires_at: u64,
+    pub encapsulation_randomness: &'a [u8; 32],
+    pub nonce: &'a [u8; NONCE_LEN],
+    pub dek: &'a [u8; DEK_LEN],
+}
+
+/// [`seal_content`] for a DEK.
+#[cfg(test)]
+pub(crate) fn seal_unsigned(i: &SealInputs<'_>) -> Result<Vec<u8>, &'static str> {
+    let fields = SealFields {
+        service: i.service,
+        ek: i.ek,
+        signer_pubkey: i.signer_pubkey,
+        envelope_id: i.envelope_id,
+        created_at: i.created_at,
+        expires_at: i.expires_at,
+        encapsulation_randomness: i.encapsulation_randomness,
+        nonce: i.nonce,
+    };
+    seal_content(&fields, Content::Dek(i.dek))
 }

@@ -1704,6 +1704,57 @@ impl Pipeline {
         child.wait_with_output().unwrap()
     }
 
+    // `unsigned` with this signer's signature over `label || unsigned`, by
+    // the ml-dsa crate and not the tool.
+    fn sign(&self, label: &[u8], mut unsigned: Vec<u8>) -> Vec<u8> {
+        let seed: [u8; 32] = fs::read(self.path("signer.key")).unwrap().try_into().unwrap();
+        let key = ml_dsa::SigningKey::<ml_dsa::MlDsa87>::from_seed(&ml_dsa::Seed::from(seed));
+        // An empty context, as FIPS 204 encodes it, and no randomness.
+        let signature = key.expanded_key().sign_internal(&[&[0, 0], label, &unsigned], &[0u8; 32].into());
+        unsigned.extend_from_slice(&signature.encode());
+        unsigned
+    }
+
+    // A sealed secret as docs/specs/secret-delivery-v1.md §4 lays it out,
+    // made here from the primitives: `hkdfguard` itself seals none.
+    fn sealed_secret(&self, file: &str, service: &str, name: &str, secret: &[u8], ek: &Path, (created_at, expires_at): (u64, u64)) -> PathBuf {
+        use aes_gcm::aead::{Aead, KeyInit, Payload};
+        use hmac::Mac;
+        use sha2::{Digest, Sha256};
+        let ek_bytes = fs::read(ek).unwrap();
+        let key = ml_kem::EncapsulationKey::<ml_kem::MlKem1024>::new(ek_bytes[..].try_into().unwrap()).unwrap();
+        let mut random = [0u8; 60];
+        getrandom::fill(&mut random).unwrap();
+        let (kem_ciphertext, shared_secret) = key.encapsulate_deterministic(random[..32].try_into().unwrap());
+
+        let mut out = b"HKSE\x01\x01".to_vec();
+        out.extend_from_slice(&(service.len() as u16).to_le_bytes());
+        out.extend_from_slice(service.as_bytes());
+        out.push(name.len() as u8);
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(&Sha256::digest(&ek_bytes));
+        out.extend_from_slice(&fs::read(self.path("signer.pub")).unwrap());
+        out.extend_from_slice(&random[32..48]);
+        out.extend_from_slice(&created_at.to_le_bytes());
+        out.extend_from_slice(&expires_at.to_le_bytes());
+        out.extend_from_slice(&kem_ciphertext);
+        let mut mac = <hmac::Hmac<Sha256> as hmac::KeyInit>::new_from_slice(&shared_secret).unwrap();
+        for part in [&[0, 0, 0, 1][..], b"hkdfguard-sealed-secret-v1\0", &Sha256::digest(&out), &[0, 0, 1, 0]] {
+            mac.update(part);
+        }
+        let k: [u8; 32] = mac.finalize().into_bytes().into();
+        let nonce: [u8; 12] = random[48..].try_into().unwrap();
+        out.extend_from_slice(&nonce);
+        let mut block = [0u8; 258];
+        block[..2].copy_from_slice(&(secret.len() as u16).to_le_bytes());
+        block[2..2 + secret.len()].copy_from_slice(secret);
+        let encrypted = aes_gcm::Aes256Gcm::new(&k.into()).encrypt(&nonce.into(), Payload { msg: &block, aad: &out }).unwrap();
+        out.extend_from_slice(&encrypted);
+        let path = self.path(file);
+        fs::write(&path, self.sign(b"hkdfguard-secret-delivery-v1\0", out)).unwrap();
+        path
+    }
+
     fn sealed(&self, name: &str, service: &str, ek: &Path, ek_fingerprint: &str, dek: &[u8; 32]) -> std::path::PathBuf {
         assert_ok(&self.seal(name, service, ek, ek_fingerprint, "15m", dek), "seal-dek");
         self.path(name)
@@ -1762,6 +1813,16 @@ impl DeliveryHost {
         assert_eq!((fs::read(&path).unwrap().len(), mode_of(&path)), (1568, 0o644));
         (path, fingerprint.trim_end().to_string())
     }
+}
+
+#[cfg(feature = "delivery")]
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+}
+
+#[cfg(feature = "delivery")]
+fn protect_envelope(service: &str, name: &str, sealed: &Path, extra: &[&str]) -> Output {
+    run(&[&["protect", "-sn", service, "-sid", name, "--secret-envelope-file", path_str(sealed)], extra].concat())
 }
 
 #[cfg(feature = "delivery")]
@@ -2032,6 +2093,15 @@ fn cli_refuses_an_envelope_with_its_reason_and_leaves_the_key_file_alone() {
         fs::write(&tampered, tampered_bytes).unwrap();
         let vector_ek = pipeline.path("vector.ek");
         fs::write(&vector_ek, unhex(&delivery_vector("ek"))).unwrap();
+        // As old as the policy allows none to be, with an hour of its own
+        // left: its times rewritten, and signed again.
+        let mut aged_bytes = fs::read(&good).unwrap();
+        aged_bytes.truncate(aged_bytes.len() - 4627);
+        let times = 8 + DELIVERY_SERVICE.len() + 32 + 2592 + 16;
+        aged_bytes[times..times + 8].copy_from_slice(&(unix_now() - 60).to_le_bytes());
+        aged_bytes[times + 8..times + 16].copy_from_slice(&(unix_now() + 3600).to_le_bytes());
+        let aged = pipeline.path("aged");
+        fs::write(&aged, pipeline.sign(b"hkdfguard-dek-delivery-v1\0", aged_bytes)).unwrap();
 
         let cases = [
             ("ENVELOPE_MALFORMED", truncated, DELIVERY_SERVICE),
@@ -2039,7 +2109,7 @@ fn cli_refuses_an_envelope_with_its_reason_and_leaves_the_key_file_alone() {
             ("ENVELOPE_WRONG_DELIVERY_KEY", seal(&pipeline, "other-key", DELIVERY_SERVICE, &vector_ek, &delivery_vector("id"), "60"), DELIVERY_SERVICE),
             ("ENVELOPE_SIGNER_UNTRUSTED", seal(&stranger, "stranger", DELIVERY_SERVICE, &ek, &ek_fingerprint, "60"), DELIVERY_SERVICE),
             ("ENVELOPE_SIGNATURE_INVALID", tampered, DELIVERY_SERVICE),
-            ("ENVELOPE_EXPIRED", seal(&pipeline, "long-lived", DELIVERY_SERVICE, &ek, &ek_fingerprint, "61"), DELIVERY_SERVICE),
+            ("ENVELOPE_EXPIRED", aged, DELIVERY_SERVICE),
             // Pinned, with a KEK, and no delivery key.
             ("DELIVERY_KEY_NOT_FOUND", seal(&pipeline, "no-key", "com.example.delivery.nokey", &vector_ek, &delivery_vector("id"), "60"), "com.example.delivery.nokey"),
             // A service with no pinned signer accepts no envelope.
@@ -2066,6 +2136,186 @@ fn cli_refuses_an_envelope_with_its_reason_and_leaves_the_key_file_alone() {
 
         // And the good one is still good.
         assert_ok(&wrap_envelope_file(&host.key("good.key"), DELIVERY_SERVICE, &good, &[]), "wrap --dek-envelope-file");
+    });
+}
+
+#[test]
+#[serial]
+#[cfg(feature = "delivery")]
+#[cfg_attr(not(hkdfguard_test_paths), ignore = "needs a library that reads its own policy: RUSTFLAGS=\"--cfg hkdfguard_test_paths\" (the test scripts set it)")]
+fn cli_protects_a_sealed_secret_as_it_does_a_plaintext_one() {
+    let pipeline = Pipeline::new();
+    let host = DeliveryHost::new(&[DELIVERY_SERVICE]);
+    with_policy(&host.policy("", &[(DELIVERY_SERVICE, &pipeline.fingerprint)]), || {
+        let (ek, _) = host.create_delivery_key(DELIVERY_SERVICE, "host.ek");
+        let now = unix_now();
+        let seal = |file: &str, name: &str, secret: &[u8], created_at: u64| {
+            pipeline.sealed_secret(file, DELIVERY_SERVICE, name, secret, &ek, (created_at, now + 600))
+        };
+        let opened = |wrapped: &[u8], name: &str| unwrap_secret_via_library(DELIVERY_SERVICE, name, wrapped);
+
+        // To a key file, which the application's own calls open.
+        let cert = seal("cert.sealed", "ssl.certificate", b"pkcs12 passphrase\n", now - 5);
+        let key_file = host.key("cert.pass");
+        let done = protect_envelope(DELIVERY_SERVICE, "ssl.certificate", &cert, &["-kf", path_str(&key_file)]);
+        assert_ok(&done, "protect --secret-envelope-file");
+        assert_eq!(mode_of(&key_file), 0o600);
+        let path = CString::new(path_str(&key_file)).unwrap();
+        let (mut wrapped, mut len) = ([0u8; 510], 510 as c_int);
+        assert_eq!(hkdfguard_open_secret_file(path.as_ptr(), wrapped.as_mut_ptr(), &mut len), status::OK);
+        let secret = (status::OK, b"pkcs12 passphrase\n".to_vec());
+        assert_eq!(opened(&wrapped[..len as usize], "ssl.certificate"), secret, "the newline was sealed, and is kept");
+        assert_eq!(opened(&wrapped[..len as usize], "vault.password").0, status::PAYLOAD_AUTH_FAILED);
+        for output in [stdout_of(&done), stderr_of(&done)] {
+            assert!(!output.contains("passphrase"), "{output}");
+        }
+
+        // An existing key file: not without --force, and that refusal
+        // leaves the sealed secret deliverable. So does a wrong --fingerprint.
+        let before = fs::read(&key_file).unwrap();
+        let next = seal("next.sealed", "ssl.certificate", b"next", now - 4);
+        let to_key_file = ["-kf", path_str(&key_file), "--force"];
+        assert_eq!(protect_envelope(DELIVERY_SERVICE, "ssl.certificate", &next, &to_key_file[..2]).status.code(), Some(1));
+        let wrong = ["-kf", path_str(&key_file), "--force", "--fingerprint", &"ab".repeat(32)];
+        assert_eq!(protect_envelope(DELIVERY_SERVICE, "ssl.certificate", &next, &wrong).status.code(), Some(1));
+        assert_eq!(fs::read(&key_file).unwrap(), before);
+        assert_ok(&protect_envelope(DELIVERY_SERVICE, "ssl.certificate", &next, &to_key_file), "protect --force");
+        assert_ne!(fs::read(&key_file).unwrap(), before);
+        // Once only, and never the older one again.
+        for replay in [&next, &cert] {
+            let before = fs::read(&key_file).unwrap();
+            assert_refused(&protect_envelope(DELIVERY_SERVICE, "ssl.certificate", replay, &to_key_file), "ENVELOPE_REPLAYED");
+            assert_eq!(fs::read(&key_file).unwrap(), before);
+        }
+
+        // From standard input to standard output, under another name whose
+        // order is its own; 256 bytes that end in zeros.
+        let long = [&[b'x'; 250][..], &[0; 6]].concat();
+        let vault = seal("vault.sealed", "vault.password", &long, now - 60);
+        let printed = cli()
+            .args(["protect", "-sn", DELIVERY_SERVICE, "-sid", "vault.password", "--secret-envelope-stdin", "--stdout"])
+            .stdin(Stdio::from(fs::File::open(&vault).unwrap()))
+            .output()
+            .unwrap();
+        assert_ok(&printed, "protect --secret-envelope-stdin --stdout");
+        let payload = STANDARD.decode(stdout_of(&printed).trim_end()).expect("the base64 payload, as for a plaintext secret");
+        assert_eq!(opened(&payload, "vault.password"), (status::OK, long));
+    });
+}
+
+#[test]
+#[serial]
+#[cfg(feature = "delivery")]
+#[cfg_attr(not(hkdfguard_test_paths), ignore = "needs a library that reads its own policy: RUSTFLAGS=\"--cfg hkdfguard_test_paths\" (the test scripts set it)")]
+fn cli_refuses_a_sealed_secret_with_its_reason_and_leaves_the_key_file_alone() {
+    let (pipeline, stranger) = (Pipeline::new(), Pipeline::new());
+    let host = DeliveryHost::new(&[DELIVERY_SERVICE]);
+    with_policy(&host.policy("max_envelope_lifetime_seconds = 120", &[(DELIVERY_SERVICE, &pipeline.fingerprint)]), || {
+        let (ek, ek_fingerprint) = host.create_delivery_key(DELIVERY_SERVICE, "host.ek");
+        let vector_ek = pipeline.path("vector.ek");
+        fs::write(&vector_ek, unhex(&delivery_vector("ek"))).unwrap();
+        let key_file = host.key("existing.pass");
+        assert_ok(&run_protect_stdin(DELIVERY_SERVICE, "pw", b"before", &["-kf", path_str(&key_file)]), "protect --secret-stdin");
+        let before = fs::read(&key_file).unwrap();
+        let now = unix_now();
+        let seal = |p: &Pipeline, file: &str, service: &str, name: &str, ek: &Path, age: u64, expires_at: u64| {
+            p.sealed_secret(file, service, name, b"hunter2", ek, (now - age, expires_at))
+        };
+        let good = seal(&pipeline, "good", DELIVERY_SERVICE, "pw", &ek, 1, now + 600);
+        let mut bytes = fs::read(&good).unwrap();
+        bytes[4000] ^= 1;
+        let tampered = pipeline.path("tampered");
+        fs::write(&tampered, bytes).unwrap();
+        let too_long = pipeline.path("too-long");
+        fs::write(&too_long, vec![b'H'; 20_000]).unwrap();
+        let envelope = pipeline.sealed("dek.envelope", DELIVERY_SERVICE, &ek, &ek_fingerprint, &DELIVERY_DEK);
+
+        for (reason, sealed) in [
+            ("ENVELOPE_MALFORMED", &too_long),
+            ("ENVELOPE_MALFORMED", &envelope),
+            ("ENVELOPE_WRONG_SERVICE", &seal(&pipeline, "svc", "com.example.delivery.other", "pw", &ek, 1, now + 600)),
+            ("ENVELOPE_WRONG_SECRET", &seal(&pipeline, "name", DELIVERY_SERVICE, "pw2", &ek, 1, now + 600)),
+            ("ENVELOPE_WRONG_DELIVERY_KEY", &seal(&pipeline, "key", DELIVERY_SERVICE, "pw", &vector_ek, 1, now + 600)),
+            ("ENVELOPE_SIGNER_UNTRUSTED", &seal(&stranger, "stranger", DELIVERY_SERVICE, "pw", &ek, 1, now + 600)),
+            ("ENVELOPE_SIGNATURE_INVALID", &tampered),
+            ("ENVELOPE_EXPIRED", &seal(&pipeline, "expired", DELIVERY_SERVICE, "pw", &ek, 60, now)),
+            ("ENVELOPE_EXPIRED", &seal(&pipeline, "old", DELIVERY_SERVICE, "pw", &ek, 120, now + 6000)),
+        ] {
+            let refused = protect_envelope(DELIVERY_SERVICE, "pw", sealed, &["-kf", path_str(&key_file), "--force"]);
+            assert_refused(&refused, reason);
+            assert!(stdout_of(&refused).is_empty() && stderr_of(&refused).contains("nothing was written"), "{}", stderr_of(&refused));
+            assert_eq!(fs::read(&key_file).unwrap(), before, "{reason}: the key file is untouched");
+        }
+        assert!(!host.delivery.path().join(format!("state/{DELIVERY_SERVICE}@pw.state")).exists(), "a refused one is not recorded");
+
+        // Each file given to the other command: the refusal says which to use.
+        let misplaced = protect_envelope(DELIVERY_SERVICE, "pw", &envelope, &["--stdout"]);
+        assert!(stderr_of(&misplaced).contains("wrap --dek-envelope-file"), "{}", stderr_of(&misplaced));
+        let misplaced = wrap_envelope_file(&host.key("dek.key"), DELIVERY_SERVICE, &good, &[]);
+        assert_refused(&misplaced, "ENVELOPE_MALFORMED");
+        assert!(stderr_of(&misplaced).contains("protect --secret-envelope-file"), "{}", stderr_of(&misplaced));
+
+        assert_ok(&protect_envelope(DELIVERY_SERVICE, "pw", &good, &["-kf", path_str(&key_file), "--force"]), "the good one");
+        let link = pipeline.path("link");
+        std::os::unix::fs::symlink(&good, &link).unwrap();
+        assert!(stderr_of(&protect_envelope(DELIVERY_SERVICE, "pw", &link, &["--stdout"])).contains("symlink"));
+
+        // attach-signature completes one, and says which bytes it wants.
+        let signed = fs::read(&good).unwrap();
+        let (body, signature) = signed.split_at(signed.len() - 4627);
+        let (body_file, signature_file, out) = (pipeline.path("body"), pipeline.path("sig"), pipeline.path("completed"));
+        fs::write(&body_file, body).unwrap();
+        fs::write(&signature_file, signature).unwrap();
+        let attached =
+            run(&["attach-signature", "--envelope", path_str(&body_file), "--signature", path_str(&signature_file), "--out", path_str(&out)]);
+        assert_ok(&attached, "attach-signature");
+        assert_eq!(fs::read(&out).unwrap(), signed);
+    });
+    for args in [
+        &["protect", "-sn", "s", "-sid", "n", "--stdout", "--secret-envelope-stdin", "--base64"][..],
+        &["protect", "-sn", "s", "-sid", "n", "--stdout", "--secret-envelope-stdin", "--secret-stdin"],
+        &["protect", "-sn", "s", "-sid", "n", "--stdout", "--secret-envelope-stdin", "--secret-envelope-file", "f"],
+        &["protect", "-sn", "s", "-sid", "n", "--stdout", "--secret-envelope-file"],
+        &["wrap", "-sn", "s", "-kf", "k", "--secret-envelope-stdin"],
+    ] {
+        assert_eq!(run(args).status.code(), Some(2), "{args:?}");
+    }
+}
+
+#[test]
+#[serial]
+#[cfg(feature = "delivery")]
+#[cfg_attr(not(hkdfguard_test_paths), ignore = "needs a library that reads its own policy: RUSTFLAGS=\"--cfg hkdfguard_test_paths\" (the test scripts set it)")]
+fn cli_refuses_a_plaintext_secret_where_the_policy_requires_a_sealed_one_before_reading_it() {
+    let pipeline = Pipeline::new();
+    let free_service = "com.example.delivery.free";
+    let host = DeliveryHost::new(&[DELIVERY_SERVICE, free_service]);
+    let line = format!("require_signed_secrets = [\"{DELIVERY_SERVICE}\"]");
+    with_policy(&host.policy(&line, &[(DELIVERY_SERVICE, &pipeline.fingerprint)]), || {
+        // As for `wrap`: a pipe nobody writes to or closes.
+        let mut child = cli()
+            .args(["protect", "-sn", "Com.Example.Delivery", "-sid", "pw", "--secret-stdin", "--stdout"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let held_open = child.stdin.take().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while child.try_wait().unwrap().is_none() {
+            assert!(std::time::Instant::now() < deadline, "protect read the secret it must refuse");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        drop(held_open);
+        let refused = child.wait_with_output().unwrap();
+        assert_refused(&refused, "SIGNED_DELIVERY_REQUIRED");
+        assert!(stderr_of(&refused).contains("require_signed_secrets") && refused.stdout.is_empty(), "{}", stderr_of(&refused));
+        // Its DEK, and another service's secret: as before.
+        assert_ok(&run_wrap_stdin(&host.key("dek.key"), DELIVERY_SERVICE, &DELIVERY_DEK, &[]), "wrap --dek-stdin");
+        assert_ok(&run_protect_stdin(free_service, "pw", b"x", &["--stdout"]), "protect for another service");
+        let (ek, _) = host.create_delivery_key(DELIVERY_SERVICE, "host.ek");
+        let sealed = pipeline.sealed_secret("s", DELIVERY_SERVICE, "pw", b"x", &ek, (unix_now(), unix_now() + 60));
+        assert_ok(&protect_envelope(DELIVERY_SERVICE, "pw", &sealed, &["--stdout"]), "protect --secret-envelope-file");
     });
 }
 
@@ -2307,6 +2557,12 @@ fn without_the_delivery_feature_plaintext_wrap_works_and_an_envelope_is_unsuppor
             .unwrap();
         assert_refused(&o, "DELIVERY_UNSUPPORTED");
         assert!(!dir.path().join("other.key").exists());
+        // So for `protect`.
+        assert!(run_protect_stdin("com.example.nodelivery", "pw", b"x", &["--stdout"]).status.success());
+        let sealed = envelope.to_str().unwrap();
+        let o = run(&["protect", "-sn", "com.example.nodelivery", "-sid", "pw", "--stdout", "--secret-envelope-file", sealed]);
+        assert_refused(&o, "DELIVERY_UNSUPPORTED");
+        assert!(o.stdout.is_empty());
     });
     // A policy that requires signed delivery is invalid in this build.
     let dir = tempdir().unwrap();

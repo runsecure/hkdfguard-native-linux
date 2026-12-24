@@ -150,7 +150,9 @@ extern "C" {
 /* ---- Envelope delivery (-128..-143), common to all platforms ----
  * Reason codes of the `hkdfguard` command-line tool's signed, ML-KEM-
  * encrypted DEK delivery (`wrap --dek-envelope-*`, `delivery-key`,
- * `seal-dek`; docs/specs/dek-delivery-v1.md). NO FUNCTION IN THIS HEADER
+ * `seal-dek`; docs/specs/dek-delivery-v1.md) and of its delivery of
+ * sealed secrets (`protect --secret-envelope-*`;
+ * docs/specs/secret-delivery-v1.md). NO FUNCTION IN THIS HEADER
  * RETURNS ANY OF THEM: envelope delivery is a feature of the tool, not of
  * the C ABI. They are defined here so that the tool's messages and the
  * audit records (the `reason` of event 2012) use one name and one number
@@ -162,11 +164,12 @@ extern "C" {
 #define HKDFGUARD_ERR_ENVELOPE_WRONG_DELIVERY_KEY (-132) /* CLI reason code: no function returns it. Sealed to a key that is not this service's current or previous one */
 #define HKDFGUARD_ERR_ENVELOPE_SIGNER_UNTRUSTED (-133)   /* CLI reason code: no function returns it. The signer is not pinned for this service */
 #define HKDFGUARD_ERR_ENVELOPE_SIGNATURE_INVALID (-134)  /* CLI reason code: no function returns it. The signature does not verify */
-#define HKDFGUARD_ERR_ENVELOPE_EXPIRED (-135)            /* CLI reason code: no function returns it. Expired, not yet valid, or a lifetime longer than the policy allows */
+#define HKDFGUARD_ERR_ENVELOPE_EXPIRED (-135)            /* CLI reason code: no function returns it. Past the sender's expiry, not yet valid, or older than the policy allows */
 #define HKDFGUARD_ERR_ENVELOPE_REPLAYED (-136)           /* CLI reason code: no function returns it. Already accepted, or older than one already accepted */
-#define HKDFGUARD_ERR_ENVELOPE_AUTH_FAILED (-137)        /* CLI reason code: no function returns it. The DEK failed AES-GCM authentication after decapsulation */
-#define HKDFGUARD_ERR_SIGNED_DELIVERY_REQUIRED (-138)    /* CLI reason code: no function returns it. A plaintext DEK was refused by the policy's require_signed_delivery */
-/* -139..-143 reserved. */
+#define HKDFGUARD_ERR_ENVELOPE_AUTH_FAILED (-137)        /* CLI reason code: no function returns it. The DEK or secret failed AES-GCM authentication after decapsulation */
+#define HKDFGUARD_ERR_SIGNED_DELIVERY_REQUIRED (-138)    /* CLI reason code: no function returns it. A plaintext DEK or secret was refused by the policy's require_signed_delivery or require_signed_secrets */
+#define HKDFGUARD_ERR_ENVELOPE_WRONG_SECRET (-139)       /* CLI reason code: no function returns it. Sealed under another secret name */
+/* -140..-143 reserved. */
 
 /*
  * Opt-in hardening of the *calling process* against memory disclosure:

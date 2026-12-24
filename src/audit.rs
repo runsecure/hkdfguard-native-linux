@@ -72,6 +72,10 @@ pub(crate) enum Op {
     #[cfg_attr(not(feature = "delivery"), allow(dead_code))]
     DeliveryKeyRetire,
     WrapPlaintextRefused,
+    /// `protect` from a sealed secret.
+    #[cfg_attr(not(feature = "delivery"), allow(dead_code))]
+    ProtectEnvelope,
+    ProtectPlaintextRefused,
 }
 
 impl Op {
@@ -108,6 +112,9 @@ impl Op {
             Op::DeliveryKeyRotate => "delivery_key_rotate",
             Op::DeliveryKeyRetire => "delivery_key_retire",
             Op::WrapPlaintextRefused => "wrap_plaintext_refused",
+            // docs/specs/secret-delivery-v1.md §11.
+            Op::ProtectEnvelope => "protect_envelope",
+            Op::ProtectPlaintextRefused => "protect_plaintext_refused",
         }
     }
 }
@@ -145,6 +152,9 @@ pub(crate) const DELIVERY_KEY_CHANGED: u32 = 1014;
 pub(crate) const DEK_WRAPPED_FROM_ENVELOPE: u32 = 1015;
 // Re-wrapping (docs/specs/aead-sessions-v1.md §17.7).
 pub(crate) const DEK_REWRAPPED: u32 = 1016;
+// A sealed secret (docs/specs/secret-delivery-v1.md §11).
+#[cfg_attr(not(feature = "delivery"), allow(dead_code))]
+pub(crate) const SECRET_WRAPPED_FROM_ENVELOPE: u32 = 1017;
 pub(crate) const ACCESS_DENIED: u32 = 2000;
 pub(crate) const KEK_INVALID: u32 = 2002;
 pub(crate) const INTEGRITY_FAILURE: u32 = 2003;
@@ -482,42 +492,80 @@ pub(crate) fn envelope_wrapped(service: &str, envelope: &EnvelopeFields<'_>, pay
     );
 }
 
+/// The secret `secret` was wrapped from a sealed one, and that recorded.
+#[cfg(feature = "delivery")]
+pub(crate) fn sealed_secret_wrapped(service: &str, secret: &str, envelope: &EnvelopeFields<'_>, payload: &[u8]) {
+    let (provider, fingerprint, created) = payload_fields(payload);
+    emit(
+        Severity::Info,
+        SECRET_WRAPPED_FROM_ENVELOPE,
+        &format!(
+            "op={} result=OK service={} secret={} delivery=envelope {} provider={provider} kek_fingerprint={fingerprint} payload_sha256={}{created}",
+            Op::ProtectEnvelope.name(),
+            quote(service.as_bytes()),
+            quote(secret.as_bytes()),
+            envelope.render(),
+            hex(&Sha256::digest(payload))
+        ),
+        "secret wrapped from a sealed secret",
+    );
+}
+
 /// An envelope for `service` was refused for `reason`, one of the envelope
 /// reason codes. `envelope` holds its public fields when it parsed --
 /// the signer's fingerprint even when that signer is not pinned, so an
 /// attempt by an unknown signer is visible.
 #[cfg(feature = "delivery")]
 pub(crate) fn envelope_refused(service: &str, reason: i32, envelope: Option<&EnvelopeFields<'_>>) {
+    let fields = envelope
+        .map(|e| format!(" envelope_service={} {}", quote(e.envelope_service.as_bytes()), e.render()))
+        .unwrap_or_default();
+    delivery_refused(Op::WrapEnvelope, &format!("service={}", quote(service.as_bytes())), reason, &fields, "envelope", "DEK");
+}
+
+/// A sealed secret for `service` and the name `secret` was refused:
+/// [`envelope_refused`], with the name asked for and, once it parsed, the
+/// name it was sealed under.
+#[cfg(feature = "delivery")]
+pub(crate) fn sealed_secret_refused(service: &str, secret: &str, reason: i32, sealed: Option<(&str, &EnvelopeFields<'_>)>) {
+    let fields = sealed
+        .map(|(name, e)| {
+            format!(
+                " envelope_service={} envelope_secret={} {}",
+                quote(e.envelope_service.as_bytes()),
+                quote(name.as_bytes()),
+                e.render()
+            )
+        })
+        .unwrap_or_default();
+    let subject = format!("service={} secret={}", quote(service.as_bytes()), quote(secret.as_bytes()));
+    delivery_refused(Op::ProtectEnvelope, &subject, reason, &fields, "sealed secret", "secret");
+}
+
+/// Event 2012. `noun` is what was refused, `content` what it carries.
+#[cfg(feature = "delivery")]
+fn delivery_refused(op: Op, subject: &str, reason: i32, fields: &str, noun: &str, content: &str) {
+    let authentication = format!("its {content} failed authentication after decapsulation");
     let (severity, meaning) = match reason {
         status::ENVELOPE_SIGNER_UNTRUSTED => (Severity::Error, "its signer is not pinned for this service in the policy"),
         status::ENVELOPE_SIGNATURE_INVALID => (Severity::Error, "its signature does not verify"),
         status::ENVELOPE_REPLAYED => (Severity::Error, "it was accepted before, or is older than one that was"),
-        status::ENVELOPE_AUTH_FAILED => (Severity::Error, "its DEK failed authentication after decapsulation"),
-        status::ENVELOPE_MALFORMED => (Severity::Warning, "it is not an envelope this version understands"),
+        status::ENVELOPE_AUTH_FAILED => (Severity::Error, authentication.as_str()),
+        status::ENVELOPE_MALFORMED => (Severity::Warning, "it is not one this version understands"),
         status::ENVELOPE_WRONG_SERVICE => (Severity::Warning, "it was sealed for another service"),
+        status::ENVELOPE_WRONG_SECRET => (Severity::Warning, "it was sealed under another secret name"),
         status::ENVELOPE_WRONG_DELIVERY_KEY => {
             (Severity::Warning, "it was sealed to a key that is not this service's current or previous delivery key")
         }
-        status::ENVELOPE_EXPIRED => {
-            (Severity::Warning, "it has expired, is not yet valid, or lives longer than the policy allows")
-        }
+        status::ENVELOPE_EXPIRED => (Severity::Warning, "it has expired, is not yet valid, or is older than the policy allows"),
         status::DELIVERY_KEY_NOT_FOUND => (Severity::Warning, "the service has no delivery key on this host"),
         _ => (Severity::Warning, "it could not be accepted"),
     };
-    let fields = envelope
-        .map(|e| format!(" envelope_service={} {}", quote(e.envelope_service.as_bytes()), e.render()))
-        .unwrap_or_default();
     emit(
         severity,
         ENVELOPE_REFUSED,
-        &format!(
-            "op={} result={}({reason}) service={} reason={}{fields}",
-            Op::WrapEnvelope.name(),
-            code_name(reason),
-            quote(service.as_bytes()),
-            code_name(reason)
-        ),
-        &format!("envelope refused: {meaning}; nothing was unwrapped or written"),
+        &format!("op={} result={}({reason}) {subject} reason={}{fields}", op.name(), code_name(reason), code_name(reason)),
+        &format!("{noun} refused: {meaning}; nothing was unwrapped or written"),
     );
 }
 
@@ -535,6 +583,24 @@ pub(crate) fn plaintext_delivery_refused(service: &str) {
             quote(service.as_bytes())
         ),
         "plaintext DEK delivery refused: the policy's require_signed_delivery covers this service; the DEK was not read",
+    );
+}
+
+/// `protect` was given a plaintext secret for a service the policy's
+/// `require_signed_secrets` covers, and refused it before reading it.
+pub(crate) fn plaintext_secret_refused(service: &str, secret: &str) {
+    emit(
+        Severity::Warning,
+        PLAINTEXT_DELIVERY_REFUSED,
+        &format!(
+            "op={} result={}({}) service={} secret={}",
+            Op::ProtectPlaintextRefused.name(),
+            code_name(status::SIGNED_DELIVERY_REQUIRED),
+            status::SIGNED_DELIVERY_REQUIRED,
+            quote(service.as_bytes()),
+            quote(secret.as_bytes())
+        ),
+        "plaintext secret refused: the policy's require_signed_secrets covers this service; the secret was not read",
     );
 }
 
@@ -597,7 +663,8 @@ pub(crate) fn operation_failed(op: Op, service: &str, code: i32) {
                     | Op::EncryptWrapped
                     | Op::DecryptWrapped
                     | Op::SessionRefresh
-                    | Op::WrapEnvelope) {
+                    | Op::WrapEnvelope
+                    | Op::ProtectEnvelope) {
                 return;
             }
             let meaning = match code {
@@ -629,7 +696,7 @@ pub(crate) fn operation_failed(op: Op, service: &str, code: i32) {
         // trusted, or is not one this library wrote: someone may have
         // replaced it.
         status::FILE_UNTRUSTED | status::FILE_MALFORMED
-            if matches!(op, Op::WrapEnvelope | Op::DeliveryKeyCreate | Op::DeliveryKeyRotate | Op::DeliveryKeyRetire) =>
+            if matches!(op, Op::WrapEnvelope | Op::ProtectEnvelope | Op::DeliveryKeyCreate | Op::DeliveryKeyRotate | Op::DeliveryKeyRetire) =>
         {
             (
                 INTEGRITY_FAILURE,
@@ -1360,6 +1427,7 @@ pub(crate) fn code_name(code: i32) -> &'static str {
         status::ENVELOPE_REPLAYED => "ENVELOPE_REPLAYED",
         status::ENVELOPE_AUTH_FAILED => "ENVELOPE_AUTH_FAILED",
         status::SIGNED_DELIVERY_REQUIRED => "SIGNED_DELIVERY_REQUIRED",
+        status::ENVELOPE_WRONG_SECRET => "ENVELOPE_WRONG_SECRET",
         _ => "UNKNOWN",
     }
 }

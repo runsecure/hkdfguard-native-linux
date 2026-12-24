@@ -29,15 +29,15 @@ fn vectors() -> &'static Value {
     })
 }
 
-fn hexs(bytes: &[u8]) -> String {
+pub(super) fn hexs(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn arr<const N: usize>(value: &Value) -> [u8; N] {
+pub(super) fn arr<const N: usize>(value: &Value) -> [u8; N] {
     unhex(value.as_str()).try_into().unwrap_or_else(|v: Vec<u8>| panic!("expected {N} bytes, got {}", v.len()))
 }
 
-fn vector_dek() -> [u8; 32] {
+pub(super) fn vector_dek() -> [u8; 32] {
     arr(&vectors()["dek"])
 }
 /// `seed` sealed under `service`'s KEK, from a copy (the library seals the
@@ -46,38 +46,38 @@ fn wrap_seed(service: &str, seed: &[u8; 64]) -> Vec<u8> {
     crypto::wrap_delivery_seed(service, &mut seed.clone(), &mut [[0; 32]; 2]).unwrap()
 }
 
-fn vector_delivery_seed() -> [u8; 64] {
+pub(super) fn vector_delivery_seed() -> [u8; 64] {
     arr(&vectors()["delivery_key"]["seed"])
 }
-fn vector_ek() -> Box<[u8; EK_LEN]> {
+pub(super) fn vector_ek() -> Box<[u8; EK_LEN]> {
     Box::new(arr(&vectors()["delivery_key"]["ek"]))
 }
-fn vector_signer_seed() -> [u8; 32] {
+pub(super) fn vector_signer_seed() -> [u8; 32] {
     arr(&vectors()["signer"]["seed"])
 }
-fn vector_signer_fingerprint() -> String {
+pub(super) fn vector_signer_fingerprint() -> String {
     vectors()["signer"]["fingerprint"].as_str().to_string()
 }
-fn vector_now() -> u64 {
+pub(super) fn vector_now() -> u64 {
     vectors()["host"]["now"].as_i64() as u64
 }
 
-const ORDERS: &str = "com.company.orders";
+pub(super) const ORDERS: &str = "com.company.orders";
 
-fn chmod(path: &Path, mode: u32) {
+pub(super) fn chmod(path: &Path, mode: u32) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
 }
 
 /// A host: a delivery directory, a policy naming it, and the Ephemeral
 /// provider's KEK for each service used.
-struct Host {
+pub(super) struct Host {
     dir: tempfile::TempDir,
     _policy: TestPolicy,
 }
 
 impl Host {
     /// `delivery` is extra `[delivery]` lines; `pinned` the pinned signers.
-    fn new(delivery: &str, pinned: &[(&str, &[String])]) -> Host {
+    pub(super) fn new(delivery: &str, pinned: &[(&str, &[String])]) -> Host {
         let dir = crate::secure_file::private_tempdir();
         std::fs::create_dir(dir.path().join("state")).unwrap();
         chmod(&dir.path().join("state"), 0o700);
@@ -85,7 +85,7 @@ impl Host {
         Host { dir, _policy: policy }
     }
 
-    fn policy_text(dir: &Path, delivery: &str, pinned: &[(&str, &[String])]) -> String {
+    pub(super) fn policy_text(dir: &Path, delivery: &str, pinned: &[(&str, &[String])]) -> String {
         let mut text = format!(
             "preferred_order = [\"external-secret\", \"ephemeral\"]\n[selection]\nmode = \"prefer\"\n[delivery]\nkey_dir = \
              \"{}\"\n{delivery}\n[delivery.pinned_signers]\n",
@@ -100,7 +100,7 @@ impl Host {
 
     /// The vector signer pinned for `services`, each with a KEK and the
     /// vector delivery key.
-    fn with_vector_key(services: &[&str]) -> Host {
+    pub(super) fn with_vector_key(services: &[&str]) -> Host {
         let fingerprint = [vector_signer_fingerprint()];
         let pinned: Vec<(&str, &[String])> = services.iter().map(|s| (*s, &fingerprint[..])).collect();
         let host = Host::new("", &pinned);
@@ -111,13 +111,13 @@ impl Host {
         host
     }
 
-    fn path(&self, name: &str) -> PathBuf {
+    pub(super) fn path(&self, name: &str) -> PathBuf {
         self.dir.path().join(name)
     }
 
     /// Writes a delivery key file for `seed`, sealed under the service's
     /// KEK, as `<service>.<suffix>`, and the lock file with it.
-    fn install_key(&self, service: &str, seed: &[u8; 64], suffix: &str) -> [u8; 32] {
+    pub(super) fn install_key(&self, service: &str, seed: &[u8; 64], suffix: &str) -> [u8; 32] {
         let file = DeliveryKeyFile {
             created_at: 1_797_000_000,
             ek: Box::new(seal::delivery_ek_from_seed(seed)),
@@ -127,32 +127,32 @@ impl Host {
         file.id()
     }
 
-    fn write_private(&self, name: &str, bytes: &[u8]) {
+    pub(super) fn write_private(&self, name: &str, bytes: &[u8]) {
         let path = self.path(name);
         let _ = std::fs::remove_file(&path);
         std::fs::write(&path, bytes).unwrap();
         chmod(&path, 0o400);
     }
 
-    fn state(&self, service: &str) -> Option<ReplayState> {
+    pub(super) fn state(&self, service: &str) -> Option<ReplayState> {
         std::fs::read(self.path(&format!("state/{service}.state"))).ok().map(|b| ReplayState::from_bytes(&b).unwrap())
     }
 }
 
 /// An envelope sealed to the vector delivery key and signed (deterministically)
 /// by the vector signer, unless a field says otherwise.
-struct Sealed {
-    service: String,
-    envelope_id: [u8; 16],
-    created_at: u64,
-    expires_at: u64,
-    ek: Box<[u8; EK_LEN]>,
-    signer_seed: [u8; 32],
-    dek: [u8; 32],
+pub(super) struct Sealed {
+    pub(super) service: String,
+    pub(super) envelope_id: [u8; 16],
+    pub(super) created_at: u64,
+    pub(super) expires_at: u64,
+    pub(super) ek: Box<[u8; EK_LEN]>,
+    pub(super) signer_seed: [u8; 32],
+    pub(super) dek: [u8; 32],
 }
 
 impl Sealed {
-    fn new(service: &str, id: u8) -> Sealed {
+    pub(super) fn new(service: &str, id: u8) -> Sealed {
         Sealed {
             service: service.to_string(),
             envelope_id: [id; 16],
@@ -164,7 +164,7 @@ impl Sealed {
         }
     }
 
-    fn unsigned(&self) -> Vec<u8> {
+    pub(super) fn unsigned(&self) -> Vec<u8> {
         seal::seal_unsigned(&SealInputs {
             service: &self.service,
             ek: &self.ek,
@@ -179,7 +179,7 @@ impl Sealed {
         .unwrap()
     }
 
-    fn bytes(&self) -> Vec<u8> {
+    pub(super) fn bytes(&self) -> Vec<u8> {
         let mut envelope = self.unsigned();
         let signature = seal::sign(&self.signer_seed, &format::message(&envelope), &[0; 32]);
         envelope.extend_from_slice(&signature);
@@ -192,7 +192,7 @@ fn deliver(service: &str, envelope: &[u8]) -> Result<(Vec<u8>, PendingDelivery),
 }
 
 /// Delivers and commits, as `wrap` does once the key file is written.
-fn accept(service: &str, envelope: &[u8]) -> Vec<u8> {
+pub(super) fn accept(service: &str, envelope: &[u8]) -> Vec<u8> {
     let (wrapped, pending) = deliver(service, envelope).unwrap_or_else(|e| panic!("refused: {} ({})", e.message, e.status));
     pending.commit().unwrap();
     wrapped
@@ -202,7 +202,7 @@ fn refused(service: &str, envelope: &[u8]) -> AdminError {
     deliver(service, envelope).map(|_| ()).expect_err("the envelope was accepted")
 }
 
-fn reason(service: &str, envelope: &[u8]) -> &'static str {
+pub(super) fn reason(service: &str, envelope: &[u8]) -> &'static str {
     audit::code_name(refused(service, envelope).status)
 }
 
@@ -548,7 +548,7 @@ fn a_refusal_at_steps_1_to_7_reaches_no_provider() {
         ),
         (Sealed { signer_seed: other_signer, ..Sealed::new(ORDERS, 0x35) }.bytes(), "ENVELOPE_SIGNER_UNTRUSTED"),
         (bad_signature, "ENVELOPE_SIGNATURE_INVALID"),
-        (Sealed { expires_at: vector_now() + 7200, ..Sealed::new(ORDERS, 0x36) }.bytes(), "ENVELOPE_EXPIRED"),
+        (Sealed { created_at: vector_now() - 3600, ..Sealed::new(ORDERS, 0x36) }.bytes(), "ENVELOPE_EXPIRED"),
         (first.bytes(), "ENVELOPE_REPLAYED"),
     ];
     for (envelope, expected) in refusals {
@@ -589,14 +589,42 @@ fn each_time_condition_holds_exactly_at_its_boundary() {
     // now < expires_at.
     check(now - 60, now + 1, true, "");
     check(now - 60, now, false, "has expired");
-    // expires_at - created_at <= T.
-    check(now - 10, now - 10 + t, true, "");
-    check(now - 10, now - 10 + t + 1, false, "lifetime");
+    // now < created_at + T, whatever expires_at says.
+    check(now - t + 1, now + 600, true, "");
+    check(now - t, now + 600, false, "too old");
+    // A lifetime over T is no reason to refuse while it is young.
+    check(now - 10, now + 86_390, true, "");
+    // Where both limits have passed, the sender's is named.
+    check(now - t, now, false, "has expired");
+}
+
+// Each refusal names what the operator needs (secret-delivery-v1 §6.1).
+#[test]
+#[serial]
+fn each_time_refusal_names_its_times_and_its_setting() {
+    let _host = Host::with_vector_key(&[ORDERS]);
+    let now = vector_now();
+    let _now = test_seams::set_now(now);
+    let message = |id: u8, created_at: u64, expires_at: u64| {
+        let e = refused(ORDERS, &Sealed { created_at, expires_at, ..Sealed::new(ORDERS, id) }.bytes());
+        assert_eq!(e.status, status::ENVELOPE_EXPIRED);
+        e.message
+    };
+    let clock = now.to_string();
+    for (message, needles) in [
+        (message(1, now + 301, now + 900), [(now + 301).to_string(), clock.clone(), "delivery.clock_skew_seconds".into()]),
+        (message(2, now - 100, now - 1), [(now - 1).to_string(), clock, "--expires-in".into()]),
+        (message(3, now - 4000, now + 900), ["4000".into(), "3600".into(), "delivery.max_envelope_lifetime_seconds".into()]),
+    ] {
+        for needle in needles {
+            assert!(message.contains(&needle), "{needle}: {message}");
+        }
+    }
 }
 
 #[test]
 #[serial]
-fn the_policy_sets_the_lifetime_and_the_skew() {
+fn the_policy_sets_the_greatest_age_and_the_skew() {
     let fingerprint = [vector_signer_fingerprint()];
     let host = Host::new("max_envelope_lifetime_seconds = 60\nclock_skew_seconds = 0", &[(ORDERS, &fingerprint[..])]);
     provider::create_kek(ORDERS).unwrap();
@@ -604,7 +632,8 @@ fn the_policy_sets_the_lifetime_and_the_skew() {
     let now = vector_now();
     let _now = test_seams::set_now(now);
     assert!(deliver(ORDERS, &Sealed { created_at: now, expires_at: now + 60, ..Sealed::new(ORDERS, 0x51) }.bytes()).is_ok());
-    assert_eq!(reason(ORDERS, &Sealed { created_at: now, expires_at: now + 61, ..Sealed::new(ORDERS, 0x52) }.bytes()), "ENVELOPE_EXPIRED");
+    assert!(deliver(ORDERS, &Sealed { created_at: now - 59, expires_at: now + 600, ..Sealed::new(ORDERS, 0x54) }.bytes()).is_ok());
+    assert_eq!(reason(ORDERS, &Sealed { created_at: now - 60, expires_at: now + 600, ..Sealed::new(ORDERS, 0x52) }.bytes()), "ENVELOPE_EXPIRED");
     assert_eq!(reason(ORDERS, &Sealed { created_at: now + 1, expires_at: now + 30, ..Sealed::new(ORDERS, 0x53) }.bytes()), "ENVELOPE_EXPIRED");
 }
 

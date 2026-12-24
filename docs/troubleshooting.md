@@ -10,7 +10,7 @@
 - [Unwrap says the payload is malformed or unsupported (-10, -12)](#unwrap-says-the-payload-is-malformed-or-unsupported--10--12)
 - [The key file is refused as untrusted (-39)](#the-key-file-is-refused-as-untrusted--39)
 - [The key file is outside the allowed folders (-40)](#the-key-file-is-outside-the-allowed-folders--40)
-- [Envelope delivery (-128 to -138)](#envelope-delivery--128-to--138)
+- [Envelope delivery (-128 to -139)](#envelope-delivery--128-to--139)
 - [Other problems](#other-problems)
 
 ## First: find out why
@@ -365,17 +365,20 @@ policy's `deployer_groups` doesn't exist on this host, is over-broad
 be. The library's log names the group. Create it, choose a dedicated group,
 or fix NSS (LDAP, sssd) if lookups are failing.
 
-## Envelope delivery (-128 to -138)
+## Envelope delivery (-128 to -139)
 
 These are the reason codes of `hkdfguard wrap --dek-envelope-stdin |
 --dek-envelope-file` and the delivery commands
-([usage.md](usage.md#delivering-a-dek-in-an-envelope)). No C function
+([usage.md](usage.md#delivering-a-dek-in-an-envelope)), and of `hkdfguard
+protect --secret-envelope-stdin | --secret-envelope-file`, whose messages
+say "the sealed secret" where these say "the envelope"
+([usage.md](usage.md#delivering-a-sealed-secret)). No C function
 returns them: they appear in the CLI's messages and in the audit trail.
 When the host refuses an envelope, the CLI exits `1` and says why, then the
 code's name and meaning in parentheses, and that nothing was written:
 
 ```
-error: the envelope was not accepted: the envelope has expired: it expired at 1797350400, and this host's clock is 1797354010 (ENVELOPE_EXPIRED: the envelope has expired, is not yet valid, or lives longer than the policy allows); nothing was written
+error: the envelope was not accepted: the envelope has expired: it expired at 1797350400, as its sender's --expires-in set, and this host's clock is 1797354010 (ENVELOPE_EXPIRED: it has expired, is not yet valid, or is older than the policy allows); nothing was written
 ```
 
 Each refusal is also audit event 2012, with the reason and, when the
@@ -394,6 +397,7 @@ again, until it expires.
 | -129 | `this service has no delivery key to rotate`, `no previous delivery key to retire`, `has no previous delivery key on this host` (`delivery-key show --previous`), or `previous delivery key is ..., not ...; nothing was removed` | `delivery-key rotate` before `create`, or `delivery-key retire` with a fingerprint that is not the previous key's | Create the key first; for `retire`, pass the previous key's fingerprint as `rotate` printed it (the message shows it) |
 | -130 `ENVELOPE_MALFORMED` | `this is not a delivery envelope: it is N bytes, and an envelope is 8920 to 9047 bytes` | The file is not a whole envelope. Most often it was base64-encoded or had a newline added on the way (an envelope is raw binary), was truncated, is the *unsigned* envelope that `attach-signature` was never run on, or is another file altogether, such as a plaintext DEK | Deliver the file `seal-dek` (or `attach-signature`) wrote, byte for byte: compare its size and `sha256sum` at both ends. Decode it if your transport encoded it |
 | -130 | `it does not start with "HKDE"`, `its version is ...`, `its suite is ...`, `its service name ...` | Not an envelope, a damaged one, or one from a newer HKDFGuard than this host has | As above; for a version or suite this library doesn't know, upgrade the host |
+| -130 | `it starts as a sealed secret does: deliver it with protect --secret-envelope-file`, or `it starts as a DEK's envelope does: deliver it with wrap --dek-envelope-file` | The file was given to the other command | Use the command the message names |
 | -130 | `this is not an unsigned delivery envelope` (from `attach-signature`) | `--envelope` is not the file `seal-dek --unsigned` wrote to `--out`: the message or `mu` file was passed instead, or an envelope that is already signed | Pass the unsigned envelope |
 | -131 `ENVELOPE_WRONG_SERVICE` | `the envelope was sealed for service "...", not "..."` | The `--service-name` given to `wrap` is not the one given to `seal-dek`, or the envelope went to the wrong service's deployment | Deliver it to the service it names, or seal a new envelope with the right `--service-name` |
 | -132 `ENVELOPE_WRONG_DELIVERY_KEY` | `the envelope was sealed to delivery key ..., which is not this service's current or previous delivery key (...)` | The pipeline sealed to another host's key or another service's, or to a key this host no longer has: rotated and then retired, or lost with the delivery directory and created anew | The message lists the fingerprints this host accepts. Read the current public key again with `sudo hkdfguard delivery-key create -sn <service> --public-key-out <path>` (it generates nothing when a key exists), give it and its fingerprint to the pipeline, and seal again |
@@ -401,9 +405,9 @@ again, until it expires.
 | -133 | `the envelope's signer, ..., is not pinned for this service in [delivery.pinned_signers]` | The envelope was signed by a key the policy does not pin for this service: a new or rotated pipeline key not yet pinned, a key pinned for another service only, a pin that was removed, or someone else's key | If the fingerprint is your pipeline's, add it to the service's list. If you don't recognise it, someone tried to deliver a DEK of their own: the audit record (2012, error) has the caller and the fingerprint |
 | -134 `ENVELOPE_SIGNATURE_INVALID` | `the envelope's signature does not verify under its signer's key (...)` (from `wrap`) | The envelope was changed after it was signed, or damaged on the way | Deliver the original file again, or seal a new one. Unexplained, treat it as tampering |
 | -134 | `the signature does not verify under the envelope's signer key (...); nothing was written` (from `attach-signature`) | The external signer used a non-empty context string, signed something other than the message or `mu` that `seal-dek` wrote, used a pre-hash (HashML-DSA) mode, or is not the key given to `seal-dek` as `--signer-public-key` | Sign `--message-out`, or `--mu-out` as an externally computed `mu`, with ML-DSA-87, pure, empty context, using the key whose public key `seal-dek` was given. A message `the signature is N bytes; an ML-DSA-87 signature is 4627 raw bytes` means the signature file is still encoded (base64 from a KMS, for example): decode it |
-| -135 `ENVELOPE_EXPIRED` | `the envelope has expired: it expired at ..., and this host's clock is ...` | It reached the host after its `--expires-in` ran out, or one of the two clocks is wrong | Seal a new envelope, with a longer `--expires-in` if delivery takes that long (within the host's limit). Check both clocks |
+| -135 `ENVELOPE_EXPIRED` | `the envelope has expired: it expired at ..., as its sender's --expires-in set, and this host's clock is ...` | It reached the host after its `--expires-in` ran out, or one of the two clocks is wrong | Seal a new envelope, with a longer `--expires-in` if delivery takes that long (within the host's limit). Check both clocks |
 | -135 | `the envelope is not yet valid: it was created at ..., more than N seconds after this host's clock (...)` | The pipeline's clock is ahead of the host's by more than `clock_skew_seconds` (default 300), or the host's is behind | Synchronise the clocks. `clock_skew_seconds` in `[delivery]` can be raised, to 3600 at most |
-| -135 | `the envelope's lifetime is N seconds, longer than the M the policy allows (delivery.max_envelope_lifetime_seconds)` | `seal-dek --expires-in` asked for more than this host accepts. The sender cannot see the host's limit (default 3600) | Seal again with a shorter `--expires-in`, or raise `max_envelope_lifetime_seconds` on the host (86400 at most) |
+| -135 | `the envelope is too old: it was created N seconds ago, and this host accepts none of M seconds or more (delivery.max_envelope_lifetime_seconds)` | Its own expiry had not passed, but the host's limit (default 3600) had. The sender cannot see that limit | Seal it again and deliver it sooner, or raise `max_envelope_lifetime_seconds` on the host (86400 at most). Keep `--expires-in` below the host's limit so that both sides agree |
 | -136 `ENVELOPE_REPLAYED` | `envelope ... was refused as a replay: it has already been accepted` | This envelope was delivered before, and its key file written. A deployment step that ran twice does this | Nothing, if the first delivery was yours: the key file is in place. To deliver the same DEK again (to another key file, say), seal a new envelope |
 | -136 | `it was created at ..., before the last envelope accepted for this service (...); envelopes are delivered in the order they were sealed` | A newer envelope for the service was accepted first. The sequence is per service, not per key file, so two key files of one service share it; a sealing machine whose clock is behind does this too | Seal a new envelope and deliver it. Deliver a service's envelopes in the order they were sealed |
 | -136 | `it was created at ..., before an envelope already accepted for this service, created at T; accepting it would replace that envelope's DEK with an older one ...` | The newer envelope was accepted first: delivered out of order, or sealed by a machine whose clock runs ahead (within `clock_skew_seconds`), so that envelopes sealed by correct clocks look older until the host's clock reaches T | If the newer envelope was meant to be delivered, nothing: its DEK is in place. If its sealing clock ran ahead, fix that clock; envelopes are accepted again once this host's clock reaches T, at most `clock_skew_seconds` later. Otherwise seal a new envelope |
@@ -411,6 +415,8 @@ again, until it expires.
 | -136 | any of the first three, when nobody delivered twice | Someone delivered a recorded envelope again, to put an older DEK back | Investigate: the audit record (2012, error) names the caller and the envelope |
 | -137 `ENVELOPE_AUTH_FAILED` | `the envelope's DEK failed authentication after decapsulation: its ciphertext is damaged, or it was sealed with another key than the one it names` | The signature verified, so the envelope arrived as its signer made it, but what it holds does not decrypt under the delivery key it names: it was built wrongly, or damaged before it was signed | Seal a new envelope with `hkdfguard seal-dek` and deliver that |
 | -138 `SIGNED_DELIVERY_REQUIRED` | `the policy requires signed delivery for service "..." (delivery.require_signed_delivery): a plaintext DEK is refused, and was not read` | `wrap --dek-stdin` or `--dek-file` for a service that `require_signed_delivery` covers. Exit status `1`, audit event 2013; the DEK was not read and the key file was not touched | Deliver the DEK in an envelope (`--dek-envelope-stdin` or `--dek-envelope-file`). If the service should still accept plaintext, take it out of `require_signed_delivery`. Applications calling `hkdfguard_wrap_dek` are never refused this way |
+| -138 | `the policy requires signed secrets for service "..." (delivery.require_signed_secrets): a plaintext secret is refused, and was not read` | `protect --secret-stdin` or `--secret-file` for a service that `require_signed_secrets` covers | Deliver the secret sealed (`--secret-envelope-stdin` or `--secret-envelope-file`), or take the service out of the setting |
+| -139 `ENVELOPE_WRONG_SECRET` | `the sealed secret was sealed under the name "...", not "..."` | The `--secret-name` given to `protect` is not the one given to `seal-secret` | Check which file goes with which name; seal it again if it was sealed under the wrong one |
 
 The host can also fail before, or apart from, judging the envelope. These
 use the codes the rest of the library uses:
@@ -437,6 +443,15 @@ use the codes the rest of the library uses:
 | `... already exists; this command never replaces a file` | `--public-key-out`, `--private-key-out`, `--out`, `--message-out` or `--mu-out` names a file that exists | Choose another path, or remove the old file yourself |
 | `the wrapped key was written to ..., but the envelope was not recorded as accepted, so it could be delivered again until it expires: ...` | The key file was written and is good, but the service's replay state file could not be replaced afterwards (the rest of the message says why: permissions on `state/`, a full disk). Exit status `1` | Don't deliver again: the key file is in place. Fix the cause the message names. Until that envelope expires, nothing on the host stops it being delivered a second time, so keep it as carefully as you would before its first delivery |
 | `the encapsulation key's fingerprint is ..., not the ... given: this is not the delivery key that was pinned for the host; nothing was sealed` (from `seal-dek`) | `--to` is not the key `--to-fingerprint` names: the wrong host's or service's file, a stale file from before a rotation, or a file replaced on the way to the pipeline | Fetch the host's current key and fingerprint again. Don't "fix" it by computing the fingerprint from the file you have: the fingerprint is the check on the file |
+
+From `hkdfguard-pipeline seal-secret`, in the pipeline:
+
+| Message contains | Cause | Fix |
+|---|---|---|
+| `the secret is over 256 bytes` | A sealed secret carries at most 256 | Encrypt larger data under the DEK with `hkdfguard-pipeline encrypt` |
+| `warning: the secret ends in a newline, which was sealed as part of it` | The value was piped with `echo`, or read from a file that ends in one. It was sealed as it came | If the newline isn't part of the secret, seal it again from `printf '%s'` |
+| `... already exists; nothing was sealed` | `--out` already holds a file for this secret and host. None is ever replaced | Use another `--out`, or remove the old file |
+| `RLIMIT_MEMLOCK is ... KiB; seal-secret needs at least ...` | The secret can't be held in locked memory | Raise the limit (`ulimit -l`, `docker run --ulimit memlock=...`) |
 
 A policy with a mistake in its `[delivery]` table fails every call with -9,
 like any other invalid policy; the messages name the key and the service

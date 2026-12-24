@@ -44,7 +44,9 @@ FLAGS = [
     "--secret-name", "-sid", "--secret-stdin", "--secret-file", "--base64", "--stdout", "--secret-name=x",
     "--algorithm", "-alg", "--value", "-v", "--value-stdin", "--value-file", "--purpose", "--aad-hex", "--raw",
     "aesgcm256", "chachapoly", "configuration", "cache", "none",
-    # Envelope delivery (docs/specs/dek-delivery-v1.md §8).
+    # Envelope delivery (docs/specs/dek-delivery-v1.md §8,
+    # docs/specs/secret-delivery-v1.md §7).
+    "--secret-envelope-stdin", "--secret-envelope-file",
     "--dek-envelope-stdin", "--dek-envelope-file", "--public-key-out", "--private-key-out", "--public-key", "--to",
     "--to-fingerprint", "--expires-in", "--out", "--sign-key", "--unsigned", "--signer-public-key", "--message-out",
     "--mu-out", "--envelope", "--signature", "create", "rotate", "show", "--previous", "fingerprint", "15m", "1h", "59", "86401", "--expires-in=1h",
@@ -271,12 +273,19 @@ class Worker:
             argv += [r.choice(["--service-name", "-sn"]), svc]
             name = r.choice(SECRET_NAMES) if r.random() < 0.8 else r.choice(SECRET_NAME_POOL)
             argv += [r.choice(["--secret-name", "-sid"]), name]
-            if r.random() < 0.6:
+            source = r.random()
+            if source < 0.5:
                 argv.append("--secret-stdin")
                 stdin = self.secret_content()
-            else:
+            elif source < 0.8:
                 argv += ["--secret-file", self.secret_file()]
-            if r.random() < 0.3:
+            elif source < 0.9:
+                # A sealed secret, never accepted, as for `wrap`.
+                argv.append("--secret-envelope-stdin")
+                stdin = self.secret_content()
+            else:
+                argv += ["--secret-envelope-file", self.secret_file()]
+            if r.random() < (0.3 if source < 0.8 else 0.05):
                 argv.append("--base64")
             if r.random() < 0.5:
                 argv.append("--stdout")

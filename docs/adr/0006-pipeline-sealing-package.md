@@ -8,6 +8,8 @@ run; plain export for legacy hosts; review findings)
 not split out." and the out-of-scope list of
 [dek-delivery-v1](../specs/dek-delivery-v1.md) §1 ("a separate executable for sealing or
 opening"), for the pipeline side only
+**Amended by:** [ADR-0008](0008-sealed-secrets.md) (`seal-secret`, and the advice on
+`--expires-in`)
 **Related:** [ADR-0003](0003-native-aead-sessions.md) (the sealed-value format),
 [ADR-0005](0005-wrapped-key-sessions.md) (DEK age)
 

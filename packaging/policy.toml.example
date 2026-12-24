@@ -285,8 +285,9 @@ mode = "prefer"
 # It must be on persistent storage: a host that loses it has new delivery
 # keys to hand to its pipeline, and no memory of the envelopes it accepted.
 #key_dir = "/var/lib/hkdfguard/delivery"
-# Longest lifetime (expires_at - created_at) an envelope may have, in
-# seconds. One setting for the host. 60 to 86400.
+# The age, in seconds since it was created, at which an envelope or a
+# sealed secret is refused, whatever expiry its sender gave it; the
+# sender's applies too. One setting for the host. 60 to 86400.
 #max_envelope_lifetime_seconds = 3600
 # How far in the future an envelope's created_at may be, in seconds: the
 # pipeline's clock against this host's. 0 to 3600.
@@ -297,6 +298,11 @@ mode = "prefer"
 # or the policy is invalid. It binds the CLI's wrap only, not an
 # application calling hkdfguard_wrap_dek.
 #require_signed_delivery = ["com.company.orders"]
+# The same for `hkdfguard protect` and plaintext secrets (--secret-stdin,
+# --secret-file): refused for these services, which must deliver sealed
+# secrets (--secret-envelope-stdin, --secret-envelope-file) instead. A
+# library up to 0.9.5 refuses a policy that sets this. Default: nobody.
+#require_signed_secrets = ["com.company.orders"]
 
 [delivery.pinned_signers]
 # Who may sign envelopes for each service: the SHA-256 fingerprints of

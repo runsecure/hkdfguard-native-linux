@@ -113,10 +113,11 @@ pub mod status {
     pub const ENVELOPE_WRONG_DELIVERY_KEY: i32 = -132; // sealed to a key that is not this service's current or previous one
     pub const ENVELOPE_SIGNER_UNTRUSTED: i32 = -133; // the signer is not pinned for this service
     pub const ENVELOPE_SIGNATURE_INVALID: i32 = -134; // the signature does not verify
-    pub const ENVELOPE_EXPIRED: i32 = -135; // expired, not yet valid, or a lifetime longer than the policy allows
+    pub const ENVELOPE_EXPIRED: i32 = -135; // past the sender's expiry, not yet valid, or older than the policy allows
     pub const ENVELOPE_REPLAYED: i32 = -136; // already accepted, or older than one already accepted
     pub const ENVELOPE_AUTH_FAILED: i32 = -137; // the DEK failed AES-GCM authentication after decapsulation
-    pub const SIGNED_DELIVERY_REQUIRED: i32 = -138; // a plaintext DEK was refused by require_signed_delivery
+    pub const SIGNED_DELIVERY_REQUIRED: i32 = -138; // a plaintext DEK or secret was refused by require_signed_delivery or require_signed_secrets
+    pub const ENVELOPE_WRONG_SECRET: i32 = -139; // sealed under another secret name
 }
 
 #[derive(Debug)] // lets `Error` be formatted with `{:?}` in tests/logs
@@ -347,6 +348,7 @@ mod tests {
         ("ENVELOPE_REPLAYED", status::ENVELOPE_REPLAYED, -136),
         ("ENVELOPE_AUTH_FAILED", status::ENVELOPE_AUTH_FAILED, -137),
         ("SIGNED_DELIVERY_REQUIRED", status::SIGNED_DELIVERY_REQUIRED, -138),
+        ("ENVELOPE_WRONG_SECRET", status::ENVELOPE_WRONG_SECRET, -139),
     ];
 
     #[test]

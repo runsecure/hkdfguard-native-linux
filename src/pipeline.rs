@@ -2,6 +2,9 @@
 //! protected memory, used there to encrypt values, and then either sealed
 //! to hosts or exported in plaintext for legacy hosts -- never both.
 //!
+//! A secret sealed on its own (docs/specs/secret-delivery-v1.md §8.1) is
+//! held the same way, for the one command that seals it: [`ProtectedSecret`].
+//!
 //! Compiled only with the `pipeline` feature, which no distribution
 //! package and not the `hkdfguard` CLI enables. Nothing here is in the C
 //! ABI.
@@ -24,8 +27,10 @@
 
 use crate::admin::AdminError;
 use crate::aead::format::{self, Algorithm};
+use crate::crypto::SECRET_BLOCK_LEN;
+use crate::delivery::seal::Content;
 use crate::delivery::wiped_stack::{self, StackLock};
-use crate::delivery::{SealRequest, SealSigner, SealedDek, FINGERPRINT_LEN, SIGNER_SEED_LEN};
+use crate::delivery::{sealed_secret, SealRequest, SealSigner, SealTo, SealedDek, FINGERPRINT_LEN, SIGNER_SEED_LEN};
 use crate::error::status;
 use crate::secure_pages::{MapError, Options, SecurePages};
 use base64ct::{Base64, Encoding};
@@ -305,6 +310,141 @@ impl ProtectedDek {
 impl Drop for ProtectedDek {
     fn drop(&mut self) {
         self.slot().wipe(); // `SecurePages` wipes the whole range again before unmapping it
+    }
+}
+
+/// The longest secret [`ProtectedSecret`] holds, and
+/// `hkdfguard_wrap_secret` takes.
+pub const MAX_SECRET_LEN: usize = crate::crypto::SECRET_MAX_LEN;
+
+/// `--secret-name`'s rule: 1 to 64 of `a-z 0-9 . _ -`, never normalized.
+pub fn check_secret_name(name: &str) -> Result<(), AdminError> {
+    if crate::crypto::is_valid_secret_name(name) {
+        return Ok(());
+    }
+    Err(error(
+        status::INVALID_ARGUMENT,
+        format!(
+            "{name:?} can't name a secret: a secret name is 1 to {} of a-z 0-9 . _ - (no upper case)",
+            crate::crypto::SECRET_NAME_MAX_LEN
+        ),
+    ))
+}
+
+/// A secret of 1 to [`MAX_SECRET_LEN`] bytes, read straight into a locked
+/// mapping like the DEK's, in the padded block a sealed secret encrypts
+/// (docs/specs/secret-delivery-v1.md §4.2), and wiped and unmapped when
+/// dropped.
+pub struct ProtectedSecret {
+    pages: SecurePages,
+}
+
+impl std::fmt::Debug for ProtectedSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProtectedSecret").finish_non_exhaustive()
+    }
+}
+
+/// The block, and one byte more so that a longer secret is seen to be longer.
+#[repr(C)]
+struct SecretSlot {
+    block: [u8; SECRET_BLOCK_LEN],
+    excess: [u8; 1],
+}
+
+/// Which host a secret is sealed to, by whom, and when it expires.
+pub struct PipelineSecretSealRequest<'a> {
+    pub service: &'a str,
+    pub secret_name: &'a str,
+    /// The host's encapsulation key, as read from its file.
+    pub encapsulation_key: &'a [u8],
+    /// The fingerprint pinned for it.
+    pub encapsulation_key_fingerprint: &'a [u8; FINGERPRINT_LEN],
+    /// Unix seconds. The caller reads the clock once for all its hosts.
+    pub created_at: u64,
+    /// `expires_at - created_at`.
+    pub lifetime_seconds: u64,
+    pub signer: PipelineSigner<'a>,
+}
+
+impl ProtectedSecret {
+    /// Reads the secret from `source` to its end: every byte, a trailing
+    /// newline included. At most 257 bytes are read. `INVALID_ARGUMENT` when
+    /// there are none, or more than [`MAX_SECRET_LEN`].
+    ///
+    /// `source` must not buffer: a buffer of its own would keep a copy.
+    pub fn read_from(source: &mut dyn std::io::Read) -> Result<ProtectedSecret, AdminError> {
+        let pages = locked_mapping(std::mem::size_of::<SecretSlot>(), "the secret")?;
+        let mut secret = ProtectedSecret { pages };
+        let slot = secret.slot();
+        let mut filled = 0;
+        while filled < MAX_SECRET_LEN + 1 {
+            let into = if filled < MAX_SECRET_LEN { &mut slot.block[2 + filled..] } else { &mut slot.excess[..] };
+            match source.read(into) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(error(status::FILE_IO, format!("could not read the secret: {e}"))),
+            }
+        }
+        if filled == 0 {
+            return Err(error(status::INVALID_ARGUMENT, "the secret is empty"));
+        }
+        if filled > MAX_SECRET_LEN {
+            return Err(error(
+                status::INVALID_ARGUMENT,
+                format!(
+                    "the secret is over {MAX_SECRET_LEN} bytes, the most a sealed secret carries; encrypt larger data, such as a \
+                     private key, under the DEK with hkdfguard-pipeline encrypt"
+                ),
+            ));
+        }
+        sealed_secret::set_block_len(&mut slot.block, filled);
+        Ok(secret)
+    }
+
+    /// Whether its last byte is a newline, which is part of it.
+    pub fn ends_with_newline(&self) -> bool {
+        // SAFETY: as `slot`, shared: `&self` rules out a writer.
+        let slot = unsafe { &*self.pages.base().cast::<SecretSlot>() };
+        let len = u16::from_le_bytes([slot.block[0], slot.block[1]]) as usize; // set by `read_from`: 1 to 256
+        slot.block[1 + len] == b'\n'
+    }
+
+    /// Seals the secret for one service on one host, with `seal-dek`'s
+    /// checks and errors. Its protected stacks must lock.
+    pub fn seal(&mut self, request: &PipelineSecretSealRequest<'_>) -> Result<SealedDek, AdminError> {
+        check_secret_name(request.secret_name)?;
+        let signer = match request.signer {
+            PipelineSigner::Key(key) => SealSigner::Key(key.seed()),
+            PipelineSigner::External(public) => SealSigner::External(public),
+        };
+        let to = SealTo {
+            service: request.service,
+            encapsulation_key: request.encapsulation_key,
+            encapsulation_key_fingerprint: request.encapsulation_key_fingerprint,
+            lifetime_seconds: request.lifetime_seconds,
+            signer: &signer,
+        };
+        let content = Content::Secret { name: request.secret_name, block: &self.slot().block };
+        crate::delivery::seal_content_with(&to, content, request.created_at, StackLock::Required)
+    }
+
+    fn slot(&mut self) -> &mut SecretSlot {
+        debug_assert!(self.pages.len() >= std::mem::size_of::<SecretSlot>());
+        // SAFETY: as `ProtectedDek::slot`: this object's own zero-filled
+        // mapping of at least `size_of::<SecretSlot>()` bytes, alive as long
+        // as `self`; `SecretSlot` is `repr(C)` byte arrays; `&mut self`
+        // makes this the only reference.
+        unsafe { &mut *self.pages.base().cast::<SecretSlot>() }
+    }
+}
+
+impl Drop for ProtectedSecret {
+    fn drop(&mut self) {
+        let slot = self.slot();
+        slot.block.zeroize();
+        slot.excess.zeroize();
     }
 }
 
@@ -717,7 +857,7 @@ mod tests {
         let mut k = [0u8; 32];
         seal::derive_key(&shared, parsed.header(), &mut k);
         let mut opened = [0u8; 32];
-        seal::decrypt_dek(&k, &parsed, &mut opened).expect("the DEK authenticates");
+        seal::decrypt_content(&k, &parsed, &mut opened).expect("the DEK authenticates");
         assert_eq!(opened, dek);
     }
 

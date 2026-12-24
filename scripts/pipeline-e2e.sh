@@ -6,6 +6,9 @@
 #   sealed: start -> encrypt N random secrets (N >= 5) -> export (signed
 #           envelope) -> host: wrap --dek-envelope-file -> decrypt each
 #           value and compare it byte for byte with the original
+#   secret: seal-secret (no agent) -> host: protect --secret-envelope-file
+#           -> refused a second time; and, where openssl has ML-DSA, the
+#           same with --unsigned, an openssl signature and attach-signature
 #   plain:  start -> encrypt -> export --plain-dek-file
 #           -> legacy host: wrap --dek-file -> decrypt
 #
@@ -153,6 +156,50 @@ grep -q "\"envelope_id\"" "$work/build/release/manifest.json" || die "manifest h
 "$HK" wrap -kf "$work/keys/again.key" -sn "$service" --dek-envelope-file "$work/build/release/hosts/host-01/dek.envelope" >/dev/null 2>&1 \
     && die "a replayed envelope was accepted"
 pass "sealed: the same envelope is refused a second time (replay)"
+
+# ---- sealed secrets (ADR-0008) ------------------------------------------
+# No agent, no policy: the pipeline side runs without either.
+seal_secret() { # <name> <signer flags...>, the value on stdin
+    seal_name=$1
+    shift
+    env -u HKDFGUARD_POLICY_FILE "$HP" seal-secret --service-name "$service" --secret-name "$seal_name" \
+        --hosts "$work/build/hosts.toml" --expires-in 10m --out "$work/build/release" --value-stdin "$@" 2>/dev/null
+}
+sealed=$work/build/release/hosts/host-01
+head -c 256 /dev/urandom > "$work/plain/cert.bin"
+seal_secret ssl.certificate --sign-key "$work/build/signer.key" < "$work/plain/cert.bin" || die "seal-secret failed"
+"$HK" protect -sn "$service" -sid ssl.certificate --secret-envelope-file "$sealed/ssl.certificate.sealed" \
+    -kf "$work/keys/cert.pass" >/dev/null 2>&1 || die "the host refused the sealed secret"
+[ "$(stat -c %a "$work/keys/cert.pass")" = 600 ] || die "the secret's key file is not 0600"
+"$HK" protect -sn "$service" -sid ssl.certificate --secret-envelope-file "$sealed/ssl.certificate.sealed" \
+    -kf "$work/keys/cert.pass" --force >/dev/null 2>&1 && die "a replayed sealed secret was accepted"
+pass "secret: host protected a sealed secret, and refuses it a second time"
+
+if openssl list -signature-algorithms 2>/dev/null | grep -qi 'ML-DSA-87'; then
+    # The signer's own seed, as the PKCS#8 "seed-only" key openssl reads.
+    { printf '\060\064\002\001\000\060\013\006\011\140\206\110\001\145\003\004\003\023\004\042\200\040'
+      cat "$work/build/signer.key"; } > "$work/build/signer.der"
+    printf 'hunter2' | seal_secret vault.password --unsigned --signer-public-key "$work/build/signer.pub" || die "seal-secret --unsigned failed"
+    printf 'hunter3' | seal_secret smtp.password --unsigned --signer-public-key "$work/build/signer.pub" || die "seal-secret --unsigned failed"
+    openssl pkeyutl -sign -rawin -keyform DER -inkey "$work/build/signer.der" -in "$sealed/vault.password.sealed.message" -out "$work/build/m.sig" \
+        || die "openssl could not sign M"
+    openssl pkeyutl -sign -keyform DER -inkey "$work/build/signer.der" -pkeyopt mu:1 -in "$sealed/smtp.password.sealed.mu" -out "$work/build/mu.sig" \
+        || die "openssl could not sign mu"
+    openssl pkeyutl -sign -rawin -keyform DER -inkey "$work/build/signer.der" -pkeyopt context-string:x \
+        -in "$sealed/vault.password.sealed.message" -out "$work/build/context.sig" || die "openssl could not sign with a context"
+    "$HK" attach-signature --envelope "$sealed/vault.password.sealed" --signature "$work/build/context.sig" --out "$work/build/context.done" \
+        >/dev/null 2>&1 && die "a signature with a non-empty context was accepted"
+    for pair in vault.password:m smtp.password:mu; do
+        name=${pair%:*}
+        "$HK" attach-signature --envelope "$sealed/$name.sealed" --signature "$work/build/${pair#*:}.sig" --out "$work/build/$name.done" \
+            >/dev/null 2>&1 || die "attach-signature refused openssl's signature over ${pair#*:}"
+        "$HK" protect -sn "$service" -sid "$name" --secret-envelope-file "$work/build/$name.done" -kf "$work/keys/$name" >/dev/null 2>&1 \
+            || die "the host refused $name, signed by openssl over ${pair#*:}"
+    done
+    pass "secret: openssl's signatures over M and mu are attached and accepted; one with a context is not"
+else
+    printf 'skip %s\n' "secret: signing with openssl needs ML-DSA (openssl 3.5)"
+fi
 
 # ---- plain --------------------------------------------------------------
 eval "$("$HP" start --service-name "$service" --export plain --agent-dir "$work/run")"

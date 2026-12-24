@@ -386,6 +386,29 @@ pub fn wrap_secret(service: &str, name: &str, secret: &[u8]) -> Result<Vec<u8>> 
     seal(&secret_label(name), service, &block, crate::wall_clock::first_wrap_time()?)
 }
 
+/// [`wrap_secret`] for a secret already in its padded block, in the
+/// caller's protected memory (a sealed secret's,
+/// docs/specs/secret-delivery-v1.md §7.3): encrypted where it lies, as
+/// [`wrap_delivery_seed`] encrypts a seed, with the PRF writing into the
+/// caller's `prf_out`. The caller has checked the block and the name. On
+/// return `block` holds ciphertext or (on failure) zeroes, and `prf_out` is
+/// wiped.
+#[cfg(feature = "delivery")]
+pub(crate) fn wrap_secret_block(
+    service: &str,
+    name: &str,
+    block: &mut [u8; SECRET_BLOCK_LEN],
+    prf_out: &mut [[u8; 32]; 2],
+) -> Result<Vec<u8>> {
+    let result =
+        crate::wall_clock::first_wrap_time().and_then(|now| seal_in_place(&secret_label(name), service, &mut block[..], prf_out, now));
+    prf_out.zeroize();
+    if result.is_err() {
+        block.zeroize();
+    }
+    result
+}
+
 /// A secret recovered by [`unwrap_secret`]: its padded block, on the
 /// stack and scrubbed on drop, of which [`UnwrappedSecret::as_bytes`] is
 /// the secret.

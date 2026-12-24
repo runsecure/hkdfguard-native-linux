@@ -56,9 +56,9 @@ pub mod admin {
     /// feature, which nothing that ships to a host enables.
     #[cfg(feature = "pipeline")]
     pub use crate::pipeline::{
-        block_termination_signals, check_encapsulation_key, effective_uid, memlock_limit, wait_for_termination_signal, normalize_service_name, peer_uid, private_file_requirements,
-        PipelineSealRequest, PipelineSigner, ProtectedDek, ProtectedSigningKey, ValueAlgorithm, DEK_LEN, EXPORTED_DEK_LEN,
-        MAX_ENCRYPTIONS, MAX_VALUE_PLAINTEXT_LEN,
+        block_termination_signals, check_encapsulation_key, check_secret_name, effective_uid, memlock_limit, wait_for_termination_signal, normalize_service_name, peer_uid, private_file_requirements,
+        PipelineSealRequest, PipelineSecretSealRequest, PipelineSigner, ProtectedDek, ProtectedSecret, ProtectedSigningKey,
+        ValueAlgorithm, DEK_LEN, EXPORTED_DEK_LEN, MAX_ENCRYPTIONS, MAX_SECRET_LEN, MAX_VALUE_PLAINTEXT_LEN,
     };
     #[cfg(feature = "pipeline")]
     pub use secure_file::{open_checked, FileRequirements, SecretBuffer};
@@ -70,10 +70,10 @@ pub mod admin {
     /// the pipeline's sealing operations. Like everything in this module,
     /// reachable from Rust only: the C ABI has none of it.
     pub use delivery::{
-        attach_signature, create_delivery_key, generate_signer_key, refuse_plaintext_delivery, retire_delivery_key,
-        rotate_delivery_key, seal_dek, show_delivery_key, signer_fingerprint, wrap_from_envelope, DeliveryKey, PendingDelivery, SealRequest,
+        attach_signature, create_delivery_key, generate_signer_key, refuse_plaintext_delivery, refuse_plaintext_secret, retire_delivery_key,
+        rotate_delivery_key, seal_dek, show_delivery_key, signer_fingerprint, wrap_from_envelope, wrap_from_sealed_secret, DeliveryKey, PendingDelivery, SealRequest,
         SealSigner, SealedDek, ENCAPSULATION_KEY_LEN, ENVELOPE_ID_LEN, MAX_ENVELOPE_LEN, MAX_LIFETIME_SECONDS,
-        MAX_UNSIGNED_ENVELOPE_LEN, MIN_LIFETIME_SECONDS, MU_LEN, SIGNATURE_LEN, SIGNER_PUBLIC_KEY_DER_LEN,
+        MAX_SEALED_SECRET_LEN, MAX_UNSIGNED_ENVELOPE_LEN, MAX_UNSIGNED_SEALED_SECRET_LEN, MIN_LIFETIME_SECONDS, MU_LEN, SIGNATURE_LEN, SIGNER_PUBLIC_KEY_DER_LEN,
         SIGNER_PUBLIC_KEY_LEN, SIGNER_SEED_LEN,
     };
 
@@ -4405,6 +4405,9 @@ pub mod fuzz_support {
     #[cfg(feature = "delivery")]
     pub mod envelope_host {
         pub const SERVICE: &str = "com.company.orders";
+        /// What most of the sealed secrets' vectors are sealed under
+        /// (docs/specs/secret-delivery-v1-vectors.json; the rest is theirs too).
+        pub const SECRET_NAME: &str = "ssl.certificate";
         /// `delivery_key.id` of the vectors.
         pub const DELIVERY_KEY_ID: [u8; 32] = [
             0xb8, 0x8c, 0xea, 0x32, 0xbb, 0x54, 0xed, 0x0f, 0x42, 0x24, 0xe9, 0xa3, 0xd9, 0x25, 0x6a, 0x63, 0x65, 0x05, 0xc2, 0x2e,
@@ -4427,11 +4430,13 @@ pub mod fuzz_support {
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct ParsedEnvelope {
         pub service: String,
+        /// The secret's name, of a sealed secret.
+        pub secret_name: Option<String>,
         pub created_at: u64,
         pub expires_at: u64,
         pub envelope_id: [u8; 16],
         /// Its fields, concatenated in wire order after the 8-byte prefix
-        /// and the service name: what the input must be, byte for byte.
+        /// and the names: what the input must be, byte for byte.
         pub fields: Vec<u8>,
     }
 
@@ -4439,8 +4444,19 @@ pub mod fuzz_support {
     /// bytes are refused as `ENVELOPE_MALFORMED`.
     #[cfg(feature = "delivery")]
     pub fn envelope_parse(bytes: &[u8]) -> Option<ParsedEnvelope> {
-        let e = crate::delivery::format::parse(bytes).ok()?;
-        let mut fields = Vec::with_capacity(bytes.len());
+        parsed_envelope(&crate::delivery::format::parse(bytes).ok()?)
+    }
+
+    /// The sealed secret parser (`delivery::sealed_secret::parse`,
+    /// docs/specs/secret-delivery-v1.md §4.5), likewise.
+    #[cfg(feature = "delivery")]
+    pub fn sealed_secret_parse(bytes: &[u8]) -> Option<ParsedEnvelope> {
+        parsed_envelope(&crate::delivery::sealed_secret::parse(bytes).ok()?)
+    }
+
+    #[cfg(feature = "delivery")]
+    fn parsed_envelope(e: &crate::delivery::format::Envelope<'_>) -> Option<ParsedEnvelope> {
+        let mut fields = Vec::new();
         fields.extend_from_slice(e.delivery_key_id());
         fields.extend_from_slice(e.signer_pubkey());
         fields.extend_from_slice(e.envelope_id());
@@ -4448,10 +4464,11 @@ pub mod fuzz_support {
         fields.extend_from_slice(&e.expires_at().to_le_bytes());
         fields.extend_from_slice(e.kem_ciphertext());
         fields.extend_from_slice(e.nonce());
-        fields.extend_from_slice(e.encrypted_dek());
+        fields.extend_from_slice(e.encrypted());
         fields.extend_from_slice(e.signature()?);
         Some(ParsedEnvelope {
             service: e.service().to_string(),
+            secret_name: e.secret_name().map(str::to_string),
             created_at: e.created_at(),
             expires_at: e.expires_at(),
             envelope_id: *e.envelope_id(),
@@ -4467,11 +4484,31 @@ pub mod fuzz_support {
     /// reason code of the refusal.
     #[cfg(feature = "delivery")]
     pub fn envelope_check(bytes: &[u8], state: Option<&[u8]>) -> Result<(), i32> {
-        use crate::delivery::host;
         let envelope = crate::delivery::format::parse(bytes).map_err(|_| crate::status::ENVELOPE_MALFORMED)?;
-        host::check_service(&envelope, envelope_host::SERVICE).map_err(|e| e.status)?;
+        check_on_the_fixed_host(&envelope, None, state)
+    }
+
+    /// The same steps of docs/specs/secret-delivery-v1.md §7.1 for a sealed
+    /// secret asked for as [`envelope_host::SECRET_NAME`].
+    #[cfg(feature = "delivery")]
+    pub fn sealed_secret_check(bytes: &[u8], state: Option<&[u8]>) -> Result<(), i32> {
+        let sealed = crate::delivery::sealed_secret::parse(bytes).map_err(|_| crate::status::ENVELOPE_MALFORMED)?;
+        check_on_the_fixed_host(&sealed, Some(envelope_host::SECRET_NAME), state)
+    }
+
+    #[cfg(feature = "delivery")]
+    fn check_on_the_fixed_host(
+        envelope: &crate::delivery::format::Envelope<'_>,
+        secret_name: Option<&str>,
+        state: Option<&[u8]>,
+    ) -> Result<(), i32> {
+        use crate::delivery::host;
+        host::check_service(envelope, envelope_host::SERVICE).map_err(|e| e.status)?;
+        if let Some(name) = secret_name {
+            host::check_secret_name(envelope, name).map_err(|e| e.status)?;
+        }
         host::check_public(
-            &envelope,
+            envelope,
             &host::Acceptance {
                 delivery_key_ids: &[envelope_host::DELIVERY_KEY_ID],
                 pinned_signers: &[envelope_host::PINNED_SIGNER],
@@ -4482,7 +4519,7 @@ pub mod fuzz_support {
         )
         .map_err(|e| e.status)?;
         let state = state.and_then(|bytes| crate::delivery::files::ReplayState::from_bytes(bytes).ok());
-        host::check_replay(&envelope, state.as_ref(), envelope_host::NOW, envelope_host::CLOCK_SKEW_SECONDS)
+        host::check_replay(envelope, state.as_ref(), envelope_host::NOW, envelope_host::CLOCK_SKEW_SECONDS)
             .map(|_| ())
             .map_err(|e| e.status)
     }
