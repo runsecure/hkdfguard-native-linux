@@ -12,7 +12,7 @@
 
 mod common_aead;
 
-use common_aead::{decrypt, encrypt, AES};
+use common_aead::{decrypt, encrypt, AES, CHACHA};
 use hkdfguard::{
     hkdfguard_create_kek, hkdfguard_kek_exists, hkdfguard_unwrap_dek, hkdfguard_unwrap_secret, hkdfguard_wrap_dek, hkdfguard_wrap_secret, status,
 };
@@ -288,6 +288,46 @@ fn wrap_and_unwrap_leave_no_key_material_in_dead_stack_frames() {
             });
             check("hkdfguard_wrap_secret");
             assert_eq!(rc, status::OK);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// N-2 (December 27, 2026 review, fixed): opening a session derives the
+/// ChaCha subkey and the DEK's commitment with `hmac`, which leaves the
+/// block it pads the DEK into on the calling thread's stack. The calls use
+/// ChaCha20-Poly1305, so nothing but the reveal handles the DEK itself. A
+/// refresh's reveal is scanned in `src/aead/tests.rs`, on a thread the test
+/// can read.
+#[test]
+#[serial]
+fn opening_a_session_leaves_no_dek_in_dead_stack_frames() {
+    std::thread::Builder::new()
+        .stack_size(8 << 20)
+        .spawn(|| {
+            let world = common_aead::world("com.review.sessionstack", "require_locked_memory = false");
+            let dek: Box<[u8; 32]> = random(32).try_into().unwrap();
+            let ipad: Vec<u8> = dek.iter().map(|b| b ^ 0x36).collect();
+            let opad: Vec<u8> = dek.iter().map(|b| b ^ 0x5c).collect();
+            let needles: [&[u8]; 3] = [&dek[..], &ipad, &opad];
+            let opened = |what: &str| {
+                let found = stack_holds(&needles);
+                eprintln!("STACK RESIDUE after {what} ({}): {found:?}", if cfg!(debug_assertions) { "debug" } else { "optimised" });
+                assert_eq!(found, [false; 3], "{what} left the DEK, DEK^ipad or DEK^opad in its dead stack frames");
+            };
+
+            let path = world.key_file(&dek, "encrypt.key");
+            scrub_stack();
+            let value = deep(|| encrypt(&world.service, &path, CHACHA, b"aad", b"value")).unwrap();
+            opened("a session opened by hkdfguard_encrypt");
+
+            // Another path is another session: this decrypt opens it.
+            let path = world.key_file(&dek, "decrypt.key");
+            scrub_stack();
+            let plaintext = deep(|| decrypt(&world.service, &path, CHACHA, b"aad", value.as_bytes())).unwrap();
+            opened("a session opened by hkdfguard_decrypt");
+            assert_eq!(plaintext, b"value");
         })
         .unwrap()
         .join()

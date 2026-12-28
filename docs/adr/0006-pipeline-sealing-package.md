@@ -383,7 +383,8 @@ with it.
   (the wrong mode, an unreadable signing key, a seal that fails), it stays up and the call
   can be repeated. Once the agent has answered with the envelopes or the DEK it has
   ended, so a write that still fails after that means starting a new agent; the message
-  says so.
+  says so. In plain mode the DEK is written last, after the manifest, so a failed export
+  leaves no plaintext DEK file; and if the DEK itself can't be written, `<out>` is removed.
 - Every file's mode is set explicitly, not left to the umask. The client processes
   (`encrypt`, `export`) are hardened like the agent (non-dumpable, no core dumps), since
   they briefly hold a value or the exported DEK.

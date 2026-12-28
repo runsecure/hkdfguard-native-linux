@@ -5,11 +5,15 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+/// `HMAC-SHA-256(key, msg)`, whose result is not secret. What the call
+/// leaves of `key` and `msg` on the stack is zeroed before this returns.
 fn hmac(key: &[u8; 32], msg: &[u8]) -> [u8; 32] {
     use hmac::{Hmac, KeyInit, Mac};
-    let mut mac = <Hmac<sha2::Sha256> as KeyInit>::new_from_slice(key).expect("HMAC accepts any key length");
-    mac.update(msg);
-    mac.finalize().into_bytes().into()
+    crate::stack_scrub::run(|| {
+        let mut mac = <Hmac<sha2::Sha256> as KeyInit>::new_from_slice(key).expect("HMAC accepts any key length");
+        mac.update(msg);
+        mac.finalize().into_bytes().into()
+    })
 }
 
 /// `HMAC-SHA-256(process_key, dek)`: lets a suspended session, whose keys

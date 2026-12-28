@@ -321,6 +321,12 @@ addresses and lengths as integers and never dereferences them. The
 providers' new `prf_into` and `crypto::unwrap_into` contain no `unsafe`
 code: they write into `&mut` slices that point into the slab.
 
+**Tests only.** `aead::tests::stack_residue` and
+`tests/security_review_2026_12.rs` write and read the test thread's own
+stack with volatile accesses, as `src/delivery/review.rs` does, to scan
+its dead frames for key bytes. `src/stack_scrub.rs`, which they test, has
+no `unsafe`: it zeroes an array in its own frame.
+
 **Tests only.** The fork tests (`tests/aead_fork.rs`, `aead::tests`) call
 `fork`, `waitpid` and `_exit`, and `clone(CLONE_VM | CLONE_VFORK)` with
 a stack the parent allocates and keeps alive until the child has exited;

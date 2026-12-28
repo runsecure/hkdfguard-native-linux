@@ -836,17 +836,29 @@ or when --ttl (default 1h, at most 24h) runs out, wiping the DEK.
         let lost = |e: Failure| match e {
             Failure::Usage(m) | Failure::Error(m) => fail(format!("{m}. The agent has exported the DEK and ended; start a new agent")),
         };
-        match &file {
-            Some(path) => write_new(path, line.as_bytes(), 0o600).map_err(lost)?,
+        // The DEK is written last: whatever fails before it, no plaintext DEK
+        // is left behind for a later step or an artefact upload to pick up.
+        std::fs::DirBuilder::new().mode(0o755).create(out).map_err(|e| lost(fail(format!("could not create {}: {e}", out.display()))))?;
+        let manifest_path = out.join("manifest.json");
+        let written = write_new(&manifest_path, manifest.as_bytes(), 0o644).and_then(|()| match &file {
+            Some(path) => write_new(path, line.as_bytes(), 0o600), // removes the file itself if it can't be written whole
             None => {
                 let mut stdout = std::io::stdout().lock();
-                stdout.write_all(line.as_bytes()).and_then(|()| stdout.flush()).map_err(|e| lost(fail(format!("could not write the DEK: {e}"))))?;
+                stdout.write_all(line.as_bytes()).and_then(|()| stdout.flush()).map_err(|e| fail(format!("could not write the DEK: {e}")))
             }
-        }
+        });
         drop(line);
-        std::fs::DirBuilder::new().mode(0o755).create(out).map_err(|e| lost(fail(format!("could not create {}: {e}", out.display()))))?;
-        write_new(&out.join("manifest.json"), manifest.as_bytes(), 0o644).map_err(lost)?;
-        eprintln!(
+        if let Err(e) = written {
+            // No release was made, so none is described: --out, which this
+            // call made, goes too. Only what is known to be in it.
+            let _ = std::fs::remove_file(&manifest_path);
+            let _ = std::fs::remove_dir(out);
+            return Err(lost(e));
+        }
+        // Not eprintln!, which panics if standard error is closed: the export
+        // is done, and a DEK file must not be left by a call that failed.
+        let _ = writeln!(
+            std::io::stderr(),
             "exported the DEK in plaintext{}; the agent has ended. Wrap it on the legacy host (hkdfguard wrap --dek-stdin or \
              --dek-file) and then delete it",
             file.as_ref().map(|p| format!(" to {}", p.display())).unwrap_or_default()

@@ -538,6 +538,7 @@ HKDFGuard can't place or wipe. These are all of them:
 | PKCS#11 | cryptoki | the `C_Sign` output in a heap `Vec` | until it is copied into staging, within the call | Yes: wrapped in a zeroizing buffer as it is returned, and wiped as it drops |
 | PKCS#11 | the PKCS#11 module | whatever the module keeps of the `C_Sign` output | the module's choice | Unknown: the module is opaque |
 | External secret, ephemeral | RustCrypto `hmac` | the HMAC pad blocks derived from the KEK, on the stack | the PRF call | No: `hmac` 0.13 has no zeroize support (the SHA-256 states keyed with them are wiped by `sha2`) |
+| All | RustCrypto `hmac` | the HMAC pad blocks derived from the DEK (deriving the ChaCha subkey) and from the process's commitment keys, and the DEK as their message, on the stack | the derivation | Yes, here: `hmac` 0.13 has no zeroize support, but the stack beneath the call is zeroed as it returns (`src/stack_scrub.rs`) |
 | All | RustCrypto `aes-gcm`, `chacha20poly1305` | the per-call cipher's expanded key, on the stack | the call | Yes: their `zeroize` feature wipes it on drop |
 
 **Envelope delivery.** `hkdfguard wrap --dek-envelope-*` (see "Delivering a

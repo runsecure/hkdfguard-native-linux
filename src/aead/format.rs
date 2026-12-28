@@ -105,14 +105,16 @@ pub(crate) fn chacha_kdf_input() -> [u8; CHACHA_KDF_INPUT_LEN] {
 }
 
 /// Derives `K_chacha` from `dek`, finalizing the HMAC straight into `out`
-/// (a session's protected staging region). The HMAC's pad state is on the
-/// stack, as in `provider::software_prf`.
+/// (a session's protected staging region). `hmac` pads the DEK into a block
+/// on the stack, which is zeroed before this returns.
 pub(crate) fn derive_chacha_key(dek: &[u8; 32], out: &mut [u8; 32]) {
     use hmac::digest::FixedOutput;
     use hmac::{Hmac, KeyInit, Mac};
-    let mut mac = <Hmac<sha2::Sha256> as KeyInit>::new_from_slice(dek).expect("HMAC accepts any key length");
-    mac.update(&chacha_kdf_input());
-    mac.finalize_into(out.into());
+    crate::stack_scrub::run(|| {
+        let mut mac = <Hmac<sha2::Sha256> as KeyInit>::new_from_slice(dek).expect("HMAC accepts any key length");
+        mac.update(&chacha_kdf_input());
+        mac.finalize_into(out.into());
+    });
 }
 
 /// A fresh 96-bit nonce from the OS CSPRNG.

@@ -199,6 +199,48 @@ fn plain_dek_to_stdout_and_never_to_a_terminal_or_into_out() {
     assert_eq!(printed.stdout.len(), 45, "the DEK line and nothing else");
 }
 
+/// Makes `name` under the agent's folder, a folder nothing can be made in.
+fn read_only_folder(agent: &Agent, name: &str) -> PathBuf {
+    let dir = agent.path(name);
+    fs::create_dir(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+    dir
+}
+
+/// N-1 (December 27, 2026 review): the DEK file was written before `--out`,
+/// so an export that then failed left the DEK in plaintext on disk. Not as
+/// root, which can write into a 0500 folder.
+#[test]
+fn an_export_that_fails_leaves_no_plaintext_dek() {
+    if fs::metadata("/proc/self").map(|m| std::os::unix::fs::MetadataExt::uid(&m) == 0).unwrap() {
+        eprintln!("skipped: running as root");
+        return;
+    }
+    // --out can't be made, found out only once the agent has answered.
+    let agent = Agent::start(&["--export", "plain"]);
+    let dek_file = agent.path("dek.b64");
+    let out = read_only_folder(&agent, "locked").join("release");
+    let failed = agent.run(&["export", "--out", out.to_str().unwrap(), "--plain-dek-file", dek_file.to_str().unwrap()]);
+    refused(&failed, "could not create");
+    refused(&failed, "start a new agent");
+    assert!(!dek_file.exists(), "the DEK was left on disk by a failed export");
+
+    // The same to standard output: nothing is printed.
+    let agent = Agent::start(&["--export", "plain"]);
+    let out = read_only_folder(&agent, "locked").join("release");
+    let failed = agent.run(&["export", "--out", out.to_str().unwrap(), "--plain-dek-stdout"]);
+    refused(&failed, "could not create");
+    assert!(failed.stdout.is_empty(), "the DEK was printed by a failed export");
+
+    // The DEK file can't be made: no manifest of a release that isn't there.
+    let agent = Agent::start(&["--export", "plain"]);
+    let out = agent.path("release");
+    let dek_file = read_only_folder(&agent, "locked").join("dek.b64");
+    let failed = agent.run(&["export", "--out", out.to_str().unwrap(), "--plain-dek-file", dek_file.to_str().unwrap()]);
+    refused(&failed, "could not create");
+    assert!(!out.exists(), "--out was left behind by a failed export");
+}
+
 #[test]
 fn values_are_refused_when_their_input_is_wrong() {
     let agent = Agent::start(&["--export", "plain"]);

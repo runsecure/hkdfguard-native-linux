@@ -1124,3 +1124,138 @@ fn the_real_refresher_thread_refreshes_on_the_boot_clock() {
     assert_eq!(session_of(&service, &path).failures.load(Ordering::SeqCst), 0);
     assert!(encrypt(&service, &path, CHACHA, b"", b"y").is_ok());
 }
+
+// ---------------------------------------------------------------------
+// N-2 (December 27, 2026 review): what a reveal leaves on its thread's stack.
+// ---------------------------------------------------------------------
+
+#[cfg(not(miri))] // reads dead stack frames
+mod stack_residue {
+    use super::*;
+
+    const SCAN: usize = 96 * 1024;
+
+    #[inline(never)]
+    fn scrub_stack() {
+        let mut a = [0u8; SCAN];
+        for b in a.iter_mut() {
+            // SAFETY: a valid, writable byte.
+            unsafe { std::ptr::write_volatile(b, 0) };
+        }
+        std::hint::black_box(&a);
+    }
+
+    /// Runs `f` 16 KiB further down the stack, clear of `stack_holds`'s frame.
+    #[inline(never)]
+    fn deep<R>(f: impl FnOnce() -> R) -> R {
+        let mut pad = [0u8; 16 * 1024];
+        // SAFETY: a valid, writable byte.
+        unsafe { std::ptr::write_volatile(&mut pad[0], 1) };
+        let r = f();
+        std::hint::black_box(&pad);
+        r
+    }
+
+    /// Whether the dead stack below this frame holds each needle.
+    #[inline(never)]
+    fn stack_holds(needles: &[Vec<u8>]) -> Vec<bool> {
+        let marker = 0u8;
+        let top = std::hint::black_box(&marker as *const u8 as usize);
+        let mut copy: Vec<u8> = Vec::with_capacity(SCAN);
+        for addr in (top - SCAN)..top {
+            // SAFETY (test only): mapped stack memory below the live frames of
+            // this thread; the read is volatile and its value unspecified.
+            copy.push(unsafe { std::ptr::read_volatile(addr as *const u8) });
+        }
+        needles.iter().map(|n| copy.windows(n.len()).any(|w| w == &n[..])).collect()
+    }
+
+    /// `key` and the two blocks HMAC pads it into, on the heap.
+    fn needles(key: &[u8; 32]) -> Vec<Vec<u8>> {
+        [0u8, 0x36, 0x5c].iter().map(|x| key.iter().map(|b| b ^ x).collect()).collect()
+    }
+
+    fn on_a_big_stack(f: impl FnOnce() + Send + 'static) {
+        std::thread::Builder::new().stack_size(8 << 20).spawn(f).unwrap().join().unwrap();
+    }
+
+    /// Leaves a copy of `key` in its own dead stack frame.
+    #[inline(never)]
+    fn leak(key: &[u8; 32]) {
+        let mut copy = [0u8; 32];
+        for (to, from) in copy.iter_mut().zip(key) {
+            // SAFETY: a valid, writable byte.
+            unsafe { std::ptr::write_volatile(to, *from) };
+        }
+        std::hint::black_box(&copy);
+    }
+
+    /// The control for the scans here: they see a leaked key, and
+    /// `stack_scrub::run` removes it. What `hmac` itself leaves depends on
+    /// the build: optimised, a copy survives; unoptimised, its own later
+    /// frames may cover it.
+    #[test]
+    fn a_leaked_key_is_seen_by_the_scan_and_removed_by_the_scrub() {
+        on_a_big_stack(|| {
+            let mut key = Box::new([0u8; 32]);
+            getrandom::fill(&mut key[..]).unwrap();
+
+            scrub_stack();
+            deep(|| leak(&key));
+            assert!(stack_holds(&needles(&key))[0], "the scan does not see a leaked key");
+
+            scrub_stack();
+            deep(|| crate::stack_scrub::run(|| leak(&key)));
+            assert_eq!(stack_holds(&needles(&key)), [false; 3], "stack_scrub::run");
+        });
+    }
+
+    #[test]
+    fn the_derivations_leave_no_key_in_dead_stack_frames() {
+        on_a_big_stack(|| {
+            let mut dek = Box::new([0u8; 32]);
+            getrandom::fill(&mut dek[..]).unwrap();
+            let mut out = Box::new([0u8; 32]);
+
+            scrub_stack();
+            deep(|| format::derive_chacha_key(&dek, &mut out));
+            assert_eq!(stack_holds(&needles(&dek)), [false; 3], "derive_chacha_key");
+
+            scrub_stack();
+            let process_key = Box::new([7u8; 32]);
+            deep(|| *out = keys::commit(&process_key, &dek));
+            assert_eq!(stack_holds(&needles(&dek)), [false; 3], "commit: the DEK as the message");
+            assert_eq!(stack_holds(&needles(&process_key)), [false; 3], "commit: the process key");
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn a_refreshs_reveal_leaves_no_dek_on_its_threads_stack() {
+        let e = env("");
+        let name = "aead.test.refreshstack";
+        let service = e.service(name);
+        let mut dek = Box::new([0u8; 32]);
+        getrandom::fill(&mut dek[..]).unwrap();
+        let path = e.key_file(&service, &dek, "k");
+        encrypt(&service, &path, CHACHA, b"", b"x").unwrap();
+        let session = cache::cache().peek_for_tests(name, path.as_bytes()).expect("the open session");
+
+        // A refresh's reveal, as `refresh::attempt` makes it: into staging
+        // (region 1 here), then the commitment check.
+        on_a_big_stack(move || {
+            scrub_stack();
+            let result = deep(|| {
+                cache::reveal_into(&session.slot, 1, &session.service, session.payload.as_slice()).map(|_| {
+                    // SAFETY: no refresh runs in this test; this thread alone uses staging.
+                    let fresh = unsafe { &(*session.slot.region(1)).dek };
+                    cache::cache().commit_of(&session, fresh)
+                })
+            });
+            let left = stack_holds(&needles(&dek));
+            session.slot.wipe_region(1);
+            assert_eq!(result, Ok(Some(true)), "the reveal gives the session's own DEK");
+            assert_eq!(left, [false; 3], "the reveal left the DEK, DEK^ipad or DEK^opad");
+        });
+    }
+}
