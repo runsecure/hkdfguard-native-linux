@@ -85,10 +85,11 @@ pub(crate) fn random_kek_for_tests() -> [u8; KEK_LEN] {
 }
 
 /// HMAC-SHA-256 with a key this process holds in software (the
-/// external-secret and ephemeral providers). The HMAC pad blocks `hmac`
-/// derives from the key are beyond this crate's reach (`hmac` 0.13 has no
-/// zeroize support); the SHA-256 states keyed with them are wiped on drop
-/// by `sha2`'s `zeroize` feature.
+/// external-secret and ephemeral providers). `hmac` 0.13 has no zeroize
+/// support, so it leaves the block it pads the key into on the stack; the
+/// stack beneath the call is zeroed before this returns
+/// (`crate::stack_scrub`). The SHA-256 states keyed with that block are
+/// wiped on drop by `sha2`'s `zeroize` feature.
 // Also the TPM provider's: its self-test checks TPM2_HMAC against it.
 #[cfg(any(feature = "external-secret", feature = "ephemeral", feature = "tpm2", test))]
 pub(crate) fn software_prf(key: &[u8; KEK_LEN], inputs: &[&[u8]]) -> Vec<PrfOutput> {
@@ -105,12 +106,14 @@ pub(crate) fn software_prf_into(key: &[u8; KEK_LEN], inputs: &[&[u8]], outputs: 
     use hmac::digest::FixedOutput;
     use hmac::{Hmac, KeyInit, Mac};
     check_output_count(inputs, outputs)?;
-    for (input, out) in inputs.iter().zip(outputs.iter_mut()) {
-        let mut mac = <Hmac<sha2::Sha256> as KeyInit>::new_from_slice(key).expect("HMAC accepts any key length");
-        mac.update(input);
-        mac.finalize_into(out.into());
-        crate::reveal_probe::record(out.as_ptr(), out.len(), "K_wrap (software PRF output)");
-    }
+    crate::stack_scrub::run(|| {
+        for (input, out) in inputs.iter().zip(outputs.iter_mut()) {
+            let mut mac = <Hmac<sha2::Sha256> as KeyInit>::new_from_slice(key).expect("HMAC accepts any key length");
+            mac.update(input);
+            mac.finalize_into(out.into());
+            crate::reveal_probe::record(out.as_ptr(), out.len(), "K_wrap (software PRF output)");
+        }
+    });
     Ok(())
 }
 

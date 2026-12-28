@@ -4,8 +4,9 @@
 //! into stays in its dead stack frame, on the caller's own stack, until
 //! something happens to overwrite it. [`run`] overwrites it at once.
 //!
-//! This is for the short derivations a session's reveal makes, on whatever
-//! thread the caller or the refresher runs them. `delivery::wiped_stack`,
+//! This is for short calls on whatever thread the caller or the refresher
+//! runs them: the derivations a session's reveal makes, and the PRF of a
+//! KEK held in software (`provider::software_prf`). `delivery::wiped_stack`,
 //! which gives a call a locked stack of its own, does not fit there: it
 //! starts a thread and holds every `fork` off while it runs, and a reveal
 //! must not wait on, or be waited on by, the session cache's own fork

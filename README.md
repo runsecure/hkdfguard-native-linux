@@ -537,7 +537,7 @@ HKDFGuard can't place or wipe. These are all of them:
 | TPM | libtss2 ESAPI (tpm2-tss) | the authValue stored with the key's object handle, and the session keys and HMACs it computes from it for the authorization session | until the per-call ESAPI context is closed, then until the allocator reuses the memory | Not by HKDFGuard: ESAPI owns that memory and frees it with the context |
 | PKCS#11 | cryptoki | the `C_Sign` output in a heap `Vec` | until it is copied into staging, within the call | Yes: wrapped in a zeroizing buffer as it is returned, and wiped as it drops |
 | PKCS#11 | the PKCS#11 module | whatever the module keeps of the `C_Sign` output | the module's choice | Unknown: the module is opaque |
-| External secret, ephemeral | RustCrypto `hmac` | the HMAC pad blocks derived from the KEK, on the stack | the PRF call | No: `hmac` 0.13 has no zeroize support (the SHA-256 states keyed with them are wiped by `sha2`) |
+| External secret, ephemeral | RustCrypto `hmac` | the HMAC pad blocks derived from the KEK, on the stack | the PRF call | Yes, here: `hmac` 0.13 has no zeroize support, but the stack beneath the call is zeroed as it returns (`src/stack_scrub.rs`) |
 | All | RustCrypto `hmac` | the HMAC pad blocks derived from the DEK (deriving the ChaCha subkey) and from the process's commitment keys, and the DEK as their message, on the stack | the derivation | Yes, here: `hmac` 0.13 has no zeroize support, but the stack beneath the call is zeroed as it returns (`src/stack_scrub.rs`) |
 | All | RustCrypto `aes-gcm`, `chacha20poly1305` | the per-call cipher's expanded key, on the stack | the call | Yes: their `zeroize` feature wipes it on drop |
 
@@ -2450,10 +2450,12 @@ on) rather than its default.
   reference into the one self-wiping buffer that holds them, because a
   value returned by value is copied, and the bytes it was copied from stay
   in a dead stack frame nothing wipes
-  (`tests/security_review_2026_12.rs` scans the stack for them). What stays
-  out of reach is stack residue inside the RustCrypto crates themselves:
-  the HMAC pad blocks `hmac` 0.13 derives from a software-held KEK (it has
-  no zeroize support) and compression-function temporaries.
+  (`tests/security_review_2026_12.rs` scans the stack for them). `hmac`
+  0.13, which has no zeroize support, leaves the block it pads a key into
+  on the stack; the stack beneath each call keyed with a software-held KEK
+  or a DEK is zeroed as the call returns (`src/stack_scrub.rs`). What stays
+  out of reach is what the other RustCrypto crates leave of their
+  temporaries on the stack.
 - **On any `hkdfguard_unwrap_dek` failure, the caller's entire declared
   output buffer is zeroed** before returning -- no partial or stale key
   material is ever left behind.

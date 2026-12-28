@@ -33,12 +33,11 @@
 //!
 //! What that does not cover. While a call runs, the key is also in that
 //! call's own memory -- its handle on the heap, the stack -- which is
-//! ordinary memory: not locked, and copied by `fork()`. And HMAC leaves
-//! values derived from the key (its inner and outer pads) on the stack
-//! when it returns, which nothing wipes (see `provider::software_prf`). So
-//! the pages' protections are the pages': these traces can reach swap, and
-//! a child forked while another thread is inside a call, or before the
-//! stack a call used is overwritten, may hold one.
+//! ordinary memory: not locked, and copied by `fork()`. What HMAC leaves
+//! of the key on the stack is zeroed as the PRF returns (see
+//! `provider::software_prf`), but not before. So the pages' protections
+//! are the pages': these traces can reach swap, and a child forked while
+//! another thread is inside a call may hold one.
 //!
 //! Root, or a process with `CAP_SYS_PTRACE`, can still read the key: no
 //! software-only key is protected from them.

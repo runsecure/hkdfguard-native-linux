@@ -126,6 +126,16 @@ section "cargo test --features tpm2 (test build: unit tests, plus the CLI and in
 test_cargo build --features tpm2 --lib
 test_cargo test --features tpm2
 
+# What a call leaves in its dead stack frames depends on the optimiser: a
+# key an unoptimised build's later frames happen to cover can survive in an
+# optimised one, which is what ships. So the unit tests and the review's,
+# which scan the stack for keys, run optimised too. Only the optimisation
+# level changes: a release build refuses --cfg hkdfguard_test_paths.
+section "cargo test, optimised (unit tests, and the scans of the stack for keys)"
+as_ci env RUSTFLAGS="--cfg hkdfguard_test_paths" CARGO_TARGET_DIR=target/test-optimised \
+    CARGO_PROFILE_DEV_OPT_LEVEL=3 CARGO_PROFILE_TEST_OPT_LEVEL=3 \
+    cargo test --features tpm2 --lib --test security_review_2026_12
+
 # ADR-0003 decision 9 (spec §5.1, §11.2 "Caller identity"): the one test
 # that must run as root, to change credentials for real. Built as ci like
 # every other test, then run as root, in a root-owned directory (a ci-owned

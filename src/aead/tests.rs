@@ -1226,6 +1226,14 @@ mod stack_residue {
             deep(|| *out = keys::commit(&process_key, &dek));
             assert_eq!(stack_holds(&needles(&dek)), [false; 3], "commit: the DEK as the message");
             assert_eq!(stack_holds(&needles(&process_key)), [false; 3], "commit: the process key");
+
+            // The PRF of a KEK held in software, for two inputs as a wrap makes it.
+            let mut kek = Box::new([0u8; 32]);
+            getrandom::fill(&mut kek[..]).unwrap();
+            let mut outputs = Box::new([[0u8; 32]; 2]);
+            scrub_stack();
+            deep(|| crate::provider::software_prf_into(&kek, &[b"one", b"two"], &mut outputs[..])).unwrap();
+            assert_eq!(stack_holds(&needles(&kek)), [false; 3], "software_prf_into");
         });
     }
 
