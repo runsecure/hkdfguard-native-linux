@@ -34,6 +34,7 @@ Each release contains:
 |---|---|
 | `hkdfguard-<version>-<distro>-<arch>.tar.gz` | The packages for one distribution: `<distro>` is `debian`, `ubuntu24.04`, `el10`, `al2023` or `sles16`; `<arch>` is `amd64` or `arm64` |
 | `hkdfguard-<version>-linux-<arch>.tar.gz` | The standalone library, CLI and header |
+| `hkdfguard-pipeline-<version>-linux-<arch>.tar.gz` | The pipeline tool, for build machines |
 | `SHA256SUMS` | Checksums of every tarball |
 | `hkdfguard-<version>.sigstore.json` | The signed build-provenance attestation, for offline verification |
 
@@ -238,6 +239,21 @@ If you distribute software that includes these binaries, ship `LICENSE` and
 `THIRD-PARTY-LICENSES.txt` with it: the binaries statically link Rust crates
 whose licenses require their notices to accompany them.
 
+## Pipeline tool
+
+`hkdfguard-pipeline` creates a DEK on a build machine, encrypts values under it
+and seals it to your hosts. It has a tarball of its own,
+`hkdfguard-pipeline-<version>-linux-<arch>.tar.gz`, and is in no package,
+because it belongs on build machines only: don't install it on a host.
+[Verify the download](#download-and-verify) first, then:
+
+```sh
+tar -xzf hkdfguard-pipeline-0.9.5-linux-amd64.tar.gz
+sudo install -m 0755 hkdfguard-pipeline-0.9.5-linux-amd64/bin/hkdfguard-pipeline /usr/local/bin/
+```
+
+It needs glibc 2.39 or newer, but neither tpm2-tss nor a policy file.
+
 ## Container overlay image
 
 Each release publishes a `FROM scratch` image that holds only the binaries,
@@ -326,7 +342,7 @@ development headers (`libtss2-dev` on Debian and Ubuntu).
 ```sh
 git clone https://github.com/runsecure/hkdfguard-native-linux.git
 cd hkdfguard-native-linux
-cargo build --release --all-features    # tpm2 and pkcs11 are not in the default features
+cargo build --release --features tpm2,pkcs11    # neither is in the default features
 ```
 
 The library is `target/release/libhkdfguard.so` (Cargo can't produce the

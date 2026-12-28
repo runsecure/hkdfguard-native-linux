@@ -86,7 +86,7 @@ extern "C" {
 #define HKDFGUARD_ERR_PROVIDER_UNAVAILABLE (-3) /* no KEK provider could be reached at all */
 #define HKDFGUARD_ERR_PROVIDER_ERROR (-4)       /* a provider was reachable but failed to create, load, or use the KEK */
 #define HKDFGUARD_ERR_CRYPTO_ERROR (-5)         /* a cryptographic operation failed for a reason other than authentication: RNG or encryption */
-#define HKDFGUARD_ERR_INTERNAL_ERROR (-6)       /* an unexpected internal failure (a caught panic) */
+#define HKDFGUARD_ERR_INTERNAL_ERROR (-6)       /* an unexpected internal failure (a caught panic), or a wrap while the host's clock reads before 2026-01-01: nothing is wrapped; set the clock */
 /* -7 is reserved and never returned. A `service` string that isn't valid
  * UTF-8 is one more way for it to be invalid, reported as
  * HKDFGUARD_ERR_INVALID_SERVICE_NAME below. */
@@ -946,8 +946,9 @@ int hkdfguard_open_secret_file(
  * (HKDFGUARD_ERR_PAYLOAD_EXPIRED, then HKDFGUARD_ERR_KEY_ROTATION_REQUIRED;
  * see above); the key's encryption
  * budget (HKDFGUARD_ERR_ENCRYPTION_LIMIT_REACHED). The budget is 2^31
- * encryptions per key and algorithm per process, kept across idle
- * evictions; rotate the DEK to reset it. An RNG or cipher failure is
+ * encryptions per key and algorithm per process. A count that has reached
+ * 2^16 is kept until the process ends; a lower one ends with the key's last
+ * session. Rotate the DEK to reset it. An RNG or cipher failure is
  * HKDFGUARD_ERR_CRYPTO_ERROR.
  */
 int hkdfguard_encrypt(

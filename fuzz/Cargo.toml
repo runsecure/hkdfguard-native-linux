@@ -174,3 +174,10 @@ path = "fuzz_targets/delivery_state_file.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "rewrap_dek"
+path = "fuzz_targets/rewrap_dek.rs"
+test = false
+doc = false
+bench = false

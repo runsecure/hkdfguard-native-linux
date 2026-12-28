@@ -752,7 +752,7 @@ if (rc == HKDFGUARD_OK)
 | -3 | `HKDFGUARD_ERR_PROVIDER_UNAVAILABLE` | No allowed provider is available on this host (the TPM a `require` policy names, for example). Wrap and `hkdfguard_kek_exists` return this, not -17 or a 0 answer: there is nothing to provision on |
 | -4 | `HKDFGUARD_ERR_PROVIDER_ERROR` | A provider is present but failing |
 | -5 | `HKDFGUARD_ERR_CRYPTO_ERROR` | A cryptographic step failed for a reason other than authentication, such as the OS random number generator failing |
-| -6 | `HKDFGUARD_ERR_INTERNAL_ERROR` | An internal failure: a bug in the library (a caught panic) |
+| -6 | `HKDFGUARD_ERR_INTERNAL_ERROR` | An internal failure: a bug in the library (a caught panic), or a wrap while the host's clock reads before 2026-01-01 (set the clock) |
 | -8 | `HKDFGUARD_ERR_INVALID_SERVICE_NAME` | The service name breaks the naming rules |
 | -9 | `HKDFGUARD_ERR_POLICY_INVALID` | The policy file can't be used: it doesn't parse, a setting is invalid, it or its directory has unsafe ownership or permissions, or it requires a provider this build lacks |
 | -10 | `HKDFGUARD_ERR_PAYLOAD_MALFORMED` | The wrapped data isn't a well-formed payload: truncated, extra bytes, or a field no wrap produces |

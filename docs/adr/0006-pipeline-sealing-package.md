@@ -262,8 +262,9 @@ the pipeline runs again.
 - **Every connection is checked with `SO_PEERCRED`.** A peer whose UID is not the agent's
   is refused and the connection closed, before any request is read.
 - **The protocol** is one request per connection: a length-prefixed binary frame of at
-  most 1 MiB plus a small header, parsed strictly. Requests are served one at a time.
-  The parser is fuzzed.
+  most 32 MiB (a sealed export's envelopes for every host), parsed strictly; the value in
+  an `encrypt` request is at most 1 MiB. Requests are served one at a time. The parser is
+  to be fuzzed (see "Left to do").
 - **Memory.** The DEK's mapping and one 2 MiB wiped stack at a time must be lockable.
   `start` checks that `RLIMIT_MEMLOCK` allows at least 4 MiB and refuses with a message
   naming the setting otherwise (`ulimit -l`, `docker run --ulimit memlock=…`, a
@@ -597,7 +598,8 @@ If accepted:
 
 ### Where the work stands (2026-12-22)
 
-Steps 3.1 to 3.3 are implemented; 3.4 is in part.
+Steps 3.1 to 3.3 are implemented; 3.4 is in part. Updated 2026-12-28: the release
+workflow builds, attests and publishes `hkdfguard-pipeline` as an asset of its own.
 
 - **Done.** The workspace and the CI job of decision 2 (`pipeline` in
   `.github/workflows/build.yml`: clippy, tests, the end-to-end script, and the check that
@@ -621,6 +623,6 @@ Steps 3.1 to 3.3 are implemented; 3.4 is in part.
   second account, which the development machine does not have. The Docker test image
   can run it as root with a second user.
 - **Left to do.** The spec (`docs/specs/pipeline-agent-v1.md`); fuzz targets for the
-  protocol and hosts-file parsers; the reveal-path probe test of step 1; the release
-  workflow and user documentation (step 3.4). Step 2's notes in ADR-0004 and
+  protocol and hosts-file parsers; the reveal-path probe test of step 1; user
+  documentation beyond installing the tool (step 3.4). Step 2's notes in ADR-0004 and
   dek-delivery-v1 §1 are made.

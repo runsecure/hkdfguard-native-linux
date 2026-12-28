@@ -865,7 +865,8 @@ pub mod harden_flags {
     /// signature (Hardened Runtime, no `get-task-allow`), which the library
     /// can only check, not change, so without this flag a weak signature
     /// is only logged. On Linux `PR_SET_DUMPABLE` already guarantees it
-    /// whatever the binary, so the flag adds no further check.
+    /// whatever the binary; the flag adds one check, that no debugger is
+    /// attached already.
     pub const REQUIRE_PROTECTED_SIGNATURE: u32 = 0x1;
 
     /// Every flag this build knows. Any other bit is refused, so a flag

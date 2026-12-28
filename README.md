@@ -1311,7 +1311,8 @@ Builds packages on amd64/x86_64 and arm64/aarch64 for:
 
 Packages land in `dist/packages/<distro>-<arch>/`. Each build runs on its
 own distribution, built against that distribution's glibc and tpm2-tss.
-It runs the default and all-features test suites, then installs into a
+It runs the test suite with the default features and with every provider
+(the features the packages are built with), then installs into a
 clean container of that distribution, where
 [`packaging/smoke-test.sh`](packaging/smoke-test.sh) exercises it. The base
 images are pinned by digest in one table in `build-packages.sh`. CI does
@@ -1403,6 +1404,9 @@ whole build workflow above, then a `publish` job that
      (`lib/libhkdfguard.so.1`, with the `libhkdfguard.so` link for
      `-lhkdfguard`, and the static `lib/libhkdfguard.a`), CLI (`bin/`),
      header (`include/`), `LICENSE` and `THIRD-PARTY-LICENSES.txt`;
+   - `hkdfguard-pipeline-<version>-linux-<arch>.tar.gz` -- the pipeline tool
+     (`bin/hkdfguard-pipeline`), for build machines, never for hosts
+     ([ADR-0006](docs/adr/0006-pipeline-sealing-package.md));
    - `SHA256SUMS`;
 3. signs a [SLSA build provenance](https://slsa.dev/spec/v1.0/provenance)
    attestation for every asset, **and for every package and binary inside

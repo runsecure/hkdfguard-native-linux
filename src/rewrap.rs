@@ -10,10 +10,12 @@
 //! The new payload keeps the original's authenticated `dek_created_at`:
 //! re-wrapping moves a DEK to another KEK, it doesn't make it younger.
 
-use crate::audit::{self, Op};
+use crate::aead::cache::errno_name;
+use crate::audit::{self, KeySource, Op};
 use crate::error::status;
 use crate::secure_pages::{Options, SecurePages};
 use crate::{crypto, dek_age, policy, wall_clock};
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use zeroize::Zeroize;
 
@@ -32,8 +34,10 @@ struct Protected {
 
 impl Protected {
     /// Maps and (as the policy requires) locks the scratch memory. `Err`
-    /// is the status code; the caller audits it.
-    fn new(settings: &policy::SessionSettings, service: &str) -> Result<Self, i32> {
+    /// is the status code; the caller audits it. Memory the policy lets stay
+    /// unlocked is audited here, as a session's is: event 1012, naming `old`,
+    /// the payload being re-wrapped.
+    fn new(settings: &policy::SessionSettings, service: &str, old: &[u8]) -> Result<Self, i32> {
         let pages = SecurePages::new(std::mem::size_of::<Scratch>(), Options { guard_pages: true, secretmem: settings.use_secretmem })
             .map_err(|e| {
                 log::error!("hkdfguard: hkdfguard_rewrap_dek for service \"{service}\" could not map protected memory: {e}");
@@ -47,6 +51,9 @@ impl Protected {
                 );
                 return Err(status::MEMORY_PROTECTION_FAILED);
             }
+            let payload_sha256: [u8; 32] = Sha256::digest(old).into();
+            let reason = errno_name(e.raw_os_error());
+            audit::session_memory_unlocked(Op::RewrapDek, service, KeySource::Payload(&payload_sha256), reason);
         }
         Ok(Protected { pages })
     }
@@ -101,7 +108,7 @@ pub(crate) fn rewrap(service: &str, old: &[u8]) -> Result<Vec<u8>, i32> {
         }
     };
     // 6. Unwrap on the protected reveal path.
-    let mut protected = match Protected::new(&settings, service) {
+    let mut protected = match Protected::new(&settings, service, old) {
         Ok(p) => p,
         Err(code) => return fail(code),
     };

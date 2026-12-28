@@ -1087,7 +1087,8 @@ fn op_name(op: Op) -> &'static str {
     }
 }
 
-fn errno_name(errno: Option<i32>) -> &'static str {
+/// An `mlock` failure as event 1012 names it.
+pub(crate) fn errno_name(errno: Option<i32>) -> &'static str {
     match errno {
         Some(libc::ENOMEM) => "ENOMEM",
         Some(libc::EPERM) => "EPERM",

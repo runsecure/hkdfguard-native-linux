@@ -92,6 +92,7 @@ jobs:
           - sealed_secret
           - delivery_key_file
           - delivery_state_file
+          - rewrap_dek
     steps:
       # Scheduled: develop. Manual: the commit the run was started on, so
       # what runs is what the cache scope belongs to (see the top).

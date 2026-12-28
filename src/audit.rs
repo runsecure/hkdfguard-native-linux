@@ -1037,11 +1037,14 @@ pub(crate) fn decrypt_auth_failures(service: &str, key_file: KeySource<'_>, algo
     );
 }
 
-/// Session key memory could not be locked into RAM and the policy allowed
-/// that: event 1012, once per process. `reason` is the errno's name.
+/// Whether event 1012 has been written; tests clear it.
+pub(crate) static MEMORY_UNLOCKED_WRITTEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Key memory -- a session's, or a re-wrap's -- could not be locked into
+/// RAM and the policy allowed that: event 1012, once per process. `reason`
+/// is the errno's name.
 pub(crate) fn session_memory_unlocked(op: Op, service: &str, key_file: KeySource<'_>, reason: &str) {
-    static WRITTEN: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-    if WRITTEN.set(()).is_err() {
+    if MEMORY_UNLOCKED_WRITTEN.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return;
     }
     emit_for_key_file(
@@ -1049,7 +1052,7 @@ pub(crate) fn session_memory_unlocked(op: Op, service: &str, key_file: KeySource
         SESSION_MEMORY_UNLOCKED,
         &format!("op={} result=OK service={} reason={reason}", op.name(), quote(service.as_bytes())),
         key_file,
-        "session keys could not be locked into RAM (session.require_locked_memory = false allowed it), so they could \
+        "keys could not be locked into RAM (session.require_locked_memory = false allowed it), so they could \
          be written to swap. Raise RLIMIT_MEMLOCK (e.g. LimitMEMLOCK= in the systemd unit) (logged once per process)",
     );
 }

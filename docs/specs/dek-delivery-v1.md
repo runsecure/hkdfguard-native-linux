@@ -367,9 +367,10 @@ exist (`KEK_NOT_FOUND` otherwise).
 - **Retire.** `delivery-key retire --fingerprint <id>` removes `<service>.dk-prev` when
   its delivery key ID equals the fingerprint, and refuses anything else, including the
   current key. Event 1014.
-- **`hkdfguard retire`** (the KEK) also removes the service's `.dk`, `.dk-prev`,
-  `.state` and delivery-lock files, after the KEK is retired. A failure to remove one is reported and does
-  not undo the retirement.
+- **`hkdfguard retire`** (the KEK) also removes the service's `.dk`, `.dk-prev` and
+  `.state` files, after the KEK is retired. A failure to remove one is reported and does
+  not undo the retirement. The delivery-lock file stays: a delivery holding it would keep
+  its lock on the removed file while the next one locked a new file.
 
 A service therefore has at most two accepted delivery keys.
 

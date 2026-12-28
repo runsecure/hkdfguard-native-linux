@@ -64,11 +64,13 @@ comments and its own accommodations.
 
 ### C ABI entry points (`src/lib.rs`)
 
-The sixteen `extern "C"` functions read and write caller memory through
+The twenty `extern "C"` functions read and write caller memory through
 raw pointers. 0.9.2 added `hkdfguard_wrap_secret`,
 `hkdfguard_unwrap_secret` and `hkdfguard_open_secret_file`, which follow
 the DEK functions' pattern line for line; 0.9.3 added `hkdfguard_encrypt`
-and `hkdfguard_decrypt` (see "Encrypt and decrypt").
+and `hkdfguard_decrypt` (see "Encrypt and decrypt"); since then
+`hkdfguard_encrypt_wrapped`, `hkdfguard_decrypt_wrapped`,
+`hkdfguard_wrapped_key_release` and `hkdfguard_rewrap_dek` were added.
 
 | Invariant | Where it is established |
 |---|---|

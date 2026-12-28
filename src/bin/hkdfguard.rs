@@ -3370,7 +3370,8 @@ fn require_free_output(flag: &str, path: &str) -> Result<(), String> {
 
 // Creates `path` with exactly `mode` and writes `bytes` to it. Never
 // replaces a file, and never writes through a symlink. A file that could
-// not be written in full is removed.
+// not be written in full is removed, and what was written of it zeroed
+// first: `bytes` may be a signing seed.
 fn write_new_file(flag: &str, path: &str, bytes: &[u8], mode: u32) -> Result<File, String> {
     let mut file = OpenOptions::new()
         .write(true)
@@ -3391,7 +3392,7 @@ fn write_new_file(flag: &str, path: &str, bytes: &[u8], mode: u32) -> Result<Fil
         .and_then(|()| file.write_all(bytes))
         .and_then(|()| file.sync_all());
     if let Err(e) = written {
-        remove_created_file(Path::new(path), &file);
+        destroy_created_file(Path::new(path), file);
         return Err(format!("failed to write {flag} {path}: {e}"));
     }
     Ok(file)
@@ -4677,6 +4678,18 @@ mod tests {
         let moved = base.join("moved.key");
         remove_created_file(&moved, &file);
         assert!(!moved.exists(), "the created file itself is removed");
+    }
+
+    // A second name shows what is left in the file once the first is gone.
+    #[test]
+    fn a_created_secret_file_is_zeroed_before_it_is_removed() {
+        let dir = private_tempdir();
+        let (path, other) = (dir.path().join("signer.key"), dir.path().join("other-name"));
+        let file = write_new_file("--private-key-out", path.to_str().unwrap(), &[0x5a; 100], 0o600).unwrap();
+        fs::hard_link(&path, &other).unwrap();
+        destroy_created_file(&path, file);
+        assert!(!path.exists());
+        assert_eq!(fs::read(&other).unwrap(), [0u8; 100]);
     }
 
     #[test]

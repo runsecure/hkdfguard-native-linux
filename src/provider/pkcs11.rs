@@ -628,14 +628,12 @@ fn check_pin_state_dir(dir: &Path) -> std::result::Result<(), String> {
              PIN rejection. Remove the ACL (setfacl -b): its owner and one group, mode 2770, are all it should name"
         )));
     }
-    // And whoever can rename or replace the directory itself, from one
-    // above it, can do the same: every directory above must be root's (or
-    // this account's) alone to write, as for everything else policy names.
-    let above = std::fs::canonicalize(dir).ok().and_then(|real| real.parent().map(Path::to_path_buf));
-    if let Some(above) = above {
-        crate::secure_file::check_dir_chain(&above, crate::secure_file::Owner::RootOrCurrentUser).map_err(|e| fail(e.to_string()))?;
-    }
-    Ok(())
+    // And whoever can rename or replace the directory itself, or make its
+    // path lead elsewhere, can do the same: every directory above it, and
+    // every one holding a link on the way to it, must be root's (or this
+    // account's) alone to write, as for everything else policy names. One
+    // that can't be checked is refused.
+    crate::secure_file::check_location(dir, crate::secure_file::Owner::RootOrCurrentUser).map_err(|e| fail(e.to_string()))
 }
 
 fn shared_latch_text(identity: FileIdentity, reason: &str) -> String {
@@ -2029,6 +2027,28 @@ mod tests {
         let file = base.path().join("file");
         std::fs::write(&file, b"").unwrap();
         assert!(check_pin_state_dir(&file).unwrap_err().contains("not a directory"));
+    }
+
+    // Only the directories above where the path finally led were checked:
+    // whoever could write to a folder holding a link on the way could point
+    // it at a directory of their choice.
+    #[test]
+    fn the_pin_state_dir_is_refused_when_a_link_on_the_way_is_in_an_open_folder() {
+        let base = crate::secure_file::private_tempdir();
+        let real = base.path().join("real");
+        let dir = real.join("state");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let links = base.path().join("links");
+        std::fs::create_dir(&links).unwrap();
+        std::os::unix::fs::symlink(&real, links.join("to-real")).unwrap();
+        let through = links.join("to-real").join("state");
+
+        std::fs::set_permissions(&links, std::fs::Permissions::from_mode(0o755)).unwrap();
+        check_pin_state_dir(&through).expect("a link in a folder only this account can write to");
+        std::fs::set_permissions(&links, std::fs::Permissions::from_mode(0o777)).unwrap();
+        check_pin_state_dir(&dir).expect("the directory itself is as safe as before");
+        check_pin_state_dir(&through).expect_err("anyone could point the link elsewhere");
     }
 
     #[test]

@@ -117,7 +117,9 @@ This package contains the static library.
 # profile strips it, which suits the tarball release.
 export CARGO_PROFILE_RELEASE_STRIP=false
 export CARGO_PROFILE_RELEASE_DEBUG=line-tables-only
-cargo build --locked --offline --release --all-features
+# Every provider, on top of the default features. Named, not
+# --all-features: that would also turn on `pipeline`, which no package has.
+cargo build --locked --offline --release -p hkdfguard --features tpm2,pkcs11
 python3 packaging/third-party-licenses.py > target/THIRD-PARTY-LICENSES.txt
 
 %install
@@ -142,7 +144,7 @@ install -D -m 0644 packaging/hkdfguard.sysusers %{buildroot}%{_prefix}/lib/sysus
 
 %check
 cargo test --locked --offline
-cargo test --locked --offline --all-features
+cargo test --locked --offline -p hkdfguard --features tpm2,pkcs11
 
 # The groups in packaging/hkdfguard.sysusers, created before the files land.
 # Plain groupadd rather than each distribution's sysusers macros, which
