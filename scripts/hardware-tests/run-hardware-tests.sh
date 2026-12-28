@@ -55,7 +55,7 @@ for a in "$@"; do
 done
 MODE="${ARGS[0]:-full}"
 PHASE="${ARGS[1]:-}"
-HOST=$(hostname -s 2>/dev/null || hostname)
+HOST=$(uname -n); HOST=${HOST%%.*} # not `hostname`, which a minimal install may lack
 case "$MODE" in
     full) LOG="$HERE/hardware-tests-$HOST.log" ;;
     reboot) LOG="$HERE/hardware-tests-$HOST-reboot-${PHASE:-none}.log" ;;

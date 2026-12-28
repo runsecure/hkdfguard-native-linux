@@ -246,12 +246,12 @@ pub(crate) mod nonce_seam {
 
 #[cfg(test)]
 pub(crate) mod vectors {
-    //! The spec's known-answer vectors, loaded from the JSON file.
+    //! The spec's known-answer vectors, from the JSON file.
 
     pub(crate) fn json() -> serde_json_lite::Value {
-        let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/docs/specs/aead-sessions-v1-vectors.json"))
-            .expect("docs/specs/aead-sessions-v1-vectors.json");
-        serde_json_lite::parse(&text)
+        // Compiled in, so the tests also run where the source tree isn't
+        // (scripts/hardware-tests/make-bundle.sh).
+        serde_json_lite::parse(include_str!("../../docs/specs/aead-sessions-v1-vectors.json"))
     }
 
     pub(crate) fn unhex(s: &str) -> Vec<u8> {
@@ -554,7 +554,7 @@ mod tests {
 
     #[test]
     fn the_header_constants_are_these() {
-        let header = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/include/hkdfguard.h")).unwrap();
+        let header = include_str!("../../include/hkdfguard.h");
         for (name, value) in [
             ("HKDFGUARD_AEAD_AES_256_GCM", "1"),
             ("HKDFGUARD_AEAD_CHACHA20_POLY1305", "2"),

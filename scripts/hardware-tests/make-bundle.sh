@@ -112,6 +112,8 @@ cargo build --locked --features tpm2
 cp "$CARGO_TARGET_DIR/debug/hkdfguard" "$STAGE/bin/"
 cp "$CARGO_TARGET_DIR/debug/libhkdfguard.so" "$STAGE/lib/"
 ln -sf libhkdfguard.so "$STAGE/lib/libhkdfguard.so.1" # the SONAME (build.rs)
+# aead_unload opens the library one directory above its own, where cargo puts it.
+ln -sf ../lib/libhkdfguard.so "$STAGE/tests/libhkdfguard.so"
 
 echo "== C consumers"
 for prog in examples/wrap_unwrap.c examples/cli_unwrap_check.c; do

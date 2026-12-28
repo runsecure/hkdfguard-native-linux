@@ -23,10 +23,7 @@ use std::sync::OnceLock;
 
 fn vectors() -> &'static Value {
     static VECTORS: OnceLock<Value> = OnceLock::new();
-    VECTORS.get_or_init(|| {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/docs/specs/dek-delivery-v1-vectors.json");
-        serde_json_lite::parse(&std::fs::read_to_string(path).expect("docs/specs/dek-delivery-v1-vectors.json"))
-    })
+    VECTORS.get_or_init(|| serde_json_lite::parse(include_str!("../../docs/specs/dek-delivery-v1-vectors.json")))
 }
 
 pub(super) fn hexs(bytes: &[u8]) -> String {

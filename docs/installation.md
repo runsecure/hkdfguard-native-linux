@@ -166,6 +166,27 @@ The packages in a release are not signed individually; their integrity comes
 from the attestation and checksums you verified above, so zypper needs
 `--allow-unsigned-rpm` for these local files.
 
+To keep keys in a TPM on openSUSE Leap 16, install two more packages. The
+packages above don't bring them in, and neither does `tpm2.0-tools`:
+
+```sh
+sudo zypper install tpm2-0-tss libtss2-tcti-device0
+```
+
+- `tpm2-0-tss` installs the udev rules that give the `tss` group access to
+  `/dev/tpmrm0`, and creates the group. Without it, only root can open the
+  TPM.
+- `libtss2-tcti-device0` is the tpm2-tss module that talks to a TPM device.
+  The library loads it at run time, so nothing reports it missing at
+  installation.
+
+Check the result, then add each service's account to the group
+([configuration.md](configuration.md#tpm-20)):
+
+```sh
+ls -l /dev/tpmrm0                      # crw-rw---- root tss ...
+```
+
 **Check the installation**
 
 ```sh
@@ -196,7 +217,10 @@ hkdfguard-<version>-linux-<arch>/
 
 It was built on Ubuntu 24.04, so it needs glibc 2.39 or newer and the
 tpm2-tss 4.x runtime libraries from your distribution (on Debian and Ubuntu:
-`libtss2-esys-3.0.2-0t64`, `libtss2-mu-4.0.1-0t64`, `libtss2-tctildr0t64`).
+`libtss2-esys-3.0.2-0t64`, `libtss2-mu-4.0.1-0t64`, `libtss2-tctildr0t64`;
+on openSUSE Leap 16: `libtss2-esys0`, `libtss2-mu0`, `libtss2-tctildr0`, and
+for a TPM the two packages under
+[SLES 16 and openSUSE Leap 16](#packages-deb-and-rpm)).
 To install it under `/usr/local`:
 
 ```sh

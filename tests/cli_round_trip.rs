@@ -1651,7 +1651,7 @@ fn unhex(text: &str) -> Vec<u8> {
 // without a JSON parser.
 #[cfg(feature = "delivery")]
 fn delivery_vector(name: &str) -> String {
-    let text = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/docs/specs/dek-delivery-v1-vectors.json")).unwrap();
+    let text = include_str!("../docs/specs/dek-delivery-v1-vectors.json");
     let key = format!("\"{name}\": \"");
     let start = text.find(&key).unwrap_or_else(|| panic!("no {name} in the vectors")) + key.len();
     text[start..start + text[start..].find('"').unwrap()].to_string()

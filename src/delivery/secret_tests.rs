@@ -27,10 +27,7 @@ const CERT: &str = "ssl.certificate";
 
 fn vectors() -> &'static Value {
     static VECTORS: OnceLock<Value> = OnceLock::new();
-    VECTORS.get_or_init(|| {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/docs/specs/secret-delivery-v1-vectors.json");
-        serde_json_lite::parse(&std::fs::read_to_string(path).expect("docs/specs/secret-delivery-v1-vectors.json"))
-    })
+    VECTORS.get_or_init(|| serde_json_lite::parse(include_str!("../../docs/specs/secret-delivery-v1-vectors.json")))
 }
 
 fn block_of(secret: &[u8]) -> [u8; SECRET_BLOCK_LEN] {

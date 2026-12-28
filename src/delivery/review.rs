@@ -22,8 +22,7 @@ use serial_test::serial;
 use std::os::unix::fs::PermissionsExt;
 
 fn vectors() -> Value {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/docs/specs/dek-delivery-v1-vectors.json");
-    serde_json_lite::parse(&std::fs::read_to_string(path).unwrap())
+    serde_json_lite::parse(include_str!("../../docs/specs/dek-delivery-v1-vectors.json"))
 }
 
 // ---------------------------------------------------------------------

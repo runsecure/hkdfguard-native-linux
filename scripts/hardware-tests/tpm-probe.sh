@@ -19,6 +19,8 @@
 # no access, tpm2-tools missing, or an algorithm, curve, command or limit
 # the provider needs is absent. Everything else is reported, not judged.
 set -uo pipefail
+# ldconfig is in sbin, which an ordinary user's PATH leaves out on SUSE.
+PATH="$PATH:/usr/sbin:/sbin"
 
 ok()   { printf '  ok    %s\n' "$*"; }
 info() { printf '  info  %s\n' "$*"; }
@@ -45,7 +47,7 @@ if [ "$(uname -s)" != Linux ]; then
     exit 1
 fi
 distro=$( . /etc/os-release 2>/dev/null && echo "${PRETTY_NAME:-$ID $VERSION_ID}" )
-info "hostname:        $(hostname)"
+info "hostname:        $(uname -n)"
 info "distribution:    ${distro:-unknown}"
 info "kernel:          $(uname -r) ($(uname -m))"
 info "glibc:           $(getconf GNU_LIBC_VERSION 2>/dev/null || ldd --version 2>/dev/null | head -n1 || echo unknown)"
@@ -88,7 +90,7 @@ fi
 if command -v tpm2_getcap >/dev/null 2>&1; then
     ok "tpm2-tools: $(tpm2_getcap --version 2>/dev/null | head -n1)"
 else
-    fail "tpm2-tools not found: install 'tpm2-tools' (it also pulls in the tpm2-tss libraries the bundle links against)"
+    fail "tpm2-tools not found: install 'tpm2-tools' ('tpm2.0-tools' on SUSE; it also pulls in the tpm2-tss libraries the bundle links against)"
 fi
 # Tested on output, not pipeline status: under pipefail, awk exiting at the
 # first match makes a long `ldconfig -p` die of SIGPIPE, so a library that
@@ -273,7 +275,7 @@ info "EK certificates in NV:${ek:- none}"
 
 if [ -n "$RAW" ]; then
     {
-        echo "# tpm2_getcap, $(hostname), $(date -u +%Y-%m-%dT%H:%M:%SZ), TCTI $TCTI"
+        echo "# tpm2_getcap, $(uname -n), $(date -u +%Y-%m-%dT%H:%M:%SZ), TCTI $TCTI"
         for cap in properties-fixed properties-variable algorithms commands ecc-curves pcrs handles-persistent handles-nv-index; do
             printf '\n# ---- %s\n' "$cap"
             getcap "$cap"

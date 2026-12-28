@@ -302,6 +302,12 @@ fn plant(bytes: &[u8]) {
     std::hint::black_box(&copy);
 }
 
+// The CLI cargo built beside this test, or HKDFGUARD_TEST_CLI: see `cli`
+// in cli_round_trip.rs.
+fn cli() -> std::process::Command {
+    std::process::Command::new(std::env::var_os("HKDFGUARD_TEST_CLI").unwrap_or_else(|| env!("CARGO_BIN_EXE_hkdfguard").into()))
+}
+
 /// Fixed finding (regression test): the CLI exited 0 though nothing
 /// could be written to stdout. It now fails, and (for `provision`) prints
 /// what it could not deliver on stderr.
@@ -311,7 +317,7 @@ fn provision_fails_when_stdout_is_not_writable() {
     let dir = test_tmp::private_tempdir();
     setup(dir.path(), "com.review.stdout", &random(32), "", REQUIRE_EXTERNAL, "");
     let read_only = std::fs::File::open("/dev/null").unwrap();
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_hkdfguard"))
+    let out = cli()
         .args(["provision", "--service-name", "com.review.stdout"])
         .stdout(std::process::Stdio::from(read_only))
         .output()
@@ -340,7 +346,7 @@ fn cli_decrypt_locks_its_plaintext_buffers_or_refuses() {
     let value = encrypt(&service, &key_c, AES, b"", b"locked plaintext").unwrap();
 
     let run = |memlock: Option<u64>| {
-        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_hkdfguard"));
+        let mut cmd = cli();
         cmd.args(["decrypt", "-kf"]).arg(&key_path).args(["-sn", "com.review.decryptlock", "-alg", "aesgcm256", "--purpose", "none", "-v", &value]);
         if let Some(limit) = memlock {
             // SAFETY: setrlimit is async-signal-safe, and is all the child does before exec.

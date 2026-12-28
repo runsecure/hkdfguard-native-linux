@@ -977,6 +977,30 @@ mod tests {
     }
 
     #[test]
+    fn a_secret_is_read_into_its_own_block_up_to_the_limit() {
+        for len in [1, 2, MAX_SECRET_LEN - 1, MAX_SECRET_LEN] {
+            let input: Vec<u8> = (0..len).map(|i| i as u8 | 0x80).collect(); // never a newline
+            let mut secret = ProtectedSecret::read_from(&mut input.as_slice()).expect("a secret within the limit");
+            assert!(secret.pages.is_locked() || cfg!(miri), "the secret's mapping must be locked"); // Miri locks nothing
+            assert!(!secret.ends_with_newline());
+            let slot = secret.slot();
+            assert_eq!(slot.block[..2], (len as u16).to_le_bytes());
+            assert_eq!(slot.block[2..2 + len], input[..]);
+            assert!(slot.block[2 + len..].iter().all(|&b| b == 0), "the rest of the block is padding");
+            assert_eq!(slot.excess, [0]);
+
+            let mut input = input;
+            input[len - 1] = b'\n';
+            let secret = ProtectedSecret::read_from(&mut input.as_slice()).expect("a secret within the limit");
+            assert!(secret.ends_with_newline(), "{len} bytes");
+        }
+        for len in [0, MAX_SECRET_LEN + 1, MAX_SECRET_LEN + 2] {
+            let refused = ProtectedSecret::read_from(&mut vec![b'x'; len].as_slice()).expect_err("outside the limit");
+            assert_eq!(refused.status, status::INVALID_ARGUMENT, "{len} bytes");
+        }
+    }
+
+    #[test]
     fn debug_shows_nothing_of_the_dek() {
         let protected = ProtectedDek::from_bytes_for_tests(&[0xAB; 32]).unwrap();
         assert_eq!(format!("{protected:?}"), "ProtectedDek { .. }");

@@ -38,7 +38,12 @@ and it can drive several targets over SSH.
 
    - Install `tpm2-tools`. The probe needs it, and it pulls in the tpm2-tss
      libraries the bundle links against. Install SoftHSM2 too (`softhsm2`;
-     `softhsm` on RHEL and Fedora) if the PKCS#11 suite should run.
+     `softhsm` on RHEL, Fedora and openSUSE) if the PKCS#11 suite should run.
+   - On openSUSE Leap 16, `tpm2.0-tools` alone is not enough.
+     `tpm2-0-tss` holds the udev rules that let the `tss` group open
+     `/dev/tpmrm0`, and `libtss2-tcti-device0` is what talks to a TPM device.
+     A minimal install also lacks `tar`, which unpacks the bundle:
+     `sudo zypper install tpm2.0-tools tpm2-0-tss libtss2-tcti-device0 softhsm tar`.
    - Use an ordinary user in the `tss` group: `sudo usermod -aG tss <user>`,
      then log in again. Don't use root, because the tests that prove another
      user's file is refused skip as root. The runner refuses root unless
