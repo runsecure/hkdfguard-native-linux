@@ -521,6 +521,16 @@ descriptor, which lives for the whole command, and a NUL-terminated name.
 `stat`. The `/proc/self/fd/<n>` path given to `linkat` names a descriptor
 the caller holds open.
 
+### `rewrap`'s exchange of names (December 2026 review, L-2)
+
+Five blocks in `src/bin/hkdfguard.rs`, and more in its tests.
+
+| Invariant | Why it holds |
+|---|---|
+| **`exchange_at` (`renameat2`), and the `renameat` and `unlinkat` in `replace_only_over`, take a live descriptor and NUL-terminated names.** | The key folder's descriptor and names, as in the paragraph above. |
+| **`SignalsHeld` reads no uninitialized signal set.** | Both sets start zeroed; `sigemptyset` initializes the one it blocks, and `pthread_sigmask` fills the one it restores. It can fail only for an unknown first argument, and these are constants. |
+| **The mask is restored on the thread it was taken from.** | The guard is a local of one function, dropped when that returns. Blocking only defers the three signals, and changes no handler. |
+
 ### The audit trail's stream socket (December 2026 review, F10)
 
 `send_stream` (`src/audit.rs`) sends a record over a new connection when

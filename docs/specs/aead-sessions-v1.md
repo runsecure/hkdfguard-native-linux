@@ -2087,11 +2087,17 @@ unknown flags and other commands' flags refused.
 6. **Replace the file atomically,** under the directory and ownership rules `wrap`
    applies to a key file it writes: create a temporary file in the same directory with
    `O_CREAT | O_EXCL | O_NOFOLLOW`, write the payload, `fsync` it, give it the original
-   file's owner and group, `rename` it over the original, and `fsync` the directory.
-   Immediately before the `rename`, check that the path still names the file read in
-   step 3, with the same bytes. If it doesn't, exit 1 without replacing it: a new key file
-   (a `wrap --force`, say) landed meanwhile, and the re-wrapped old DEK must not overwrite
-   it. A failure at any step removes the temporary file and leaves the original untouched.
+   file's owner and group, put it in the original's place, and `fsync` the directory.
+   First check that the path still names the file read in step 3, with the same bytes. If
+   it doesn't, exit 1 without replacing it: a new key file (a `wrap --force`, say) landed
+   meanwhile, and the re-wrapped old DEK must not overwrite it. Then exchange the two
+   names (`renameat2` with `RENAME_EXCHANGE`) and make the same check on the file that
+   came out. If it is another one, exchange them back, again checking what comes out, and
+   exit 1; otherwise remove it. While the names are exchanged, the signals that remove
+   the temporary file are held back. If the newer file can't be put back, keep both files
+   and name them in the error. Only where the filesystem or kernel can't exchange names
+   (`EINVAL`, `ENOSYS`), `rename` the new file over the original instead.
+   A failure at any other step removes the temporary file and leaves the original untouched.
    **Mode:** the original's permission bits restricted to owner read and write and group
    read (`old & 0o640`), with owner read always set. So `0400` stays `0400` and `0440`
    stays `0440`; bits for others and group write are dropped, never added.

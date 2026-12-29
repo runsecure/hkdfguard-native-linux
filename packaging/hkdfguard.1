@@ -188,7 +188,8 @@ group write and any access for others: 0400 stays 0400 and 0644 becomes
 0640. So only root, or the file's owner as a member of its group, can
 re-wrap it; anyone else is refused before the provider is reached. The
 file is replaced atomically; on any failure the original is left as it
-was. Event 1016 is written once the file is replaced, and a re-wrap whose
+was. If something else replaces the key file meanwhile, that newer file is
+kept and the command fails. Event 1016 is written once the file is replaced, and a re-wrap whose
 file could not be written is recorded as a failure instead. Prints the old
 and new KEK fingerprints and the DEK's creation time: they must differ
 before the old KEK is deleted, which makes every payload still under it

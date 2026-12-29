@@ -190,13 +190,19 @@ provider isn't asked to unwrap anything.
 
 The file is replaced atomically: the new payload is written to a
 temporary file beside it, flushed, given the old file's owner and group,
-renamed over it, and the folder flushed. Its mode is the old file's,
+swapped with it, and the folder flushed. If a newer key file has landed
+there meanwhile (a `wrap --force`, say), that one is kept and `rewrap`
+exits 1. On a filesystem that can't swap two names, the file is renamed
+over the old one instead, and a newer file that lands in the instant
+before that is lost, so don't run `wrap --force` on the same key file at
+the same time there. The new file's mode is the old file's,
 restricted to owner read/write and group read with owner read always set:
 `0400` stays `0400`, `0440` stays `0440`, `0644` becomes `0640`. Only
 root, or the file's owner while a member of its group, can do that; anyone
 else is refused before any provider is reached. The old file is then
 overwritten. A failure at any step leaves the original untouched and no
-temporary file behind. Who may run it, and which folders it writes in,
+temporary file behind, except that if a newer file could not be put back,
+both are kept and the error names them. Who may run it, and which folders it writes in,
 follow `wrap --force`'s rules. It prints one line: the file, the old and
 new KEK fingerprints, and `dek_created_at` in RFC 3339 UTC. Audit event
 1016 records it, with the key file, once the file has been replaced; a

@@ -285,6 +285,8 @@ done
 - The shared library states its version in an ELF note, .note.hkdfguard,
   which the language bindings read before loading it. They can so load a
   copy that no package manager has a record of.
+- `rewrap` no longer overwrites a key file that something else puts in place
+  at the moment it replaces the old one: the newer file is kept.
 
 * Wed Dec 16 2026 runsecure <torin@torinblair.com> - 0.9.4-1
 - Envelope delivery (ADR-0004): a DEK can be delivered to `hkdfguard wrap`

@@ -2384,9 +2384,9 @@ fn run_rewrap(key_file_path: String, mut service_name: String, expected: Option<
         ));
     }
 
-    // 5. Replaced atomically: staged beside it, flushed, renamed over it --
-    // if it is still the file read in step 2 -- the folder flushed. Any failure before the rename leaves the original
-    // as it was.
+    // 5. Replaced atomically: staged beside it, flushed, put in its place
+    // if that is still the file read in step 2, the folder flushed. A
+    // failure before then leaves what is there as it was.
     let staged = stage_key_file_owned(&target.checked, &shown, pending.payload(), Some(meta.uid()), Some(&group), mode)?;
     let mut published = false;
     let result = publish_key_file_reporting(staged, &target.checked, &shown, true, Some(&read), &mut published);
@@ -2885,6 +2885,162 @@ impl ReadKeyFile<'_> {
     }
 }
 
+fn changed_meanwhile(shown: &str) -> String {
+    format!(
+        "{shown} was changed, replaced or removed by something else while it was being re-wrapped; it was left as it is \
+         now. If it holds a new key file that still needs re-wrapping, run rewrap again"
+    )
+}
+
+fn not_compared(shown: &str, e: &std::io::Error) -> String {
+    format!("{shown} could not be compared with the key file that was read ({e}); it was not replaced")
+}
+
+// Exchanges what `a` and `b` in `dir` name, in one step: both names exist
+// throughout.
+fn exchange_at(dir: &File, a: &CStr, b: &CStr) -> std::io::Result<()> {
+    #[cfg(test)]
+    if test_hooks::exchange_unsupported() {
+        return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+    }
+    // SAFETY: a valid descriptor and NUL-terminated names.
+    if unsafe { libc::renameat2(dir.as_raw_fd(), a.as_ptr(), dir.as_raw_fd(), b.as_ptr(), libc::RENAME_EXCHANGE) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+// Holds back the signals `RemoveOnSignal` handles while it lives; one that
+// arrives meanwhile is delivered when it is dropped.
+struct SignalsHeld {
+    before: libc::sigset_t,
+}
+
+impl SignalsHeld {
+    fn hold() -> Self {
+        // SAFETY: an all-zero `sigset_t` is valid storage for sigemptyset
+        // and pthread_sigmask to fill; both sets live for the calls. None
+        // of these can fail with these arguments.
+        unsafe {
+            let mut held: libc::sigset_t = std::mem::zeroed();
+            let mut before: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut held);
+            for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+                libc::sigaddset(&mut held, signal);
+            }
+            libc::pthread_sigmask(libc::SIG_BLOCK, &held, &mut before);
+            SignalsHeld { before }
+        }
+    }
+}
+
+impl Drop for SignalsHeld {
+    fn drop(&mut self) {
+        // SAFETY: the mask pthread_sigmask returned in `hold`; no old one
+        // is asked for.
+        unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &self.before, std::ptr::null_mut()) };
+    }
+}
+
+// Puts the staged `file` at `name` in place of the file `read` describes,
+// and of no other. rename(2) can't compare, and destroys what it replaces.
+// So the two names are exchanged, which destroys nothing, and the file
+// that came out is compared: if it is not the one that was read, it is
+// newer, and goes back (`put_back`). No lock is involved, so this holds
+// whatever wrote the newer file, and nobody can block it by holding one.
+//
+// On success the old file has lost its name, as after a rename. On failure
+// `name` holds what something else put there, except where the message
+// says otherwise.
+//
+// Once exchanged, the temporary name may be a newer key file's only one,
+// so from just before then a signal must not remove it: `interrupted` is
+// let go, and the signals wait until the names are settled.
+//
+// A filesystem that can't exchange names (EINVAL; ENOSYS from a kernel or
+// sandbox without the call) gets a plain rename, straight after the
+// caller's comparison: only there is a file that lands between the two
+// still overwritten.
+#[allow(clippy::too_many_arguments)]
+fn replace_only_over(
+    read: &ReadKeyFile,
+    dir: &File,
+    name: &CStr,
+    temp_name: &CStr,
+    file: &File,
+    shown: &str,
+    temp: &Path,
+    interrupted: &mut Option<RemoveOnSignal>,
+) -> Result<(), String> {
+    #[cfg(test)]
+    test_hooks::before_exchange(temp);
+    let _held = SignalsHeld::hold();
+    drop(interrupted.take());
+    if let Err(e) = exchange_at(dir, temp_name, name) {
+        let result = match e.raw_os_error() {
+            Some(libc::EINVAL | libc::ENOSYS) => {
+                // SAFETY: a valid descriptor and NUL-terminated names.
+                if unsafe { libc::renameat(dir.as_raw_fd(), temp_name.as_ptr(), dir.as_raw_fd(), name.as_ptr()) } == 0 {
+                    return Ok(());
+                }
+                format!("failed to replace {shown}: {}", std::io::Error::last_os_error())
+            }
+            Some(libc::ENOENT) => changed_meanwhile(shown),
+            _ => format!("failed to replace {shown}: {e}"),
+        };
+        remove_created_at(dir, temp_name, file);
+        return Err(result);
+    }
+    #[cfg(test)]
+    test_hooks::after_exchange(temp);
+
+    let why = match read.is_still_at(dir, temp_name) {
+        Ok(true) => {
+            // The old file, just confirmed. If its name can't be removed,
+            // the caller finds it still has one and warns.
+            // SAFETY: a valid descriptor and a NUL-terminated name.
+            unsafe { libc::unlinkat(dir.as_raw_fd(), temp_name.as_ptr(), 0) };
+            return Ok(());
+        }
+        Ok(false) => changed_meanwhile(shown),
+        Err(e) => not_compared(shown, &e),
+    };
+    match put_back(dir, name, temp_name, file) {
+        Ok(()) => Err(why),
+        Err(e) => Err(format!(
+            "{shown} was replaced by something else just as the re-wrapped file took its name, and the newer file could \
+             not be put back ({e}). It may be the only copy of a new key: look for it at {}, and check it and {shown} \
+             before using or deleting either",
+            temp.display()
+        )),
+    }
+}
+
+// How many newer key files in a row `put_back` gives way to.
+const PUT_BACK_ATTEMPTS: usize = 16;
+
+// After an exchange that put `file` at `name` and moved a newer file to
+// `temp_name`: exchanges them back, and removes `file`. If what comes out
+// is not what this run last put at `name`, something newer still had
+// landed there, so that goes back in turn, and the one it had replaced is
+// removed. Until it succeeds nothing is removed, so an error leaves the
+// newer file at one of the two names.
+fn put_back(dir: &File, name: &CStr, temp_name: &CStr, file: &File) -> std::io::Result<()> {
+    let mut placed = file.try_clone()?;
+    for _ in 0..PUT_BACK_ATTEMPTS {
+        // Held open, so that its inode number can't be another file's.
+        let newer = open_at(dir, temp_name, libc::O_PATH | libc::O_NOFOLLOW, 0)?;
+        exchange_at(dir, temp_name, name)?;
+        if is_file_at(&placed, dir, temp_name) {
+            dir.sync_all()?;
+            remove_created_at(dir, temp_name, &placed);
+            return Ok(());
+        }
+        placed = newer;
+    }
+    Err(std::io::Error::other("it kept being replaced"))
+}
+
 // `publish_key_file`, setting `published` once the new key file has taken
 // its name: from then on a failure is about a file that was written.
 //
@@ -2894,12 +3050,11 @@ impl ReadKeyFile<'_> {
 // between -- the folder's owner can -- is refused and left alone, and
 // nothing is published. Once named, the key file must still be that file.
 //
-// With `only_over`, the file replaced must be the one it describes, as of
-// the last thing done before the rename: `rewrap` spends a while in the
-// provider, and a `wrap --force` that lands meanwhile has put a newer DEK
-// there, which the old one must not overwrite. (rename(2) can't compare,
-// so a write between that check and the rename, two system calls apart,
-// is not seen.)
+// With `only_over`, the file replaced must be the one it describes:
+// `rewrap` spends a while in the provider, and a `wrap --force` that lands
+// meanwhile has put a newer DEK there, which the old one must not
+// overwrite. It is compared before anything is replaced, and again by
+// `replace_only_over`, for a file that lands after the first comparison.
 fn publish_key_file_reporting(
     staged: StagedKeyFile,
     path: &Path,
@@ -2908,12 +3063,12 @@ fn publish_key_file_reporting(
     only_over: Option<&ReadKeyFile>,
     published: &mut bool,
 ) -> Result<Option<String>, String> {
-    // `_interrupted` is held to the end: by then the temporary name is gone.
-    let StagedKeyFile { dir, folder, name, temp_name, file, temp, interrupted: _interrupted } = staged;
+    // `interrupted` is held to the end: by then the temporary name is gone.
+    // (`replace_only_over` lets go of it sooner.)
+    let StagedKeyFile { dir, folder, name, temp_name, file, temp, interrupted } = staged;
+    let mut interrupted = Some(interrupted);
     #[cfg(test)]
     test_hooks::before_publish(&temp);
-    #[cfg(not(test))]
-    let _ = &temp;
     let fail = |e: String| {
         remove_created_at(&dir, &temp_name, &file);
         Err(e)
@@ -2945,17 +3100,15 @@ fn publish_key_file_reporting(
         let unchanged = if replacing { read.is_still_at(&dir, &name) } else { Ok(false) };
         match unchanged {
             Ok(true) => {}
-            Ok(false) => {
-                return fail(format!(
-                    "{shown} was changed, replaced or removed by something else while it was being re-wrapped; it was left \
-                     as it is now. If it holds a new key file that still needs re-wrapping, run rewrap again"
-                ))
-            }
-            Err(e) => return fail(format!("{shown} could not be compared with the key file that was read ({e}); it was not replaced")),
+            Ok(false) => return fail(changed_meanwhile(shown)),
+            Err(e) => return fail(not_compared(shown, &e)),
         }
-    }
-
-    if replacing {
+        if let Err(e) = replace_only_over(read, &dir, &name, &temp_name, &file, shown, &temp, &mut interrupted) {
+            // Only if the newer file could not be put back.
+            *published = is_file_at(&file, &dir, &name);
+            return Err(e);
+        }
+    } else if replacing {
         // SAFETY: a valid descriptor and NUL-terminated names.
         if unsafe { libc::renameat(dir.as_raw_fd(), temp_name.as_ptr(), dir.as_raw_fd(), name.as_ptr()) } != 0 {
             return fail(format!("failed to replace {shown}: {}", std::io::Error::last_os_error()));
@@ -4086,6 +4239,42 @@ mod test_hooks {
     thread_local! {
         static BEFORE_PUBLISH: RefCell<Option<Hook>> = RefCell::new(None);
         static SIGNING_KEY_WRITTEN: RefCell<Option<Hook>> = RefCell::new(None);
+        static BEFORE_EXCHANGE: RefCell<Option<Hook>> = RefCell::new(None);
+        static AFTER_EXCHANGE: RefCell<Option<Hook>> = RefCell::new(None);
+        static EXCHANGE_UNSUPPORTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Runs `hook` with the staged file's path when the next `rewrap` on
+    /// this thread has compared the key file and is about to replace it.
+    pub(super) fn set_before_exchange(hook: impl FnOnce(&Path) + 'static) {
+        BEFORE_EXCHANGE.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(super) fn before_exchange(temp: &Path) {
+        if let Some(hook) = BEFORE_EXCHANGE.with(|h| h.borrow_mut().take()) {
+            hook(temp);
+        }
+    }
+
+    /// Runs `hook` with the staged file's path, which by then names the
+    /// file that was replaced, straight after the exchange.
+    pub(super) fn set_after_exchange(hook: impl FnOnce(&Path) + 'static) {
+        AFTER_EXCHANGE.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(super) fn after_exchange(temp: &Path) {
+        if let Some(hook) = AFTER_EXCHANGE.with(|h| h.borrow_mut().take()) {
+            hook(temp);
+        }
+    }
+
+    /// Whether this thread's exchanges fail as on a filesystem without them.
+    pub(super) fn set_exchange_unsupported(unsupported: bool) {
+        EXCHANGE_UNSUPPORTED.with(|u| u.set(unsupported));
+    }
+
+    pub(super) fn exchange_unsupported() -> bool {
+        EXCHANGE_UNSUPPORTED.with(|u| u.get())
     }
 
     /// Runs `hook` with the staged temporary file's path when the next
@@ -6156,6 +6345,137 @@ mod tests {
             assert_eq!(fs::read(&key).ok().as_deref(), left, "{what}");
             assert_only(dir.path(), if left.is_some() { &["wrapped.key"] } else { &[] });
         }
+    }
+
+    // Publishes `new` as `rewrap` would over the key file at `key`, which
+    // it reads now.
+    fn rewrap_over(key: &Path, new: &[u8], published: &mut bool) -> Result<Option<String>, String> {
+        let bytes = fs::read(key).unwrap();
+        let meta = fs::metadata(key).unwrap();
+        let read = ReadKeyFile { dev: meta.dev(), ino: meta.ino(), bytes: &bytes };
+        let staged = stage_key_file(key, "wrapped.key", new, None, KEY_FILE_MODE).unwrap();
+        publish_key_file_reporting(staged, key, "wrapped.key", true, Some(&read), published)
+    }
+
+    fn old_key_file(dir: &tempfile::TempDir) -> PathBuf {
+        let key = fs::canonicalize(dir.path()).unwrap().join("wrapped.key");
+        write_key(&key, b"the old key file", false).unwrap();
+        key
+    }
+
+    // L-2: a key file that lands after the comparison, when nothing but
+    // the replacement itself is left to do, is not overwritten either.
+    #[test]
+    fn a_key_file_that_lands_after_the_comparison_is_put_back() {
+        type Case = (&'static str, fn(&Path), Option<&'static [u8]>);
+        let changes: [Case; 3] = [
+            ("replaced", |key| rename_new_over(key, b"a newer DEK's file"), Some(b"a newer DEK's file")),
+            ("rewritten", |key| fs::write(key, b"THE OLD KEY FILE").unwrap(), Some(b"THE OLD KEY FILE")),
+            ("removed", |key| fs::remove_file(key).unwrap(), None),
+        ];
+        for (what, change, left) in changes {
+            let dir = private_tempdir();
+            let key = old_key_file(&dir);
+            let at = key.clone();
+            test_hooks::set_before_exchange(move |_| change(&at));
+            let mut published = false;
+            let err = rewrap_over(&key, b"re-wrapped old DEK", &mut published).unwrap_err();
+            assert!(err.contains("while it was being re-wrapped"), "{what}: {err}");
+            assert!(!published, "{what}");
+            assert_eq!(fs::read(&key).ok().as_deref(), left, "{what}");
+            assert_only(dir.path(), if left.is_some() { &["wrapped.key"] } else { &[] });
+        }
+    }
+
+    // And one that lands while the first is being put back wins over both.
+    #[test]
+    fn the_newest_of_several_key_files_that_land_is_the_one_kept() {
+        let dir = private_tempdir();
+        let key = old_key_file(&dir);
+        let (first, second) = (key.clone(), key.clone());
+        test_hooks::set_before_exchange(move |_| rename_new_over(&first, b"newer"));
+        test_hooks::set_after_exchange(move |_| rename_new_over(&second, b"newest"));
+        let mut published = false;
+        rewrap_over(&key, b"re-wrapped old DEK", &mut published).unwrap_err();
+        assert!(!published);
+        assert_eq!(fs::read(&key).unwrap(), b"newest");
+        assert_only(dir.path(), &["wrapped.key"]);
+    }
+
+    // A newer key file that can't be put back is kept, and the message
+    // says where.
+    #[test]
+    fn a_newer_key_file_that_cannot_be_put_back_is_kept_and_named() {
+        let dir = private_tempdir();
+        let key = old_key_file(&dir);
+        let at = key.clone();
+        test_hooks::set_before_exchange(move |_| rename_new_over(&at, b"a newer DEK's file"));
+        let kept: std::rc::Rc<std::cell::RefCell<PathBuf>> = Default::default();
+        let temp = kept.clone();
+        test_hooks::set_after_exchange(move |t| {
+            *temp.borrow_mut() = t.to_path_buf();
+            test_hooks::set_exchange_unsupported(true);
+        });
+        let mut published = false;
+        let result = rewrap_over(&key, b"re-wrapped old DEK", &mut published);
+        test_hooks::set_exchange_unsupported(false);
+        let (err, kept) = (result.unwrap_err(), kept.borrow().clone());
+        assert!(err.contains("could not be put back") && err.contains(kept.to_str().unwrap()), "{err}");
+        assert!(published, "the re-wrapped file does have the name");
+        assert_eq!(fs::read(&kept).unwrap(), b"a newer DEK's file");
+        assert_eq!(fs::read(&key).unwrap(), b"re-wrapped old DEK");
+    }
+
+    // A signal while the names are exchanged must not remove the temporary
+    // name, which may then be a newer key file's only one.
+    #[test]
+    fn nothing_is_removed_by_a_signal_once_the_names_are_exchanged() {
+        let dir = private_tempdir();
+        let key = old_key_file(&dir);
+        let ran = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen = ran.clone();
+        test_hooks::set_after_exchange(move |temp| {
+            // SAFETY: valid storage, filled by the calls; a null set only
+            // asks for the current mask.
+            unsafe {
+                let mut mask: libc::sigset_t = std::mem::zeroed();
+                libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &mut mask);
+                for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+                    assert_eq!(libc::sigismember(&mask, signal), 1);
+                }
+            }
+            // Another test may have armed its own by now, but not this one.
+            let armed = STAGED_TEMP.load(std::sync::atomic::Ordering::SeqCst);
+            if !armed.is_null() {
+                // SAFETY: a non-null STAGED_TEMP is never freed.
+                let armed = unsafe { CStr::from_ptr(armed) };
+                assert_ne!(armed.to_bytes(), temp.as_os_str().as_encoded_bytes());
+            }
+            seen.set(true);
+        });
+        assert_eq!(rewrap_over(&key, b"re-wrapped old DEK", &mut false).unwrap(), None, "and the old file was overwritten");
+        assert!(ran.get());
+        // SAFETY: as above.
+        unsafe {
+            let mut mask: libc::sigset_t = std::mem::zeroed();
+            libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &mut mask);
+            assert_eq!(libc::sigismember(&mask, libc::SIGTERM), 0, "the mask is restored");
+        }
+    }
+
+    // Where names can't be exchanged, the file is replaced all the same.
+    #[test]
+    fn without_an_exchange_the_key_file_is_replaced_by_a_rename() {
+        let dir = private_tempdir();
+        let key = old_key_file(&dir);
+        test_hooks::set_exchange_unsupported(true);
+        let mut published = false;
+        let result = rewrap_over(&key, b"re-wrapped old DEK", &mut published);
+        test_hooks::set_exchange_unsupported(false);
+        assert_eq!(result.unwrap(), None);
+        assert!(published);
+        assert_eq!(fs::read(&key).unwrap(), b"re-wrapped old DEK");
+        assert_only(dir.path(), &["wrapped.key"]);
     }
 
     // A new file renamed over `path`, as `wrap --force` in another process.
