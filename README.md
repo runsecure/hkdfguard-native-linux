@@ -1384,7 +1384,7 @@ push to `main` and `develop` and on every pull request:
 | `test` | `docker/run-tests.sh` -- the full matrix against swtpm and SoftHSM2 -- on amd64 and arm64 |
 | `packages` | `packaging/build-packages.sh` for each distribution and architecture: build, both test suites, lintian, clean-container smoke test |
 | `binaries` | `docker/build-dist.sh` for each architecture |
-| `overlay` | `packaging/build-overlay.sh` for each architecture: both container overlay targets, each tested in a consumer image (see "Container overlay image") |
+| `overlay` | `packaging/build-overlay.sh` for each architecture: both container overlay targets, each tested in a consumer image, where the Go binding must load the library too (see "Container overlay image") |
 
 Each architecture runs on its own native runner (`ubuntu-24.04`,
 `ubuntu-24.04-arm`), not under QEMU. Every third-party action is pinned
@@ -1723,6 +1723,9 @@ To build and test locally, from `dist/packages/ubuntu24.04-<arch>/`
 ```sh
 packaging/build-overlay.sh    # hkdfguard-overlay:local and hkdfguard-overlay-dev:local for this architecture
 ```
+
+Set `GO_BINDING` to a checkout of `hkdfguard-go` to test, as CI does, that the
+Go binding loads the library from each consumer image.
 
 ## External-secret file requirements
 

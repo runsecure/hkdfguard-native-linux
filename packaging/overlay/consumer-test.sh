@@ -11,8 +11,9 @@
 #                           file, then SoftHSM2 once one exists
 #
 # Expects examples/ at /examples and include/ at /include (read-only
-# mounts; the runtime overlay has no header). packaging/build-overlay.sh
-# runs it.
+# mounts; the runtime overlay has no header), and, to test that a language
+# binding loads the library, its load check at /binding-check.
+# packaging/build-overlay.sh runs it.
 set -euo pipefail
 
 section() { printf '\n\033[1;36m== %s ==\033[0m\n' "$1"; }
@@ -61,6 +62,17 @@ int main(void) {
 C
 cc -o "$work/dlopen_check" "$work/dlopen_check.c" -ldl
 "$work/dlopen_check"
+
+if [ -e /binding-check ]; then
+    section "a language binding loads the library"
+    # No package installed it, so the binding can only go by the version the
+    # library states itself (src/version_note.rs).
+    if dpkg-query -W libhkdfguard1 >/dev/null 2>&1; then
+        echo "dpkg has a record of libhkdfguard1, so this would not test the library's own version" >&2
+        exit 1
+    fi
+    /binding-check
+fi
 
 build wrap_unwrap
 build cli_unwrap_check

@@ -10,7 +10,13 @@
 # Leaves hkdfguard-overlay:local and hkdfguard-overlay-dev:local loaded in
 # Docker for that architecture (KEEP=0 removes them too).
 #
-# Usage: [ARCH=amd64|arm64] packaging/build-overlay.sh
+# With GO_BINDING, a checkout of runsecure/hkdfguard-go, each consumer also
+# loads the library through that binding, whose loader refuses one it can't
+# establish the version of. It is built with this machine's Go and C
+# compiler, so this machine must be of that architecture, with a glibc no
+# newer than Ubuntu 24.04's.
+#
+# Usage: [ARCH=amd64|arm64] [GO_BINDING=<folder>] packaging/build-overlay.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -30,12 +36,29 @@ TEMP_TAGS=(hkdfguard-overlay-consumer:plain hkdfguard-overlay-consumer:dev)
 # No Sigstore bundle locally: only the release workflow has an identity to
 # sign with, so the overlay's sigstore context is empty here.
 no_bundle=$(mktemp -d)
+binding=$(mktemp -d)
 cleanup() {
-    rm -rf "$no_bundle"
+    rm -rf "$no_bundle" "$binding"
     for tag in "${TEMP_TAGS[@]}"; do docker rmi -f "$tag" >/dev/null 2>&1 || true; done
     if [ "${KEEP:-1}" = 0 ]; then docker rmi -f hkdfguard-overlay:local hkdfguard-overlay-dev:local >/dev/null 2>&1 || true; fi
 }
 trap cleanup EXIT
+
+binding_mount=()
+if [ -n "${GO_BINDING:-}" ]; then
+    echo "=== Building the Go binding's load check ==="
+    module=$(cd "$GO_BINDING/native" && pwd)
+    # As a package of the binding's own module, so its go.mod and go.sum
+    # decide every dependency. -overlay puts it there without writing to
+    # the checkout.
+    printf '{"Replace": {"%s": "%s"}}\n' "$module/overlaycheck/main.go" \
+        "$PWD/packaging/overlay/binding-check/main.go" > "$binding/overlay.json"
+    (cd "$module" && CGO_ENABLED=1 GOARCH="$arch" GOFLAGS=-mod=readonly \
+        go build -buildvcs=false -overlay "$binding/overlay.json" -o "$binding/binding-check" ./overlaycheck)
+    binding_mount=(-v "$binding/binding-check:/binding-check:ro")
+else
+    echo "GO_BINDING is not set: not testing that a language binding loads the library"
+fi
 
 case "$arch" in amd64) multiarch=x86_64-linux-gnu ;; arm64) multiarch=aarch64-linux-gnu ;; esac
 expected_overlay="-rw-r--r-- 0/0 usr/lib/$multiarch/libhkdfguard.so.1
@@ -91,6 +114,7 @@ DOCKERFILE
         -v "$(pwd)/examples:/examples:ro" \
         -v "$(pwd)/include:/include:ro" \
         -v "$(pwd)/packaging/overlay/consumer-test.sh:/consumer-test.sh:ro" \
+        "${binding_mount[@]}" \
         "hkdfguard-overlay-consumer:$mode" bash /consumer-test.sh "$mode"
 done
 

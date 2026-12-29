@@ -244,7 +244,21 @@ jobs:
         with:
           name: packages-ubuntu24.04-${{ matrix.arch }}
           path: dist/packages/ubuntu24.04-${{ matrix.arch }}
+      # The Go binding, whose loader refuses a library it can't establish the
+      # version of. At a fixed commit, so a change there can't fail a build
+      # here; move it on when that loader's rules change.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: runsecure/hkdfguard-go
+          ref: 6a74a32ca46592c8be37b10348c7777115b6f23f
+          path: hkdfguard-go
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: hkdfguard-go/native/go.mod
+          cache: false
       - name: Build both overlay targets and test each in a consumer image
         run: packaging/build-overlay.sh
         env:
           ARCH: ${{ matrix.arch }}
+          GO_BINDING: hkdfguard-go

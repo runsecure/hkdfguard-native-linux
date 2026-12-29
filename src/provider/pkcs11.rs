@@ -3171,6 +3171,46 @@ mod tests {
     #[test]
     #[ignore = "requires a configured SoftHSM2 (or other PKCS#11) module + token"]
     #[serial_test::serial]
+    fn a_key_wrong_only_in_how_it_was_generated_is_refused() {
+        // SoftHSM2 has no password-based generator to make the key this
+        // guards against. An AES key stands in: the token generated it, with
+        // every protection `check_protections` lists, but not with the one
+        // mechanism accepted. (`find_key` would never offer it, being of
+        // another type, so the check is called directly.)
+        let service = "com.hkdfguard.test.othermechanism";
+        let provider = Pkcs11Provider::new();
+        assert!(provider.probe(), "no PKCS#11 session available");
+        with_open(&provider, |open| {
+            destroy_all_for(open, service);
+            let rw = open.pkcs11.open_rw_session(open.slot).unwrap();
+            let mut template = vec![
+                Attribute::ValueLen((KEK_LEN as u64).into()),
+                Attribute::Token(true),
+                Attribute::Private(true),
+                Attribute::Sensitive(true),
+                Attribute::Extractable(false),
+                Attribute::Sign(true),
+                Attribute::Derive(false),
+                Attribute::Modifiable(false),
+                Attribute::Copyable(false),
+                Attribute::Label(key_label(service).into_bytes()),
+                Attribute::Id(key_id(service)),
+            ];
+            template.extend(forbidden_uses());
+            let key = rw.generate_key(&Mechanism::AesKeyGen, &template).unwrap();
+            let refused = check_protections(&rw, key);
+            destroy_all_for(open, service);
+
+            // The message naming the mechanism is given only once every
+            // attribute has passed; a wrong attribute is listed by name.
+            let err = refused.expect_err("a key from another generator must be refused").to_string();
+            assert!(err.contains("(KeyGenMechanism)"), "refused for another reason: {err}");
+        });
+    }
+
+    #[test]
+    #[ignore = "requires a configured SoftHSM2 (or other PKCS#11) module + token"]
+    #[serial_test::serial]
     fn an_imported_key_with_every_attribute_right_is_refused() {
         // A key whose value its importer knows, with hkdfguard's whole
         // template: only CKA_ALWAYS_SENSITIVE / CKA_NEVER_EXTRACTABLE,
