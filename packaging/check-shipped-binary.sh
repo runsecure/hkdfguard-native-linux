@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Refuses a library or CLI built with `--cfg hkdfguard_test_paths`, and a
-# shared library (libhkdfguard.so*) not linked with `-z nodelete`.
+# shared library (libhkdfguard.so*) not linked with `-z nodelete`, or without
+# its version note.
 #
 # That build reads its policy from HKDFGUARD_POLICY_FILE and trusts
 # configuration the calling user owns: test harnesses only (see build.rs,
@@ -27,8 +28,9 @@ set -euo pipefail
 [[ $# -ge 1 ]] || { echo "usage: $0 <file>..." >&2; exit 2; }
 marker=hkdfguard_test_paths
 
-# The unsigned little-endian integer of `size` (2 or 8) bytes at `offset`.
+# The unsigned little-endian integer of `size` (2, 4 or 8) bytes at `offset`.
 le() { od -An -v -t "u$3" -j "$2" -N "$3" "$1" | tr -d ' \n'; }
+le4() { le "$1" "$2" 4; }
 
 # Whether the ELF64 little-endian shared object `file` has DF_1_NODELETE.
 has_nodelete() {
@@ -56,6 +58,32 @@ has_nodelete() {
     return 1
 }
 
+# The version in the shared object's HKDFGuard note (src/version_note.rs),
+# read from its PT_NOTE segments; nothing if it has none. The bindings read it
+# before loading the library and refuse one from 0.9.5 on without it.
+note_version() {
+    local file=$1 phoff phentsize phnum i ph off end align namesz descsz type desc
+    phoff=$(le "$file" 32 8) phentsize=$(le "$file" 54 2) phnum=$(le "$file" 56 2)
+    for ((i = 0; i < phnum; i++)); do
+        ph=$((phoff + i * phentsize))
+        [[ $(le4 "$file" "$ph") == 4 ]] || continue # PT_NOTE
+        off=$(le "$file" $((ph + 8)) 8) align=$(le "$file" $((ph + 48)) 8)
+        end=$((off + $(le "$file" $((ph + 32)) 8)))
+        ((align == 8)) || align=4
+        while ((off + 12 <= end)); do
+            namesz=$(le4 "$file" "$off") descsz=$(le4 "$file" $((off + 4))) type=$(le4 "$file" $((off + 8)))
+            desc=$((off + (12 + namesz + align - 1) / align * align))
+            # "HKDFGuard\0" and note type 1.
+            if ((namesz == 10 && type == 1)) &&
+                [[ $(od -An -v -t x1 -j $((off + 12)) -N 10 "$file" | tr -d ' \n') == 484b4446477561726400 ]]; then
+                dd if="$file" bs=1 skip="$desc" count="$descsz" status=none
+                return
+            fi
+            off=$((off + (desc - off + descsz + align - 1) / align * align))
+        done
+    done
+}
+
 for file in "$@"; do
     [[ -f "$file" ]] || { echo "error: $file: no such file" >&2; exit 1; }
     # -a: a binary is searched as text. -F: the marker is not a pattern.
@@ -73,6 +101,13 @@ for file in "$@"; do
             exit 1
         fi
         echo "ok: $file is linked with -z nodelete"
+        version=$(note_version "$file")
+        if [[ ! $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "error: $file has no HKDFGuard version note (found '$version'): the language bindings would refuse" >&2
+            echo "       to load it. src/version_note.rs defines it; check that the link kept .note.hkdfguard." >&2
+            exit 1
+        fi
+        echo "ok: $file says it is version $version"
         ;;
     esac
 done
