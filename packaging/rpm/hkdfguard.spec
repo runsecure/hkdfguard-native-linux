@@ -281,7 +281,28 @@ done
   generates a DEK in protected memory, encrypts values under it and seals it
   to hosts. A new Cargo workspace member, not part of this package.
 - The library's new `pipeline` Cargo feature is off in this package; the
-  header and exported symbols are unchanged from 0.9.4.
+  exported symbols are unchanged from 0.9.4. The header gains only a reason
+  code of the CLI's, HKDFGUARD_ERR_ENVELOPE_WRONG_SECRET (-139), and
+  corrected comments.
+- The pkcs11 provider refuses a KEK unless the token reports that it
+  generated the key with CKM_GENERIC_SECRET_KEY_GEN (CKA_KEY_GEN_MECHANISM),
+  as every key the library makes is. If your token doesn't report this for
+  the library's own keys, every operation under them fails after the upgrade:
+  test one host before the rest.
+- The pkcs11 provider refuses a pkcs11.pin_state_dir whose path goes through
+  a link in a folder other accounts can write to.
+- hkdfguard_harden_process_with_flags with
+  HKDFGUARD_HARDEN_REQUIRE_PROTECTED_SIGNATURE fails where /proc/self/status
+  can't be read: mount /proc, or call without the flag.
+- A named secret can be delivered sealed, as a DEK can (ADR-0008):
+  `protect --secret-envelope-stdin` and `--secret-envelope-file`. New policy
+  setting delivery.require_signed_secrets, which an older library refuses:
+  upgrade the library before the policy. New audit event 1017.
+- delivery.max_envelope_lifetime_seconds now limits the age of an envelope,
+  not the lifetime its sender gave it.
+- A key's encryption count is kept when its sessions end, however few
+  encryptions it had counted. Keys can share a count, so the warning and the
+  limit may come early, never late.
 - The shared library states its version in an ELF note, .note.hkdfguard,
   which the language bindings read before loading it. They can so load a
   copy that no package manager has a record of.

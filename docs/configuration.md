@@ -1224,7 +1224,7 @@ delivery refuses unknown tables like unknown keys, so it treats a policy
 containing `[delivery]` as invalid and fails every call. On each host,
 install the new library first and add the table afterwards. Rolling the
 library back means removing the table first. The same goes for
-`require_signed_secrets`, which libraries up to 0.9.5 don't know.
+`require_signed_secrets`, which libraries up to 0.9.4 don't know.
 
 **`require_signed_delivery` is not a security boundary against local
 processes.** It is a rule of the CLI's `wrap`: the refusal is made from the

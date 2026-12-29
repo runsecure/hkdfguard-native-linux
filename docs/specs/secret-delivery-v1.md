@@ -1,6 +1,6 @@
 # Specification: sealed secret delivery, version 1 (Linux)
 
-**Status:** Implemented on Linux after 0.9.5, unreleased · **Date:** 2026-12-24
+**Status:** Implemented on Linux in 0.9.5 · **Date:** 2026-12-24
 **Decision record:** [ADR-0008](../adr/0008-sealed-secrets.md)
 **Builds on:** [dek-delivery-v1](dek-delivery-v1.md), written "DD" below (DD §5.3 is its §5.3)
 **Applies to:** hkdfguard-native-linux, the reference implementation.
@@ -28,7 +28,7 @@ Out of scope for v1:
 - any change to C functions, the wrapped-payload format or the key-file format;
 - secrets over 256 bytes. `hkdfguard-pipeline encrypt` carries larger data under the DEK;
 - any link between items: a sealed secret does not name a release or a DEK;
-- hosts at 0.9.5 or earlier.
+- hosts at 0.9.4 or earlier.
 
 ### 1.1 Sources of truth
 
@@ -257,7 +257,7 @@ names the services for which `protect` refuses a plaintext secret (§7.2). It fo
 to 6 of DD §6 as `require_signed_delivery` does, so naming a service with no pinned signer
 makes the whole policy invalid.
 
-A 0.9.5 library treats a policy with this setting as invalid. Upgrade the library first.
+A 0.9.4 library treats a policy with this setting as invalid. Upgrade the library first.
 
 ---
 
@@ -573,6 +573,6 @@ Settled on 2026-12-23 and 2026-12-24:
   host's limits applies. The host's default is one hour.
 - One signer list covers DEKs and secrets.
 - Secrets stay at 256 bytes, and larger data is encrypted under the DEK.
-- Hosts at 0.9.5 or earlier are not supported.
+- Hosts at 0.9.4 or earlier are not supported.
 
 To confirm: the three decisions of §1.2.

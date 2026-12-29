@@ -1,8 +1,8 @@
 # Specification: signed, ML-KEM-encrypted DEK delivery, version 1 (Linux)
 
-**Status:** Implemented in 0.9.4 · **Date:** 2026-12-15, amended 2026-12-18 (an envelope older than the newest accepted is refused, §5.3), and 2026-12-24 (the time rule, §7.1 step 6; implemented after 0.9.5)
+**Status:** Implemented in 0.9.4 · **Date:** 2026-12-15, amended 2026-12-18 (an envelope older than the newest accepted is refused, §5.3), and 2026-12-24 (the time rule, §7.1 step 6; implemented in 0.9.5)
 **Decision record:** [ADR-0004](../adr/0004-signed-ml-kem-dek-delivery.md), amended by [ADR-0008](../adr/0008-sealed-secrets.md)
-**Time rule:** releases up to 0.9.5 refuse an envelope whose `expires_at − created_at` is over T. From ADR-0008 on, T limits the envelope's age instead.
+**Time rule:** releases up to 0.9.4 refuse an envelope whose `expires_at − created_at` is over T. From 0.9.5 ([ADR-0008](../adr/0008-sealed-secrets.md)), T limits the envelope's age instead.
 **Applies to:** hkdfguard-native-linux, the reference implementation.
 **Shared contract:** §4 (the envelope), the meaning of the §6 settings, §10 (reason codes)
 and §11 (audit IDs) are what the macOS and Windows libraries must reproduce exactly. The

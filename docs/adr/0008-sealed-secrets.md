@@ -1,6 +1,6 @@
 # ADR-0008: Seal each secret on its own, and expire deliveries at the earlier of two limits
 
-**Status:** Proposed (revision 2), implemented on Linux after 0.9.5, unreleased (macOS and Windows to follow)
+**Status:** Proposed (revision 2), implemented on Linux, macOS and Windows in 0.9.5
 **Date:** 2026-12-23, revised 2026-12-24 (each secret is sealed on its own; the earlier draft
 put the DEK and its secrets in one bundle)
 **Deciders:** HKDFGuard maintainers
@@ -112,7 +112,7 @@ that already require signed DEKs.
 - **A compromised signer can deliver secrets as well as DEKs** to every host that pins it. The
   docs recommend a KMS or HSM signer, and one signer per environment.
 - **Secret names are visible** to whoever carries the file. Lengths are not.
-- **Upgrade hosts first.** A 0.9.5 host cannot read a sealed secret, still refuses a DEK
+- **Upgrade hosts first.** A 0.9.4 host cannot read a sealed secret, still refuses a DEK
   envelope with a long lifetime, and treats a policy with the new setting as invalid.
 - The macOS and Windows ports need the new format and the new time rule.
 
@@ -137,4 +137,4 @@ that already require signed DEKs.
 - Checking that a set of deliveries is complete.
 - Parsing or validating certificates and keys. A secret is opaque bytes.
 - Age limits for installed secrets.
-- Support for hosts at 0.9.5 or earlier.
+- Support for hosts at 0.9.4 or earlier.

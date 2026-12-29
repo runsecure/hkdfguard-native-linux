@@ -301,7 +301,7 @@ mode = "prefer"
 # The same for `hkdfguard protect` and plaintext secrets (--secret-stdin,
 # --secret-file): refused for these services, which must deliver sealed
 # secrets (--secret-envelope-stdin, --secret-envelope-file) instead. A
-# library up to 0.9.5 refuses a policy that sets this. Default: nobody.
+# library up to 0.9.4 refuses a policy that sets this. Default: nobody.
 #require_signed_secrets = ["com.company.orders"]
 
 [delivery.pinned_signers]
