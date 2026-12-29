@@ -783,7 +783,11 @@ fn a_client_sends_nothing_to_another_user_s_socket() {
     use std::io::Read;
     use std::os::unix::process::CommandExt;
     if hkdfguard::admin::effective_uid() != 0 {
-        eprintln!("skipping: serving a socket as another user needs root");
+        assert!(
+            std::env::var_os("HKDFGUARD_REQUIRE_ROOT_TESTS").is_none(),
+            "HKDFGUARD_REQUIRE_ROOT_TESTS is set, but this test is not running as root"
+        );
+        eprintln!("skipping: serving a socket as another user needs root (build.yml runs this as root)");
         return;
     }
     let dir = test_tmp::private_tempdir();

@@ -58,6 +58,7 @@ jobs:
           bash scripts/tests/release-tag.test.sh
           python3 -I scripts/tests/test_release_manifest.py
           bash scripts/tests/rpm-signing.test.sh
+          bash scripts/tests/check-shipped-binary.test.sh
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
   pipeline:
@@ -86,6 +87,17 @@ jobs:
           export HKDFGUARD_TEST_TMPDIR="$RUNNER_TEMP/hkdfguard-tests"
           cargo test --locked -p hkdfguard --features pipeline --lib pipeline::
           cargo test --locked -p hkdfguard-pipeline -- --include-ignored
+      # Needs two users: the test runs as root, and the client it starts as uid 65534, which can't enter
+      # the runner's home. So it is built in a folder of its own beneath /, and its temporary files go in
+      # another, as root trusts only folders root owns.
+      - name: The client sends nothing to another user's socket (as root)
+        run: |
+          sudo install -d -o "$(id -u)" -m 0755 /hkdfguard-agent
+          binary=$(CARGO_TARGET_DIR=/hkdfguard-agent/target cargo test --locked -p hkdfguard-pipeline --test agent --no-run --message-format=json |
+            jq -r 'select(.reason == "compiler-artifact" and .target.name == "agent" and .profile.test) | .executable')
+          tmp=$(sudo mktemp -d /hkdfguard-agent-tmp.XXXXXX)
+          sudo env HKDFGUARD_TEST_TMPDIR="$tmp" HKDFGUARD_REQUIRE_ROOT_TESTS=1 \
+            "$binary" --exact a_client_sends_nothing_to_another_user_s_socket
       - name: End to end against a hkdfguard host
         run: HKDFGUARD_TEST_TMPDIR="$RUNNER_TEMP/hkdfguard-e2e" scripts/pipeline-e2e.sh
       - name: The pipeline binary links no provider library
