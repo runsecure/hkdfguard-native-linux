@@ -335,7 +335,9 @@ existing file is never replaced) and prints its fingerprint, and nothing
 else, on standard output: 64 hex characters and a newline. Explanatory text
 goes to standard error. For a service that already has a delivery key it
 generates nothing and returns the existing key. To read the public key
-again without root, use `delivery-key show`.
+again without root, use `delivery-key show`. The file can be made in any
+folder the caller can write to, so a `sudoers` rule that allows
+`delivery-key` should fix the whole command line, the path included.
 
 **`delivery-key rotate`** makes a new current key and keeps the old one as
 the *previous* key, still accepted, so that envelopes already sealed to it

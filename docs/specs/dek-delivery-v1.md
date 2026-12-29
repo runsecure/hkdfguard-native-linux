@@ -592,6 +592,11 @@ hkdfguard delivery-key show   --service-name | -sn <name> (--public-key-out <pat
   that will remove it.
 - `create` on a service that already has a delivery key generates nothing and returns
   the existing one. It is the way to read the public key again.
+- The public key may be written to any folder the caller can write to, root included.
+  That is accepted: it never replaces a file or writes through a link at that name, and
+  its contents are a public key the caller does not choose. Whoever lets another account
+  run `delivery-key` with raised rights should fix the whole command line, the path
+  included.
 - `show` reveals the encapsulation key the service already has: the current one, or
   with `--previous` the one a rotation kept. It reads the policy (for `key_dir`) and the
   one key file, and nothing else: no provider, no KEK, no lock, no setup gate and no
