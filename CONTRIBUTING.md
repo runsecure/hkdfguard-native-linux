@@ -55,22 +55,29 @@ request template has a checklist for it.
 
 ## Releasing
 
-Pushing a `v*` tag runs `.github/workflows/release.yml`. The tagged commit
-must be on `main`, and the tag must be annotated and signed with an SSH key
-listed in `.github/release-signers` on `main`:
+Merge a pull request that bumps the version everywhere
+`packaging/check-version.sh` checks, then start the release from `main`:
 
 ```sh
-git config gpg.format ssh
-git config user.signingkey ~/.ssh/<release key>.pub
-git tag -s v0.9.5 -m v0.9.5 && git push origin v0.9.5
+gh workflow run release.yml --ref main -f version=0.9.5
 ```
 
-The workflow refuses a tag that is unsigned, lightweight, signed by another
-key, or made for another name or commit. It runs from the tagged commit's own
-copy of the file, so this stops mistakes, not someone who edits the checks
-out: a ruleset restricting who may push `v*` tags, and required reviewers on
-the `release` environment, do that. Add or remove a signer only in a reviewed
-commit to `main`.
+and approve the `release` environment when asked. Don't push a `v*` tag:
+the workflow creates the signed tag and the `release/<version>` branch
+itself, after the approval, and a ruleset lets only its release app create
+`v*` tags. The whole process, its one-time setup and what to do when a run
+fails are in the README, "Releases and verifying downloads".
+
+The release scripts have tests, which CI runs in the `lint` job:
+
+```sh
+bash scripts/tests/release-tag.test.sh
+python3 -I scripts/tests/test_release_manifest.py
+bash scripts/tests/rpm-signing.test.sh     # needs rpm and gnupg
+```
+
+`scripts/release-tag.sh` is shared with `hkdfguard-dotnet`; keep the two
+copies in step.
 
 ## Adding a distribution
 

@@ -1,0 +1,16 @@
+# Who reviews what. A code owner's approval is only required once the main ruleset asks for it,
+# which needs a second maintainer: GitHub doesn't let anyone approve their own pull request.
+*                         @torinblair
+
+# What decides how a release is built, signed and published.
+/.github/                 @torinblair
+/scripts/                 @torinblair
+/packaging/               @torinblair
+/debian/                  @torinblair
+/docker/                  @torinblair
+/build.rs                 @torinblair
+/Cargo.toml               @torinblair
+/Cargo.lock               @torinblair
+/pipeline/Cargo.toml      @torinblair
+/rust-toolchain.toml      @torinblair
+/deny.toml                @torinblair

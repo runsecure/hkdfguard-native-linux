@@ -50,13 +50,16 @@ sha256sum --check --ignore-missing SHA256SUMS
 gh attestation verify hkdfguard-0.9.5-ubuntu24.04-amd64.tar.gz \
     --repo runsecure/hkdfguard-native-linux \
     --signer-workflow runsecure/hkdfguard-native-linux/.github/workflows/release.yml \
-    --source-ref refs/tags/v0.9.5
+    --source-ref refs/heads/main
 ```
 
 Without network access to GitHub, add
 `--bundle hkdfguard-<version>.sigstore.json`. A successful verification proves
-the file was built by this repository's release workflow from the tagged
-commit.
+the file was built by this repository's release workflow, run from `main`;
+add `--source-digest <commit>`, the commit the version's tag points at, to
+pin it to that commit. Releases up to 0.9.4 were made from their pushed
+tag: verify those with `--source-ref refs/tags/v<version>`, and with cosign
+below, the identity `.../release.yml@refs/tags/v<version>`.
 
 **With cosign instead of the GitHub CLI**
 
@@ -70,7 +73,7 @@ cosign verify-blob-attestation --new-bundle-format \
     --bundle "hkdfguard-$v.sigstore.json" \
     --type https://slsa.dev/provenance/v1 \
     --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-    --certificate-identity "https://github.com/runsecure/hkdfguard-native-linux/.github/workflows/release.yml@refs/tags/v$v" \
+    --certificate-identity "https://github.com/runsecure/hkdfguard-native-linux/.github/workflows/release.yml@refs/heads/main" \
     "hkdfguard-$v-ubuntu24.04-amd64.tar.gz"
 ```
 
@@ -106,7 +109,7 @@ RUN set -eu; \
         --bundle "hkdfguard-$v.sigstore.json" \
         --type https://slsa.dev/provenance/v1 \
         --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-        --certificate-identity "https://github.com/runsecure/hkdfguard-native-linux/.github/workflows/release.yml@refs/tags/v$v" \
+        --certificate-identity "https://github.com/runsecure/hkdfguard-native-linux/.github/workflows/release.yml@refs/heads/main" \
         "$tgz"; \
     mkdir pkgs; \
     tar -xzf "$tgz" -C pkgs --strip-components=1
@@ -160,12 +163,18 @@ the CRB repository (`sudo dnf config-manager --set-enabled crb`).
 ```sh
 tar -xzf hkdfguard-0.9.5-sles16-amd64.tar.gz
 cd hkdfguard-0.9.5-sles16-amd64
-sudo zypper install --allow-unsigned-rpm ./libhkdfguard1-*.rpm ./hkdfguard-0*.rpm
+sudo rpm --import https://raw.githubusercontent.com/runsecure/hkdfguard-native-linux/main/packaging/repo/hkdfguard-signing-key.asc
+sudo zypper install ./libhkdfguard1-*.rpm ./hkdfguard-0*.rpm
 ```
 
-The packages in a release are not signed individually; their integrity comes
-from the attestation and checksums you verified above, so zypper needs
-`--allow-unsigned-rpm` for these local files.
+From 0.9.5 the RPMs are signed with the project's package signing key,
+[packaging/repo/hkdfguard-signing-key.asc](../packaging/repo/hkdfguard-signing-key.asc),
+and zypper refuses them until that key is imported. The signature is added
+before the release is attested, so the attestation and checksums you
+verified above cover the signed files. The `.deb` packages are not signed
+individually; apt checks the signed index instead when you install from the
+package repository. (0.9.4 and earlier shipped unsigned RPMs: install those
+with `--allow-unsigned-rpm`.)
 
 To keep keys in a TPM on openSUSE Leap 16, install two more packages. The
 packages above don't bring them in, and neither does `tpm2.0-tools`:
@@ -300,7 +309,7 @@ Things to know:
   gh attestation verify oci://ghcr.io/runsecure/hkdfguard-overlay:0.9.5 \
       --repo runsecure/hkdfguard-native-linux \
       --signer-workflow runsecure/hkdfguard-native-linux/.github/workflows/release.yml \
-      --source-ref refs/tags/v0.9.5
+      --source-ref refs/heads/main
   ```
 
   Each image is also signed with cosign. To check that signature with
@@ -314,7 +323,7 @@ Things to know:
   digest=$(docker buildx imagetools inspect "$image:$v" --format '{{json .Manifest.Digest}}' | tr -d '"')
   cosign verify "$image@$digest" \
       --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-      --certificate-identity "https://github.com/runsecure/hkdfguard-native-linux/.github/workflows/release.yml@refs/tags/v$v"
+      --certificate-identity "https://github.com/runsecure/hkdfguard-native-linux/.github/workflows/release.yml@refs/heads/main"
   docker build --build-arg HKDFGUARD_OVERLAY="$image@$digest" .
   ```
 
@@ -330,7 +339,7 @@ Things to know:
   gh attestation verify "$lib" --bundle "$lib.sigstore.json" \
       --repo runsecure/hkdfguard-native-linux \
       --signer-workflow runsecure/hkdfguard-native-linux/.github/workflows/release.yml \
-      --source-ref refs/tags/v0.9.5
+      --source-ref refs/heads/main
   ```
 
 ## Building from source

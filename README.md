@@ -1321,8 +1321,8 @@ clean container of that distribution, where
 images are pinned by digest in one table in `build-packages.sh`. CI does
 the same in the `packages` job of
 [`.github/workflows/build.yml`](.github/workflows/build.yml), one job per
-distribution and architecture, each on a native runner; tagged releases
-publish what it builds (see "Releases and verifying downloads").
+distribution and architecture, each on a native runner; releases publish
+what it builds (see "Releases and verifying downloads").
 
 Every target ships tpm2-tss 4.x. Debian 12, RHEL 9 and SLES 15 / Leap 15.6
 ship tpm2-tss 3.x and Amazon Linux 2 older still, so none of them is a
@@ -1393,13 +1393,12 @@ proposes updates to those pins weekly.
 
 ## Releases and verifying downloads
 
-Pushing a tag `v<version>` runs
-[`.github/workflows/release.yml`](.github/workflows/release.yml): the
-whole build workflow above, then a `publish` job that
+A release is cut from `main` by
+[`.github/workflows/release.yml`](.github/workflows/release.yml), started
+by hand, never by pushing a tag: the workflow creates the tag itself. Each
+release carries:
 
-1. fails unless the tag names the version in `Cargo.toml`,
-   `debian/changelog` and the RPM spec (`packaging/check-version.sh`);
-2. assembles the release assets
+1. the release assets
    ([`packaging/release-assets.sh`](packaging/release-assets.sh)):
    - `hkdfguard-<version>-<distro>-<arch>.tar.gz` -- one target's `.deb`
      or `.rpm` packages;
@@ -1411,19 +1410,143 @@ whole build workflow above, then a `publish` job that
      (`bin/hkdfguard-pipeline`), for build machines, never for hosts
      ([ADR-0006](docs/adr/0006-pipeline-sealing-package.md));
    - `SHA256SUMS`;
-3. signs a [SLSA build provenance](https://slsa.dev/spec/v1.0/provenance)
+2. a [SLSA build provenance](https://slsa.dev/spec/v1.0/provenance)
    attestation for every asset, **and for every package and binary inside
-   the tarballs**, with a short-lived Sigstore certificate issued to this
-   repository's release workflow (the public-good Sigstore instance; the
-   signature is recorded in its public transparency log, Rekor);
-4. opens a **draft** GitHub release with the assets and the attestation's
-   Sigstore bundle (`hkdfguard-<version>.sigstore.json`). A maintainer
-   reviews and publishes it.
+   the tarballs**, signed with a short-lived Sigstore certificate issued to
+   this repository's release workflow (the public-good Sigstore instance;
+   the signature is recorded in its public transparency log, Rekor), and
+   its Sigstore bundle, `hkdfguard-<version>.sigstore.json`;
+3. `release-manifest.json` (attested too): the version, the commit, the
+   run that built it, and every asset's SHA-256;
+4. `release-record.json`: the signed tag, the release branch, who approved
+   the run, and the digest each overlay image was pushed as.
 
-The `publish` job runs in a GitHub environment named `release`. Before
-the first release, create it under Settings -> Environments with required
-reviewers and a deployment rule allowing only `v*` tags, and protect `v*`
-tags with a tag ruleset so only maintainers can create them.
+From 0.9.5 the RPMs inside are also signed with the project's package
+signing key ([`packaging/repo/hkdfguard-signing-key.asc`](packaging/repo/hkdfguard-signing-key.asc)),
+before anything is attested, so the attested RPM is the signed one.
+
+### Cutting a release
+
+1. Open a pull request to `main` that bumps the version everywhere
+   `packaging/check-version.sh` looks (`Cargo.toml`, `pipeline/Cargo.toml`
+   and its `hkdfguard` dependency, a new top entry in `debian/changelog`,
+   and the RPM spec's `Version` and `%changelog`). Those changelog entries
+   are the release notes. Merge it once CI passes.
+2. Start the release from `main`, on GitHub (Actions > release > Run
+   workflow) or with:
+
+   ```sh
+   gh workflow run release.yml --ref main -f version=0.9.5
+   ```
+
+3. Approve the `release` environment when asked. Check the version and the
+   commit first: nothing after this can be undone.
+
+Never create a `v<version>` tag or a `release/<version>` branch by hand;
+the workflow creates both. The version is `MAJOR.MINOR.PATCH` (the Debian
+and RPM changelogs have no place for a semver pre-release suffix). The run
+refuses a version other than the one the repository is at, and one that
+already has a tag or an overlay image. Then:
+
+| Job | What it does |
+|---|---|
+| `version` | The checks above. |
+| `build` | The whole build workflow above (`build.yml`, the same one CI runs). No environment, no OIDC token, no secrets. |
+| `sign-rpms` | In the `package-signing` environment, the only job that can read the package signing key: signs the RPMs ([`packaging/sign-rpms.sh`](packaging/sign-rpms.sh)) and runs nothing else. |
+| `candidate` | Checks every build artifact against its digest, and that each signed RPM differs from the built one only by its signature ([`packaging/check-signed-rpms.sh`](packaging/check-signed-rpms.sh)); assembles the assets; writes the manifest ([`packaging/release_manifest.py`](packaging/release_manifest.py)); attests the assets, the manifest, the files inside the tarballs and the library each overlay image will hold, and verifies each attestation. Runs nothing that was built. |
+| `overlay-image` | Builds both overlay images, both architectures, into OCI archives. Image build logic runs here, so it holds no environment, no OIDC token and no secrets, and pushes nothing. |
+| `publish` | In the `release` environment, after approval: checks the candidate again, against its digest, the manifest and its attestations; creates the signed tag and the `release/<version>` branch in one push ([`scripts/release-tag.sh`](scripts/release-tag.sh)); pushes each image exactly as built (`skopeo copy --preserve-digests`), never over an existing tag; attests and cosign-signs each image. |
+| `github-release` | Writes `release-record.json` from what the jobs reported and publishes the GitHub Release. |
+| `verify-published` | Checks the GitHub Release and ghcr.io serve exactly what was built, signed and attested. |
+| `package-repositories` | Starts [`package-repos.yml`](.github/workflows/package-repos.yml), which rebuilds the apt, dnf and zypper repositories (see "Package repositories"). |
+
+Jobs hand artifacts on by id, never by name, and each download is checked
+against a SHA-256 digest the uploading job computed, so no job can replace
+another's output under the same name.
+
+The tag is signed with [gitsign](https://github.com/sigstore/gitsign): a
+Sigstore certificate issued to the release workflow's own run, so no
+signing key is stored. GitHub may show it as "Unverified", because it
+doesn't check Sigstore signatures. Check it with:
+
+```sh
+gitsign verify-tag v0.9.5 \
+    --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+    --certificate-identity https://github.com/runsecure/hkdfguard-native-linux/.github/workflows/release.yml@refs/heads/main
+```
+
+The `release/<version>` branch marks what was released, and is a place to
+prepare a fix for it. Releases are only ever cut from `main`, so bring the
+fix there to publish it.
+
+#### If a release fails
+
+Use **Re-run failed jobs** on the same run. That keeps what was already
+built and approved. Don't start a new run for the same version once its tag
+exists; it is refused.
+
+| Failed in | What exists | What to do |
+|---|---|---|
+| version, build, sign-rpms, candidate, overlay-image | Nothing public | Re-run the failed jobs, or fix `main` and start a new run. |
+| publish, before the tag | Nothing public | The same. If GitHub refuses the tag because `main`'s workflows changed after the run started, start a new run. |
+| publish, after the tag | The tag, the branch, perhaps one image; the run's summary lists each | Re-run the failed jobs and approve again. A tag, branch or image already there is checked and kept, never replaced. |
+| github-release | The tag and both images | Re-run the failed jobs. A draft left by a failed attempt is deleted first; a published release is never touched. |
+| verify-published | Everything | Investigate: what is served differs from what was built. Nothing is undone automatically. |
+| package-repositories | Everything but the repositories | Start `package-repos.yml` from `main` by hand. |
+
+A run's failed jobs can be re-run for 30 days. If a tagged version can't be
+completed, leave its tag and release a new version.
+
+### One-time setup
+
+These are GitHub settings, not code. Until they are in place the release
+workflow fails closed (the release app sign-in, the tag push or an
+environment refuses it):
+
+1. **`release` environment** (Settings > Environments): deployment branches
+   limited to **`main`** (no tags), you as a **required reviewer**, and
+   administrators not allowed to bypass.
+2. **`package-signing` environment**: deployment branches limited to
+   `main`, with the secret `PACKAGE_SIGNING_KEY` (see `package-repos.yml`
+   for making the key). Required reviewers are optional: this job publishes
+   nothing, and `publish` waits for approval anyway.
+3. **Main ruleset** (Settings > Rules > Rulesets) for `main`: require a
+   pull request and the build workflow's status checks, block force pushes
+   and deletion, with an empty bypass list. The environments and the
+   release app trust the workflow *file name* on `main`, not its contents;
+   that is safe only because `main` takes only reviewed pull requests.
+4. **Release app.** In the organization's settings (Developer settings >
+   GitHub Apps), register an app installable only on this account, with no
+   webhook and one repository permission: Contents, read and write.
+   Install it on this repository only. Under Credentials > Workload
+   federation, add a policy for this repository, workflow file
+   `.github/workflows/release.yml`, branch `main`, event
+   `workflow_dispatch`, and the extra claim `environment` = `release`. Set
+   the repository variable `RELEASE_APP_CLIENT_ID` to its client ID. Don't
+   create a private key. (The same app as `hkdfguard-dotnet`'s may be
+   reused, with a second federation policy.)
+5. **Tag rulesets.** Two, for `v*` tags: one that restricts creations,
+   with the release app alone on its bypass list; one that restricts
+   updates and deletions and blocks force pushes, with an empty bypass
+   list. (A bypass covers a whole ruleset, so with one ruleset the app
+   could also move or delete a tag.)
+6. **Release branch ruleset** for `release/**`: block force pushes and
+   deletion, with an empty bypass list.
+7. **Immutable releases**: Settings > General > Releases > **Enable
+   release immutability**.
+8. **Package repositories**: the environments, secrets and variables
+   listed at the top of `package-repos.yml`.
+
+**With a sole maintainer**, GitHub doesn't let you approve your own pull
+requests. Leave the main ruleset's required approvals at 0 and **Prevent
+self-review** off on the environments. That still stops a mistake, a stray
+tag, an unmerged workflow edit and a replaced artifact, but not someone who
+takes over the maintainer's account: protect it with a passkey or hardware
+key. When a second maintainer joins, require one approval and code owner
+review ([`.github/CODEOWNERS`](.github/CODEOWNERS)) on `main`, add them as
+a reviewer on `release`, and turn on **Prevent self-review**.
+
+### Verifying a download
 
 To verify a download -- a release tarball, or a `.deb`, `.rpm` or binary
 taken out of one -- with the [GitHub CLI](https://cli.github.com/):
@@ -1433,33 +1556,64 @@ sha256sum --check --ignore-missing SHA256SUMS
 gh attestation verify hkdfguard_0.9.5-1_amd64.deb \
     --repo runsecure/hkdfguard-native-linux \
     --signer-workflow runsecure/hkdfguard-native-linux/.github/workflows/release.yml \
-    --source-ref refs/tags/v0.9.5
+    --source-ref refs/heads/main
 ```
 
 Without network access to GitHub, pass the bundle from the release:
-`--bundle hkdfguard-<version>.sigstore.json`. A successful verification
-proves the file was built by this repository's release workflow, from the
-commit and tag the attestation names; it says nothing about whether that
-code is correct.
+`--bundle hkdfguard-<version>.sigstore.json`. `--signer-workflow` and
+`--source-ref` pin the attestation to the release workflow run from
+`main` (`--repo` alone would accept one from any workflow, on any branch).
+Add `--source-digest <commit>`, the commit `v<version>` points at, to pin
+it to that version's commit. A successful verification proves the file was
+built by this repository's release workflow from the commit the
+attestation names; it says nothing about whether that code is correct.
+
+Releases up to 0.9.4 were made from their pushed tag: for those, use
+`--source-ref refs/tags/v<version>`, and the certificate identity
+`.../release.yml@refs/tags/v<version>` below.
 
 Or with cosign (2.4+), which needs no GitHub account, naming the exact
-workflow and tag:
+workflow and branch:
 
 ```sh
 cosign verify-blob-attestation --new-bundle-format \
     --bundle hkdfguard-0.9.5.sigstore.json \
     --type https://slsa.dev/provenance/v1 \
     --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-    --certificate-identity https://github.com/runsecure/hkdfguard-native-linux/.github/workflows/release.yml@refs/tags/v0.9.5 \
+    --certificate-identity https://github.com/runsecure/hkdfguard-native-linux/.github/workflows/release.yml@refs/heads/main \
     hkdfguard_0.9.5-1_amd64.deb
 ```
 
 [docs/installation.md](docs/installation.md#download-and-verify) has a
 Dockerfile that verifies a release this way before installing it.
 
-The attestations prove provenance; they do not make the packages
-installable from a signed apt, dnf or zypper repository. Those check GPG
-signatures on repository metadata, which these releases do not provide.
+The attestations prove provenance. For installing with apt, dnf or zypper,
+see "Package repositories" below.
+
+## Package repositories
+
+After each release, [`.github/workflows/package-repos.yml`](.github/workflows/package-repos.yml)
+rebuilds signed apt (Debian 13, Ubuntu 24.04), dnf (EL10, Amazon Linux 2023)
+and zypper (SLES 16) repositories from the published releases' package
+tarballs ([`packaging/build-repos.sh`](packaging/build-repos.sh)), and
+deploys them as one static site to Cloudflare Pages. The site's front page
+has the install commands for each distribution.
+
+Nothing is rebuilt for the repositories: each tarball is checked against the
+release workflow's attestation, and the packages in it are published byte
+for byte; only the repository indexes are made, and signed, there. The
+indexes and the RPMs are signed with the package signing key
+([`packaging/repo/hkdfguard-signing-key.asc`](packaging/repo/hkdfguard-signing-key.asc)),
+which the RPMs carry from the release itself. After each deployment the
+workflow installs from the live site on every target and architecture
+([`packaging/repo-install-test.sh`](packaging/repo-install-test.sh)), with
+signature checking on.
+
+It runs in three environments: `package-repos` (signs the indexes; holds
+the key), `package-deploy` (runs wrangler; holds only the Cloudflare Pages
+token and the already-signed site, so the key and the token never meet),
+and the install tests, which hold neither. Its setup is at the top of the
+workflow file.
 
 ## Container overlay image
 
@@ -1517,28 +1671,31 @@ COPY --from=ghcr.io/runsecure/hkdfguard-overlay:0.9.5 / /
   the token directory (`/var/lib/softhsm/tokens`) on a volume so its keys
   outlive the container.
 
-The release workflow's `overlay` job builds both architectures from the
-packages the build workflow tested, pushes them, attests each image with
-Sigstore, and signs each with cosign (keyless, as the release workflow;
-the job fails unless the signature then verifies). To verify one:
+The release workflow's `overlay-image` job builds both architectures from
+the packages the build workflow tested, into OCI archives, without pushing
+them. Only after the release is approved does the `publish` job push each
+archive exactly as built (its digest unchanged), never over an existing
+tag, then attest each image with Sigstore and sign it with cosign (keyless,
+as the release workflow; the job fails unless the signature then verifies).
+To verify one (for 0.9.4 and earlier, use the tag's identity, as above):
 
 ```sh
 gh attestation verify oci://ghcr.io/runsecure/hkdfguard-overlay:0.9.5 \
     --repo runsecure/hkdfguard-native-linux \
     --signer-workflow runsecure/hkdfguard-native-linux/.github/workflows/release.yml \
-    --source-ref refs/tags/v0.9.5
+    --source-ref refs/heads/main
 # or the cosign signature, with cosign 3.0+:
 cosign verify ghcr.io/runsecure/hkdfguard-overlay:0.9.5 \
     --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-    --certificate-identity https://github.com/runsecure/hkdfguard-native-linux/.github/workflows/release.yml@refs/tags/v0.9.5
+    --certificate-identity https://github.com/runsecure/hkdfguard-native-linux/.github/workflows/release.yml@refs/heads/main
 ```
 
 In a build, verify the image's digest and copy from that digest, not the
 tag; see [docs/installation.md](docs/installation.md).
 
-Before building the images, the same job attests the library file each
-one holds and puts that bundle beside it, failing the release unless the
-bundle verifies the file. The deployed library, in your image or after
+Before the images are built, the `candidate` job attests the library file
+each one holds, and that bundle is put beside it, failing the release unless
+the bundle verifies the file. The deployed library, in your image or after
 copying it out, then verifies against its own bundle:
 
 ```sh
@@ -1546,11 +1703,11 @@ lib=/usr/lib/x86_64-linux-gnu/libhkdfguard.so.1
 gh attestation verify "$lib" --bundle "$lib.sigstore.json" \
     --repo runsecure/hkdfguard-native-linux \
     --signer-workflow runsecure/hkdfguard-native-linux/.github/workflows/release.yml \
-    --source-ref refs/tags/v0.9.5
+    --source-ref refs/heads/main
 # or, with cosign 2.4+:
 cosign verify-blob-attestation --new-bundle-format --bundle "$lib.sigstore.json" \
     --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-    --certificate-identity-regexp '^https://github\.com/runsecure/hkdfguard-native-linux/\.github/workflows/release\.yml@refs/tags/v' \
+    --certificate-identity https://github.com/runsecure/hkdfguard-native-linux/.github/workflows/release.yml@refs/heads/main \
     --type slsaprovenance1 "$lib"
 ```
 
@@ -2566,7 +2723,9 @@ build.rs                     Sets the shared library's SONAME (libhkdfguard.so.1
 debian/                      Debian packaging (dpkg-buildpackage)
 .github/
   workflows/build.yml        CI: lint, cargo deny, test matrix, packages, binaries
-  workflows/release.yml      v* tags: build, attest (Sigstore), draft release, signed overlay images
+  workflows/release.yml      From main, by hand: build, sign RPMs, attest, approve, signed tag, images, release
+  workflows/package-repos.yml  Signed apt/dnf/zypper repositories on Cloudflare Pages
+  CODEOWNERS                 Who reviews the release, build and packaging files
   dependabot.yml             Weekly updates to the pinned action SHAs
 packaging/
   build-packages.sh          Builds and smoke-tests the .deb and .rpm packages
@@ -2574,6 +2733,11 @@ packaging/
   build-deb.sh, build-rpm.sh In-container package builds
   smoke-test.sh              Installs packages into a clean container and uses them
   release-assets.sh          Release tarballs, SHA256SUMS and attestation subjects from CI artifacts
+  release_manifest.py        Artifact digests, release-manifest.json and release-record.json
+  image-digest.sh            An image's digest in a registry or an OCI archive
+  sign-rpms.sh, check-signed-rpms.sh   Signs the RPMs; checks only a signature was added
+  build-repos.sh             The apt, dnf and zypper repositories, as one static site
+  repo-install-test.sh       Installs from the live repositories in a clean container
   build-overlay.sh           Builds the scratch overlay images and tests them in consumer images
   overlay/Dockerfile         FROM scratch overlay: the library and CLI from the packages
   overlay/policy.dev.toml    The dev overlay image's policy: SoftHSM2, else ephemeral

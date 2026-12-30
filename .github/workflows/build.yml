@@ -1,11 +1,18 @@
 # Continuous integration: lint and supply-chain checks, the full Docker test
 # matrix (swtpm, SoftHSM2) on both architectures, and every package and
-# standalone binary build. release.yml runs this same workflow for a tag and
-# publishes what it builds.
+# standalone binary build. release.yml calls this same workflow and releases
+# what it builds, so there is one definition of "the build", not two.
 #
 # Each architecture builds on its own native runner, not under QEMU.
 # Third-party actions are pinned to commit SHAs (Dependabot keeps them
 # current: .github/dependabot.yml).
+#
+# The packages and binaries jobs pass each artifact on by id, with a SHA-256
+# digest of its files (packaging/release_manifest.py digest) computed before
+# the upload: release.yml downloads by id and checks the digest, because any
+# job in a run can delete an artifact and upload another under its name, and
+# test code runs in some of them. A matrix job's outputs are merged across
+# its legs, so each leg sets an output of its own, named for its artifact.
 name: build
 
 on:
@@ -14,12 +21,22 @@ on:
   pull_request:
   workflow_dispatch:
   workflow_call:
+    outputs:
+      packages:
+        description: 'JSON: {"packages-<distro>-<arch>": "<artifact id> <digest>"}, with "." in a name as "_"'
+        value: ${{ toJSON(jobs.packages.outputs) }}
+      binaries:
+        description: 'JSON: {"binaries-<arch>": "<artifact id> <digest>"}'
+        value: ${{ toJSON(jobs.binaries.outputs) }}
 
 permissions:
   contents: read
 
+# github.workflow is the caller's name when release.yml calls this, so a
+# release's build never shares a group with (and is never cancelled as a
+# pending run by) a push to main.
 concurrency:
-  group: build-${{ github.ref }}
+  group: build-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -31,11 +48,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install tpm2-tss headers
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libtss2-dev
+      - name: Install tpm2-tss headers, and rpm and gnupg for the release script tests
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libtss2-dev rpm gnupg
       - name: Install the toolchain pinned in rust-toolchain.toml
         run: rustup toolchain install
       - run: packaging/check-version.sh
+      - name: Test the release scripts
+        run: |
+          bash scripts/tests/release-tag.test.sh
+          python3 -I scripts/tests/test_release_manifest.py
+          bash scripts/tests/rpm-signing.test.sh
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
   pipeline:
@@ -111,8 +133,22 @@ jobs:
       fail-fast: false
       matrix:
         # Keep in step with the target table in packaging/build-packages.sh.
+        # release_manifest.py reads the same table, and a release fails unless
+        # every target's artifact is listed below.
         distro: [debian, ubuntu24.04, el10, al2023, sles16]
         arch: [amd64, arm64]
+    # One per leg ("<artifact id> <digest>"); see the top of this file.
+    outputs:
+      packages-debian-amd64: ${{ steps.handoff.outputs.packages-debian-amd64 }}
+      packages-debian-arm64: ${{ steps.handoff.outputs.packages-debian-arm64 }}
+      packages-ubuntu24_04-amd64: ${{ steps.handoff.outputs.packages-ubuntu24_04-amd64 }}
+      packages-ubuntu24_04-arm64: ${{ steps.handoff.outputs.packages-ubuntu24_04-arm64 }}
+      packages-el10-amd64: ${{ steps.handoff.outputs.packages-el10-amd64 }}
+      packages-el10-arm64: ${{ steps.handoff.outputs.packages-el10-arm64 }}
+      packages-al2023-amd64: ${{ steps.handoff.outputs.packages-al2023-amd64 }}
+      packages-al2023-arm64: ${{ steps.handoff.outputs.packages-al2023-arm64 }}
+      packages-sles16-amd64: ${{ steps.handoff.outputs.packages-sles16-amd64 }}
+      packages-sles16-arm64: ${{ steps.handoff.outputs.packages-sles16-arm64 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -122,11 +158,25 @@ jobs:
         env:
           DISTROS: ${{ matrix.distro }}
           ARCHES: ${{ matrix.arch }}
+      # Just before the upload, so the digest is of exactly what is uploaded.
+      - name: Digest the packages
+        id: digest
+        env:
+          DIR: dist/packages/${{ matrix.distro }}-${{ matrix.arch }}
+        run: echo "digest=$(python3 -I packaging/release_manifest.py digest "$DIR")" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
         with:
           name: packages-${{ matrix.distro }}-${{ matrix.arch }}
           path: dist/packages/${{ matrix.distro }}-${{ matrix.arch }}/
           if-no-files-found: error
+      - name: Pass the artifact on by id and digest
+        id: handoff
+        env:
+          NAME: packages-${{ matrix.distro }}-${{ matrix.arch }}
+          ID: ${{ steps.upload.outputs.artifact-id }}
+          DIGEST: ${{ steps.digest.outputs.digest }}
+        run: echo "${NAME//./_}=$ID $DIGEST" >> "$GITHUB_OUTPUT"
 
   binaries:
     name: standalone binaries (${{ matrix.arch }})
@@ -136,6 +186,9 @@ jobs:
       fail-fast: false
       matrix:
         arch: [amd64, arm64]
+    outputs:
+      binaries-amd64: ${{ steps.handoff.outputs.binaries-amd64 }}
+      binaries-arm64: ${{ steps.handoff.outputs.binaries-arm64 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -143,11 +196,24 @@ jobs:
       - run: docker/build-dist.sh
         env:
           PLATFORMS: linux/${{ matrix.arch }}
+      - name: Digest the binaries
+        id: digest
+        env:
+          DIR: dist/linux-${{ matrix.arch }}
+        run: echo "digest=$(python3 -I packaging/release_manifest.py digest "$DIR")" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
         with:
           name: binaries-${{ matrix.arch }}
           path: dist/linux-${{ matrix.arch }}/
           if-no-files-found: error
+      - name: Pass the artifact on by id and digest
+        id: handoff
+        env:
+          NAME: binaries-${{ matrix.arch }}
+          ID: ${{ steps.upload.outputs.artifact-id }}
+          DIGEST: ${{ steps.digest.outputs.digest }}
+        run: echo "$NAME=$ID $DIGEST" >> "$GITHUB_OUTPUT"
 
   overlay:
     name: scratch overlay (${{ matrix.arch }})

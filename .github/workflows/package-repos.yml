@@ -1,19 +1,22 @@
-# Package repositories: when a release is published, rebuilds the apt, dnf
-# and zypper repositories from every published release's package tarballs
-# (packaging/build-repos.sh), deploys them as one static site to Cloudflare
-# Pages, and installs from the live site on every target
-# (packaging/repo-install-test.sh).
+# Package repositories: rebuilds the apt, dnf and zypper repositories from
+# every published release's package tarballs (packaging/build-repos.sh),
+# deploys them as one static site to Cloudflare Pages, and installs from the
+# live site on every target (packaging/repo-install-test.sh).
+#
+# release.yml starts this, from main, once a release is published and
+# verified (a release its token publishes raises no `release` event). Run it
+# by hand to rebuild the site without a release, for example after
+# withdrawing one:
+#
+#   gh workflow run package-repos.yml --ref main
 #
 # Nothing is built here. Each tarball is downloaded from its release and
-# verified against the release workflow's attestation for its tag, and the
-# packages inside are published byte for byte; this workflow adds only the
-# signed indexes. The RPMs were signed when they were released
-# (packaging/sign-rpms.sh). The site is replaced whole on each deployment,
-# so packages and indexes change together, and a bad deployment can be
-# rolled back in the Cloudflare dashboard.
-#
-# Pre-releases are not published. Run the workflow by hand (workflow_dispatch)
-# to rebuild the site without a release, for example after withdrawing one.
+# verified against the release workflow's attestation, and the packages
+# inside are published byte for byte; this workflow adds only the signed
+# indexes. The RPMs were signed when they were released (release.yml's
+# sign-rpms job, packaging/sign-rpms.sh). The site is replaced whole on each
+# deployment, so packages and indexes change together, and a bad deployment
+# can be rolled back in the Cloudflare dashboard.
 #
 # Setup, once:
 #   1. A signing key with no passphrase (the secret store is its protection):
@@ -21,9 +24,9 @@
 #          'HKDFGuard package signing <address>' rsa4096 sign 3y
 #        gpg --armor --export <fingerprint> > packaging/repo/hkdfguard-signing-key.asc
 #      Commit the public key. Store the secret key as the secret
-#      PACKAGE_SIGNING_KEY in two environments, `release` (signs RPMs) and
-#      `package-repos` (signs indexes), and nowhere else:
-#        gpg --armor --export-secret-keys <fingerprint> | gh secret set PACKAGE_SIGNING_KEY --env release
+#      PACKAGE_SIGNING_KEY in two environments, `package-signing` (release.yml
+#      signs RPMs) and `package-repos` (signs indexes), and nowhere else:
+#        gpg --armor --export-secret-keys <fingerprint> | gh secret set PACKAGE_SIGNING_KEY --env package-signing
 #        gpg --armor --export-secret-keys <fingerprint> | gh secret set PACKAGE_SIGNING_KEY --env package-repos
 #   2. A Cloudflare Pages project with production branch `main` and the
 #      custom domain attached, and an API token allowed only
@@ -34,8 +37,9 @@
 #        CLOUDFLARE_ACCOUNT_ID  the Cloudflare account
 #        PAGES_PROJECT          the Pages project's name
 #        FIRST_VERSION          the oldest release to publish (its RPMs
-#                               must be signed: 0.9.4 or later)
-#   4. Give `package-repos` and `package-deploy` required reviewers.
+#                               must be signed: 0.9.5 or later)
+#   4. Restrict `package-signing`, `package-repos` and `package-deploy` to
+#      main; give `package-repos` and `package-deploy` required reviewers.
 #
 # The signing key and the Cloudflare token never meet: the job that signs
 # runs no third-party code, and the job that runs wrangler holds only
@@ -43,9 +47,12 @@
 name: package repositories
 
 on:
-  release:
-    types: [published]
   workflow_dispatch:
+    inputs:
+      version:
+        description: "The release that started this run, without the v; checked by the install test. Empty: the newest release."
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -58,14 +65,27 @@ concurrency:
 jobs:
   build:
     name: build and sign the repositories
-    if: ${{ github.event_name == 'workflow_dispatch' || !github.event.release.prerelease }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     environment: package-repos
     permissions:
       contents: read
       attestations: read   # verify each tarball's provenance
+    outputs:
+      id: ${{ steps.upload.outputs.artifact-id }}
+      digest: ${{ steps.digest.outputs.digest }}
+      version: ${{ steps.download.outputs.newest }}
     steps:
+      # Says early what the environments' deployment rules enforce.
+      - name: Require main
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          if [[ "$REF" != "refs/heads/main" ]]; then
+            echo "::error::The repositories are built only from main; this run is on $REF."
+            exit 1
+          fi
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -76,29 +96,47 @@ jobs:
           sudo apt-get install -y -q --no-install-recommends apt-utils createrepo-c rpm gnupg
 
       # Every published release from FIRST_VERSION on, each tarball checked
-      # against the release workflow's attestation for its own tag.
+      # against the release workflow's attestation. Releases up to 0.9.4 were
+      # made from their pushed tag; from 0.9.5 release.yml runs from main and
+      # creates the tag, so a tarball must be attested from main at the very
+      # commit the tag names.
       - name: Download and verify the released packages
+        id: download
         env:
           GH_TOKEN: ${{ github.token }}
           FIRST_VERSION: ${{ vars.FIRST_VERSION }}
         run: |
+          set -euo pipefail
           : "${FIRST_VERSION:?set the repository variable FIRST_VERSION}"
           mkdir -p repo/assets
           gh release list --exclude-drafts --exclude-pre-releases --limit 1000 \
             --json tagName --jq '.[].tagName' > repo/tags.txt
+          newest=
           while read -r tag <&3; do
             version=${tag#v}
+            [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "skipping $tag: not a release version"; continue; }
             if ! dpkg --compare-versions "$version" ge "$FIRST_VERSION"; then
               echo "skipping $tag: older than $FIRST_VERSION"
               continue
+            fi
+            if dpkg --compare-versions "$version" ge 0.9.5; then
+              commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)
+              source=(--source-ref refs/heads/main --source-digest "$commit")
+            else
+              source=(--source-ref "refs/tags/$tag")
             fi
             gh release download "$tag" --dir repo/assets --pattern 'hkdfguard-*.tar.gz'
             for file in repo/assets/hkdfguard-"$version"-*.tar.gz; do
               gh attestation verify "$file" --repo "$GITHUB_REPOSITORY" \
                 --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
-                --source-ref "refs/tags/$tag"
+                "${source[@]}" --deny-self-hosted-runners >/dev/null \
+                || { echo "::error::$file has no valid attestation from release.yml for $tag"; exit 1; }
+              echo "$file: provenance verified"
             done
+            if [ -z "$newest" ] || dpkg --compare-versions "$version" gt "$newest"; then newest=$version; fi
           done 3< repo/tags.txt
+          [ -n "$newest" ] || { echo "::error::no published release from $FIRST_VERSION on"; exit 1; }
+          echo "newest=$newest" >> "$GITHUB_OUTPUT"
           ls -l repo/assets
 
       - name: Build and sign the repositories
@@ -106,6 +144,7 @@ jobs:
           PACKAGE_SIGNING_KEY: ${{ secrets.PACKAGE_SIGNING_KEY }}
           REPO_URL: ${{ vars.REPO_URL }}
         run: |
+          set -euo pipefail
           [ -n "$PACKAGE_SIGNING_KEY" ] || { echo "the package-repos environment has no PACKAGE_SIGNING_KEY secret" >&2; exit 1; }
           export GNUPGHOME="$RUNNER_TEMP/gnupg"
           install -d -m 0700 "$GNUPGHOME"
@@ -115,7 +154,14 @@ jobs:
           export SIGNING_KEY
           packaging/build-repos.sh repo/assets repo/site
 
+      # Passed on by id and digest, as release.yml does: the deploy job
+      # publishes exactly what was signed here.
+      - name: Digest the site
+        id: digest
+        run: echo "digest=$(python3 -I packaging/release_manifest.py digest repo/site)" >> "$GITHUB_OUTPUT"
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
         with:
           name: package-repositories
           path: repo/site/
@@ -127,11 +173,25 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: package-deploy
+    permissions:
+      contents: read
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: package-repositories
-          path: site
+          artifact-ids: ${{ needs.build.outputs.id }}
+          path: download
+
+      - name: Check the site is what the build job signed
+        env:
+          DIGEST: ${{ needs.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          python3 -I packaging/release_manifest.py check-digest download/package-repositories "$DIGEST" package-repositories
+          mv download/package-repositories site
 
       # wrangler at an exact version, in a container, with nothing but the
       # site and the Pages token. Its own dependencies are not locked, which
@@ -153,9 +213,11 @@ jobs:
   # What a user would do, on each target, against the live site.
   verify:
     name: install from the repository (${{ matrix.distro }}, ${{ matrix.arch }})
-    needs: deploy
+    needs: [build, deploy]
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 15
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -170,7 +232,8 @@ jobs:
         env:
           REPO_URL: ${{ vars.REPO_URL }}
           DISTRO: ${{ matrix.distro }}
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          # The release that started this run, else the newest published.
+          VERSION: ${{ inputs.version || needs.build.outputs.version }}
         run: |
           # The current image of each target, not the build's pinned
           # digest: this is the system a user has today.
@@ -182,4 +245,4 @@ jobs:
             sles16)      IMAGE=registry.suse.com/bci/bci-base:16.0 ;;
           esac
           docker run --rm -v "$PWD/packaging/repo-install-test.sh:/repo-install-test.sh:ro" \
-            "$IMAGE" bash /repo-install-test.sh "$REPO_URL" "$DISTRO" "${RELEASE_TAG#v}"
+            "$IMAGE" bash /repo-install-test.sh "$REPO_URL" "$DISTRO" "$VERSION"

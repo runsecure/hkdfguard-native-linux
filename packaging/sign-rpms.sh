@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Signs every .rpm under a directory with the package signing key, in
 # place, then checks each signature against the public key in
-# packaging/repo/hkdfguard-signing-key.asc. The release workflow runs this
+# packaging/repo/hkdfguard-signing-key.asc. release.yml's sign-rpms job runs this
 # before the release assets are assembled and attested, so a released RPM,
 # the one in the dnf and zypper repositories (packaging/build-repos.sh)
 # and the attested one are the same file.
@@ -41,7 +41,9 @@ gpg --batch --show-keys --with-colons "$public_key" \
 
 mapfile -d '' rpms < <(find "$dir" -type f -name '*.rpm' -print0 | sort -z)
 [ "${#rpms[@]}" -gt 0 ] || die "no .rpm files under $dir"
-rpmsign --define "_gpg_name $key" --define "_gpg_digest_algo sha256" --addsign "${rpms[@]}"
+# Ubuntu's rpm looks for /usr/bin/gpg2, which Ubuntu doesn't ship: name the gpg
+# that is here.
+rpmsign --define "__gpg $(command -v gpg)" --define "_gpg_name $key" --define "_gpg_digest_algo sha256" --addsign "${rpms[@]}"
 
 mkdir "$work/rpmdb"
 rpmkeys --dbpath "$work/rpmdb" --import "$public_key"
