@@ -278,7 +278,7 @@ failure ends the call with the reason shown and one audit record.
 | 4 | **Signer.** `SHA-256(signer_pubkey)` is pinned for the service. | `ENVELOPE_SIGNER_UNTRUSTED` |
 | 5 | **Signature.** It verifies over `M`. | `ENVELOPE_SIGNATURE_INVALID` |
 | 6 | **Time.** §6.1's rule passes. | `ENVELOPE_EXPIRED` |
-| 7 | **Replay.** §5's check passes. | `ENVELOPE_REPLAYED`; `FILE_MALFORMED` for a floor ahead of the clock |
+| 7 | **Replay.** §5's check passes. | `ENVELOPE_REPLAYED`; `FILE_MALFORMED` for a floor or an entry more than S ahead of the clock |
 | 8 | **Decrypt.** Unwrap the seed, check it against `ek`, decapsulate, derive `K`, decrypt the block and check it. | `ENVELOPE_AUTH_FAILED`, `ENVELOPE_MALFORMED`, or the unwrap's own code |
 | 9 | **Wrap** the secret under the service's KEK and the secret's name. | the wrap's own code |
 | 10 | **Write.** The CLI checks `--fingerprint` and writes the key file, or prints the payload with `--stdout`, as today. | the write's own error |

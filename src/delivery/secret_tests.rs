@@ -463,6 +463,24 @@ fn a_secret_is_accepted_once_and_never_after_a_newer_one_of_its_name() {
 
 #[test]
 #[serial]
+fn a_secret_s_state_remembering_one_dated_past_the_skew_is_malformed_not_obeyed() {
+    let host = Host::with_vector_key(&[ORDERS]);
+    let now = vector_now();
+    let _now = test_seams::set_now(now);
+    let at = |id: u8, created_at: u64| SealedSecret::new(CERT, id).at(created_at, now + 600).bytes();
+    accept(CERT, &at(1, now - 100));
+    let path = host.path(&format!("state/{ORDERS}@{CERT}.state"));
+    for (newest, expected) in [(now + 300, status::ENVELOPE_REPLAYED), (now + 301, status::FILE_MALFORMED)] {
+        let state = ReplayState { floor: now - 100, entries: vec![(now - 100, [1; 16]), (newest, [9; 16])] };
+        std::fs::write(&path, state.to_bytes()).unwrap();
+        let e = refused(CERT, &at(2, now - 10));
+        assert_eq!(e.status, expected, "{}", e.message);
+        assert!(e.message.contains(CERT), "{}", e.message);
+    }
+}
+
+#[test]
+#[serial]
 fn each_secret_and_the_dek_has_an_order_of_its_own() {
     let host = Host::with_vector_key(&[ORDERS]);
     let now = vector_now();

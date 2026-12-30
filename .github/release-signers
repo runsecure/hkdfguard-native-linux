@@ -1,0 +1,4 @@
+# The SSH keys whose signatures release.yml accepts on a release tag (git
+# allowed_signers format: principal, options, key). Read from main, not from
+# the tag's commit. Add or remove a key only in a commit to main.
+hkdfguard-release namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIATMuO0nCDR4uaCYiY+iBWiS4xXxmnu1zHff9UIgMiqL

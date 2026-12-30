@@ -136,11 +136,12 @@ gives them that, and is a smaller change to the library.
 8. **The encryption budget is ADR-0003's.** Budgets are counted per DEK
    and algorithm in the process-wide registry, and shared with any other
    session holding the same DEK. A payload's count survives eviction,
-   release and reopening only once it has reached 2^16: below that, an
-   entry no other session holds is dropped when its session ends, so a
+   release and reopening. An entry that has counted fewer than 2^16 and
+   that no other session holds is removed when its session ends, so a
    process using one wrapped key per object doesn't grow the registry for
-   its whole life (amended 2026-12, `aead-sessions-v1.md` §8, which bounds
-   what can go uncounted). At the limit, encrypt returns
+   its whole life, and its count moves to a fixed table that the key's
+   next entry starts from (amended 2026-12, `aead-sessions-v1.md` §8).
+   At the limit, encrypt returns
    `HKDFGUARD_ERR_ENCRYPTION_LIMIT_REACHED`; the remedy, a new key, is what
    the application's rotation already does.
 
@@ -288,12 +289,11 @@ gives them that, and is a smaller change to the library.
       replaces the file atomically with the same ownership, mode and
       directory rules `wrap` applies. Open key-file sessions see the new
       bytes at their next refresh and reopen to the same DEK; the
-      encryption budget, counted per DEK, carries on once it has reached
-      2^16 (decision 8).
+      encryption budget, counted per DEK, carries on (decision 8).
     - **For in-memory payloads** the application calls the function
       itself, uses the new payload, and releases the old one's session
       (`hkdfguard_wrapped_key_release`). The two payloads share one budget
-      while both sessions are open, and for good once it has reached 2^16.
+      for the life of the process.
     - **Audit.** A new event 1016 (info), DEK re-wrapped: `service`,
       `old_payload_sha256`, `payload_sha256`, `old_kek_fingerprint`,
       `kek_fingerprint`, `old_provider`, `provider`, `dek_created_at`, and

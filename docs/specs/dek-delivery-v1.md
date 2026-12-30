@@ -300,11 +300,13 @@ seconds, and then accepted. The refusal's message names the time deliveries resu
 Nothing in the state or its file format changes: the newest accepted envelope is always
 in `entries` until the floor passes it.
 
-A floor more than S ahead of the host's clock is not one a delivery on this host wrote.
-The state is then refused as `FILE_MALFORMED`, with a message saying to check the clock
-and, if it is right, to have root delete the file. It is never obeyed as a replay
-verdict (it would refuse every envelope for as long as it claims) and never ignored
-(whoever planted it could then replay).
+A floor, or any entry's `created_at`, more than S ahead of the host's clock is not one a
+delivery on this host wrote: a floor is never later than the clock was when it was set,
+and an envelope is accepted at most S ahead of it. (A clock set back since looks the
+same.) Exactly S ahead is allowed. Past it, the state is refused as `FILE_MALFORMED`, with
+a message saying to check the clock and, if it is right, to have root delete the file. It
+is never obeyed as a replay verdict (it would refuse every envelope for as long as it
+claims) and never ignored (whoever planted it could then replay).
 
 What this does and does not stop:
 
@@ -447,7 +449,7 @@ call with the reason shown and one audit record (§11).
 | 4 | **Signer.** `SHA-256(signer_pubkey)` is pinned for this service. | `ENVELOPE_SIGNER_UNTRUSTED` |
 | 5 | **Signature.** It verifies over `M` (§4.3). | `ENVELOPE_SIGNATURE_INVALID` |
 | 6 | **Time.** With `now` from `CLOCK_REALTIME`: `created_at ≤ now + S`; `now < expires_at`; `now < created_at + T`. | `ENVELOPE_EXPIRED` |
-| 7 | **Replay.** The replay check of §5.3 passes. | `ENVELOPE_REPLAYED`; `FILE_MALFORMED` for a floor ahead of the clock |
+| 7 | **Replay.** The replay check of §5.3 passes. | `ENVELOPE_REPLAYED`; `FILE_MALFORMED` for a floor or an entry more than S ahead of the clock |
 | 8 | **Decrypt.** Unwrap the seed, check it against `ek` (§5.2), decapsulate, derive `K`, decrypt the DEK. | `ENVELOPE_AUTH_FAILED`, or the unwrap's own code |
 | 9 | **Wrap.** Seal the DEK under the service's KEK with the existing wrap code. | the wrap's own code |
 | 10 | **Write.** The CLI writes the key file as it does today (`--force`, `--group`, `--fingerprint` unchanged). | the write's own error |
@@ -893,7 +895,8 @@ Unit tests beside the code, with the audit capture hook, and end-to-end tests in
   dated above the floor but before a fast-clock envelope accepted earlier; after an
   envelope dated ahead of the clock, a correctly dated one refused until the clock passes
   it and accepted after; two envelopes of the same second in both orders; the 256th envelope of one second; a missing, a
-  malformed and an untrusted state file.
+  malformed and an untrusted state file; a floor, and an entry alone, exactly S ahead of
+  the clock (obeyed) and one second more (`FILE_MALFORMED`).
 - A failed key-file write leaves the envelope deliverable. A write that succeeds makes
   it undeliverable.
 - Two processes delivering the same envelope at once: exactly one succeeds.

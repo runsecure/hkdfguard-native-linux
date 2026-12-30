@@ -224,7 +224,8 @@ int hkdfguard_harden_process(void);
  *       Linux: PR_SET_DUMPABLE prevents attaching from then on,
  *         whatever the binary. With the flag, the call also fails -- before
  *         changing anything -- if a process is tracing this one already
- *         (TracerPid in /proc/self/status: a debugger, strace). A
+ *         (TracerPid in /proc/self/status: a debugger, strace), or if
+ *         that can't be determined (no /proc). A
  *         descriptor on /proc/<pid>/mem opened earlier can't be detected.
  */
 #define HKDFGUARD_HARDEN_REQUIRE_PROTECTED_SIGNATURE 0x1u
@@ -946,9 +947,8 @@ int hkdfguard_open_secret_file(
  * (HKDFGUARD_ERR_PAYLOAD_EXPIRED, then HKDFGUARD_ERR_KEY_ROTATION_REQUIRED;
  * see above); the key's encryption
  * budget (HKDFGUARD_ERR_ENCRYPTION_LIMIT_REACHED). The budget is 2^31
- * encryptions per key and algorithm per process. A count that has reached
- * 2^16 is kept until the process ends; a lower one ends with the key's last
- * session. Rotate the DEK to reset it. An RNG or cipher failure is
+ * encryptions per key and algorithm per process, and ending the key's
+ * sessions doesn't reset it. Rotate the DEK to start a new one. An RNG or cipher failure is
  * HKDFGUARD_ERR_CRYPTO_ERROR.
  */
 int hkdfguard_encrypt(

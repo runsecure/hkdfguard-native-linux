@@ -76,6 +76,18 @@ pub fn check_secret_name(purpose: Purpose, name: Option<&str>) -> Result<(), Str
     }
 }
 
+/// The greatest key version the ports can read: theirs is a 32-bit signed
+/// integer.
+pub const MAX_KEY_VERSION: u32 = i32::MAX as u32;
+
+/// `--key-version`'s value.
+pub fn parse_key_version(text: &str) -> Result<u32, String> {
+    text.parse::<u32>()
+        .ok()
+        .filter(|version| *version <= MAX_KEY_VERSION)
+        .ok_or_else(|| format!("--key-version is a whole number from 0 to {MAX_KEY_VERSION}"))
+}
+
 /// The `enc::v<n>::` prefix the ports write before a value.
 pub fn with_key_version(value: &str, key_version: Option<u32>) -> String {
     match key_version {
@@ -107,6 +119,15 @@ mod tests {
         for p in [Purpose::Configuration, Purpose::Cache, Purpose::None] {
             assert_eq!(Purpose::from_code(p.code()), Some(p));
             assert_eq!(Purpose::from_name(p.name()), Some(p));
+        }
+    }
+
+    #[test]
+    fn a_key_version_no_port_can_read_is_refused() {
+        assert_eq!(parse_key_version("0"), Ok(0));
+        assert_eq!(parse_key_version("2147483647"), Ok(MAX_KEY_VERSION));
+        for bad in ["2147483648", "4294967295", "4294967296", "-1", "", "x"] {
+            assert!(parse_key_version(bad).unwrap_err().contains("2147483647"), "{bad}");
         }
     }
 

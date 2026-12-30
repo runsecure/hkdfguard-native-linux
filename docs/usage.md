@@ -203,8 +203,7 @@ new KEK fingerprints, and `dek_created_at` in RFC 3339 UTC. Audit event
 re-wrap whose file could not be written is recorded as event 2005 naming
 the file instead. A process with a session on the file picks up the new
 payload at its next refresh, to the same DEK. Its encryption budget
-carries on once it has counted 2^16 encryptions; below that, the count
-starts again (README, "Encryption budget"). The two fingerprints must differ before the old KEK is
+carries on (README, "Encryption budget"). The two fingerprints must differ before the old KEK is
 deleted: deleting a KEK makes every payload still under it unrecoverable.
 README, "Rotating or moving a KEK", gives the procedure.
 
@@ -724,7 +723,7 @@ if (rc == HKDFGUARD_OK)
 | `int hkdfguard_security_model(int* out_model, int* out_may_write_key_files)` | The security model in force (`HKDFGUARD_SECURITY_MODEL_PRODUCTION` 0, `HKDFGUARD_SECURITY_MODEL_DEVELOPER` 1), and whether a key file this process writes would be trusted |
 | `int hkdfguard_key_file_principal_trusted(const char* principal, int* out_trusted)` | Whether `"uid:<n>"` may own, or `"gid:<n>"` write through its group, a key file or a folder above one, under the model in force: for tools that prepare key folders |
 | `int hkdfguard_harden_process(void)` | Opt in to process hardening: no core dumps, no same-user debugging |
-| `int hkdfguard_harden_process_with_flags(unsigned int flags)` | The same, with options. `HKDFGUARD_HARDEN_REQUIRE_PROTECTED_SIGNATURE` makes a debuggable process a failure on macOS (where it depends on code signing); on Linux it's accepted and changes nothing |
+| `int hkdfguard_harden_process_with_flags(unsigned int flags)` | The same, with options. `HKDFGUARD_HARDEN_REQUIRE_PROTECTED_SIGNATURE` makes a debuggable process a failure on macOS (where it depends on code signing); on Linux, a process that is already being traced, or one whose `/proc/self/status` can't be read to tell |
 
 **Rules that matter.**
 

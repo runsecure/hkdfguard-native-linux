@@ -260,7 +260,9 @@ the pipeline runs again.
   parent such as `/tmp` is refused. There are no abstract-namespace sockets, which have no
   permissions.
 - **Every connection is checked with `SO_PEERCRED`.** A peer whose UID is not the agent's
-  is refused and the connection closed, before any request is read.
+  is refused and the connection closed, before any request is read. The client checks the
+  other way round, before it sends anything: a socket served by another UID, root's
+  included, gets no request and so no value.
 - **The protocol** is one request per connection: a length-prefixed binary frame of at
   most 32 MiB (a sealed export's envelopes for every host), parsed strictly; the value in
   an `encrypt` request is at most 1 MiB. Requests are served one at a time. The parser is
@@ -318,7 +320,7 @@ hkdfguard-pipeline encrypt
     --secret-name <name>              the value's name, as the application looks it up
     --purpose configuration|cache|none   default configuration, as `hkdfguard decrypt --purpose`
     --algorithm aesgcm256|chachapoly  default aesgcm256
-    --key-version <n>                 optional: print enc::v<n>::<base64>
+    --key-version <n>                 optional, 0 to 2147483647: print enc::v<n>::<base64>
     (--value-stdin | --value-file <path>)
 ```
 
@@ -576,7 +578,8 @@ If accepted:
      test seam of decision 3;
    - `ProtectedDek` refuses `export_plaintext` after `seal`, and the agent refuses an
      `export` of the other mode, a second `export`, and any request after one;
-   - a peer of another UID is refused before its request is read; the agent directory is
+   - a peer of another UID is refused before its request is read, and a client sends
+     nothing to an agent of another UID; the agent directory is
      `0700`; a sticky parent is refused; the agent cannot be ptraced by its own user;
    - the agent ends and wipes on `stop`, TTL, `SIGTERM`, `SIGINT` and `SIGHUP`, and leaves
      no file but an empty directory after a `SIGKILL`;
@@ -619,9 +622,10 @@ workflow builds, attests and publishes `hkdfguard-pipeline` as an asset of its o
   wipes and removes its socket on `stop`, its TTL, `SIGTERM`, `SIGINT` and `SIGHUP`; a
   `SIGKILL`ed agent's leftovers are removed by the next `start`; malformed frames are
   refused and the agent carries on.
-- **Code-checked only.** A peer of another UID is refused (`SO_PEERCRED`): this needs a
-  second account, which the development machine does not have. The Docker test image
-  can run it as root with a second user.
+- **Code-checked only.** The agent refuses a peer of another UID (`SO_PEERCRED`): this
+  needs a second account, which the development machine does not have. The Docker test
+  image can run it as root with a second user, as it can the client's own check
+  (`a_client_sends_nothing_to_another_user_s_socket`, which skips unless run as root).
 - **Left to do.** The spec (`docs/specs/pipeline-agent-v1.md`); fuzz targets for the
   protocol and hosts-file parsers; the reveal-path probe test of step 1; user
   documentation beyond installing the tool (step 3.4). Step 2's notes in ADR-0004 and

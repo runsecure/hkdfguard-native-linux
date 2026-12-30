@@ -166,9 +166,10 @@ host settings -- no swap or encrypted swap, `kernel.yama.ptrace_scope` of
 `HKDFGUARD_HARDEN_REQUIRE_PROTECTED_SIGNATURE`, makes the call fail unless no
 other process of the same user can debug or inject code into this one. It
 exists for macOS, where that depends on the host executable's code signature
-and is otherwise only a logged warning. On Linux `PR_SET_DUMPABLE` already
-guarantees it, so the flag is accepted and changes nothing -- a
-cross-platform caller can pass it everywhere. Unknown flag bits return
+and is otherwise only a logged warning. On Linux `PR_SET_DUMPABLE` stops
+anyone attaching from then on, and the flag also makes the call fail if a
+process is tracing this one already, or if that can't be determined because
+`/proc` isn't mounted. A cross-platform caller can pass it everywhere. Unknown flag bits return
 `HKDFGUARD_ERR_INVALID_ARGUMENT` before anything is changed.
 
 The `hkdfguard` command always calls it, and refuses to run if it fails.
@@ -314,13 +315,15 @@ the library's own threads run its code, so `libhkdfguard.so` is linked with
 may encrypt at most 2^31 values per process (event 1011 at 2^28, then
 `HKDFGUARD_ERR_ENCRYPTION_LIMIT_REACHED` and event 2010). The count is per
 key and algorithm, and shared by every session with that DEK. It starts at
-the key's first encryption, so decryption never uses it. Once it reaches
-2^16, it is kept for the life of the process, across idle evictions and
-releases. Below that it ends with the key's last session, so that a process
-using one key per object doesn't accumulate a count for every key it has
-seen. Each time that happens, fewer than 2^16 encryptions go uncounted.
-Losing 2^31 that way would take more than 2^15 sessions for one key, each
-ended just under 2^16. The count is not kept across processes or hosts:
+the key's first encryption, so decryption never uses it, and it lasts for
+the life of the process, across idle evictions and releases: releasing a
+session after each operation doesn't reset it. So that a process using one
+key per object doesn't accumulate a count for every key it has seen, a count
+below 2^16 moves, when the key's last session ends, into a fixed table of
+4096 slots that the key's next session starts from. Keys that share a slot
+share what it holds, so a key can be charged for another's encryptions but
+never escapes its own; that can refuse a little-used key only after about
+2^43 encryptions in one process. The count is not kept across processes or hosts:
 rotate the DEK well before the total gets near the limit.
 
 ### Encrypt and decrypt with a wrapped key

@@ -775,3 +775,38 @@ fn an_agent_killed_outright_leaves_only_what_the_next_start_removes() {
     let socket = text(&second.stdout).trim_end().split_once('=').unwrap().1.to_string();
     ok(&bin().args(["stop", "--agent", &socket]).output().unwrap(), "stop");
 }
+
+/// The client sends nothing, a secret least of all, to a socket another
+/// user serves. Needs two users, so it runs only as root.
+#[test]
+fn a_client_sends_nothing_to_another_user_s_socket() {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    if hkdfguard::admin::effective_uid() != 0 {
+        eprintln!("skipping: serving a socket as another user needs root");
+        return;
+    }
+    let dir = test_tmp::private_tempdir();
+    for searchable in [test_tmp::root(), dir.path()] {
+        fs::set_permissions(searchable, fs::Permissions::from_mode(0o755)).unwrap(); // the client is another user
+    }
+    let socket = dir.path().join("agent.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o777)).unwrap();
+    let mut client = bin()
+        .args(["encrypt", "--secret-name", "k", "--value-stdin", "--agent", socket.to_str().unwrap()])
+        .uid(65534)
+        .gid(65534)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    client.stdin.take().unwrap().write_all(b"a secret").unwrap();
+    refused(&client.wait_with_output().unwrap(), "served by uid 0, not 65534");
+    // Its connection is still in the listener's queue, with all it sent.
+    listener.set_nonblocking(true).unwrap();
+    let mut received = Vec::new();
+    listener.accept().unwrap().0.read_to_end(&mut received).unwrap();
+    assert!(received.is_empty(), "{} bytes were sent", received.len());
+}

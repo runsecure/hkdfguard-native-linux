@@ -438,7 +438,8 @@ token_label = "hkdfguard-prod"                   # and/or token_serial
   `0755`, is refused). One case is not covered: if the PIN is changed on
   the token while several processes are already logged in and working,
   those in the middle of a login at that moment each spend an attempt
-  before the first record is written.
+  before the first record is written. Every login reads the record just
+  before it is made, so no later one does.
 
 `provision` generates one secret key on the token (`CKO_SECRET_KEY`,
 `CKK_GENERIC_SECRET`, 32 bytes, with `CKM_GENERIC_SECRET_KEY_GEN`),
@@ -453,7 +454,10 @@ protections (the uses other than signing are checked wherever the token
 reports them), and also `CKA_ALWAYS_SENSITIVE`, `CKA_NEVER_EXTRACTABLE` and
 `CKA_LOCAL`, which a token sets only on a key it generated itself: an
 imported key, whose value someone may know, or one derived from another
-key, is refused. Only secret keys are looked up, so an
+key, is refused. `CKA_KEY_GEN_MECHANISM` must also name
+`CKM_GENERIC_SECRET_KEY_GEN`: a token can also generate a key from a
+password, whose value whoever chose the password can compute. A token that
+doesn't report the mechanism can't be used. Only secret keys are looked up, so an
 EC key pair left under the same label by the pre-release ECDH format is
 ignored, not used or refused; delete it from the token by hand.
 

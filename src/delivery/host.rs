@@ -859,9 +859,10 @@ fn check_time(noun: &str, created_at: u64, expires_at: u64, a: &Acceptance<'_>) 
 /// and `clock_skew_seconds` the policy's S. `Ok` is the state to record
 /// once the key file is written.
 ///
-/// A state whose floor is ahead of the clock by more than S is not one
-/// this library wrote on this host: a floor is never later than the clock
-/// was when it was set. Someone who may write the state directory planted
+/// A state whose floor, or any remembered envelope's `created_at`, is ahead
+/// of the clock by more than S is not one this library wrote on this host:
+/// a floor is never later than the clock was when it was set, and an
+/// envelope is accepted at most S ahead of it. Someone who may write the state directory planted
 /// it, or the clock has been set back. It is refused as it stands
 /// (`FILE_MALFORMED`), saying so, never obeyed and never ignored: obeyed,
 /// it would refuse every envelope for as long as it claims (the December
@@ -879,15 +880,17 @@ pub(crate) fn check_replay(
         Some(name) => format!("this service's secret \"{name}\""),
     };
     if let Some(state) = state {
-        if state.floor > now.saturating_add(clock_skew_seconds) {
+        // The time before which the state refuses everything: the newest
+        // envelope it remembers, or the floor.
+        let refused_before = state.entries.iter().map(|(created_at, _)| *created_at).fold(state.floor, u64::max);
+        if refused_before > now.saturating_add(clock_skew_seconds) {
             return Err(refusal(
                 status::FILE_MALFORMED,
                 format!(
-                    "{whose}'s replay state says no {noun} created before {} may be accepted, and this host's clock \
+                    "{whose}'s replay state says no {noun} created before {refused_before} may be accepted, and this host's clock \
                      is {now}: the state was not written by a delivery on this host, or the clock has been set back. \
                      Nothing was accepted. Check the clock; if it is right, have root delete the state file -- {noun}s \
-                     that have not yet expired can then be delivered again, once",
-                    state.floor
+                     that have not yet expired can then be delivered again, once"
                 ),
             ));
         }

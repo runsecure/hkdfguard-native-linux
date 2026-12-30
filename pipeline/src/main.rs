@@ -597,6 +597,16 @@ or when --ttl (default 1h, at most 24h) runs out, wiping the DEK.
         }
     }
 
+    /// Whether the process that listens on the agent's socket runs as this
+    /// user, given its UID (`SO_PEERCRED`).
+    fn check_agent(peer: std::io::Result<u32>, me: u32) -> Result<(), String> {
+        match peer {
+            Ok(uid) if uid == me => Ok(()),
+            Ok(uid) => Err(format!("it is served by uid {uid}, not {me}")),
+            Err(e) => Err(format!("who serves it can't be determined ({e})")),
+        }
+    }
+
     fn ask(socket: &Path, request: &Request) -> Result<Response, Failure> {
         let mut stream = UnixStream::connect(socket).map_err(|e| {
             fail(format!(
@@ -604,6 +614,10 @@ or when --ttl (default 1h, at most 24h) runs out, wiping the DEK.
                 socket.display()
             ))
         })?;
+        // Before a byte is sent, which may be a secret: only this user's
+        // own agent, as the agent answers only this user.
+        check_agent(admin::peer_uid(&stream), admin::effective_uid())
+            .map_err(|why| fail(format!("{} is not this user's agent: {why}; nothing was sent to it", socket.display())))?;
         let _ = stream.set_read_timeout(Some(Duration::from_secs(300)));
         protocol::write_frame(&mut stream, &request.encode()).map_err(|e| fail(format!("could not send the request: {e}")))?;
         let body = protocol::read_frame(&mut stream).map_err(|e| fail(format!("the agent did not answer: {e}")))?;
@@ -641,7 +655,7 @@ or when --ttl (default 1h, at most 24h) runs out, wiping the DEK.
         };
         let key_version = match a.get("--key-version") {
             None => None,
-            Some(v) => Some(v.parse::<u32>().map_err(|_| usage("--key-version is a whole number"))?),
+            Some(v) => Some(values::parse_key_version(v).map_err(usage)?),
         };
         harden_client()?;
         let plaintext = match (a.has("--value-stdin"), a.get("--value-file")) {
@@ -1065,4 +1079,16 @@ or when --ttl (default 1h, at most 24h) runs out, wiping the DEK.
         }
     }
 
+    #[cfg(test)]
+    mod tests {
+        use super::check_agent;
+
+        #[test]
+        fn only_this_user_s_agent_is_asked() {
+            assert_eq!(check_agent(Ok(1000), 1000), Ok(()));
+            assert!(check_agent(Ok(0), 1000).unwrap_err().contains("uid 0"), "not even root's");
+            assert!(check_agent(Ok(1001), 1000).unwrap_err().contains("uid 1001"));
+            assert!(check_agent(Err(std::io::Error::other("no")), 1000).is_err());
+        }
+    }
 }

@@ -365,8 +365,9 @@ fn envelope(id: u8, created_at: u64, expires_at: u64) -> Vec<u8> {
 /// deployer) could stop every later delivery to a service with a state
 /// file naming a time far in the future: obeyed, it made every genuine
 /// envelope "older than one already accepted", for as long as it claimed
-/// -- for ever, at `u64::MAX` -- with nothing to say why. A floor ahead
-/// of the host's clock by more than the allowed skew is now recognised
+/// -- for ever, at `u64::MAX` -- with nothing to say why. A floor, or
+/// a remembered envelope, dated ahead of the host's clock by more than the
+/// allowed skew is now recognised
 /// as nothing this library wrote: refused as `FILE_MALFORMED`, audited as
 /// an integrity failure, with the way out in the message, and never
 /// obeyed as a replay verdict.
@@ -381,26 +382,32 @@ fn r3_a_planted_replay_state_is_recognised_not_obeyed() {
     let now = vectors()["host"]["now"].as_i64() as u64;
     let _now = test_seams::set_now(now);
     let state = host.dir.path().join(format!("state/{SERVICE}.state"));
-    let plant = |floor: u64| {
+    let plant = |floor: u64, newest: u64| {
         let _ = std::fs::remove_file(&state);
-        std::fs::write(&state, ReplayState { floor, entries: vec![(floor, [0; 16])] }.to_bytes()).unwrap();
+        std::fs::write(&state, ReplayState { floor, entries: vec![(floor, [0; 16]), (newest, [9; 16])] }.to_bytes()).unwrap();
         std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o640)).unwrap();
     };
 
-    for floor in [u64::MAX, now + 301] {
-        plant(floor);
+    // The floor itself, and an entry alone above a floor that is not ahead:
+    // the entry refuses every envelope older than it just the same.
+    for (floor, newest) in [(u64::MAX, u64::MAX), (now + 301, now + 301), (now - 100, now + 301), (0, u64::MAX)] {
+        plant(floor, newest);
         let refused = wrap_from_envelope(SERVICE, &envelope(1, now - 10, now + 600)).expect_err("refused");
         eprintln!("R3: {} ({})", refused.message, crate::audit::code_name(refused.status));
         assert_eq!(refused.status, status::FILE_MALFORMED, "not a replay verdict: {}", refused.message);
         assert!(refused.message.contains("have root delete the state file"), "{}", refused.message);
+        assert!(refused.message.contains(&format!("created before {newest} ")), "{}", refused.message);
     }
     let record = crate::audit::captured_containing("op=wrap_envelope result=FILE_MALFORMED").pop().unwrap();
     assert!(record.contains("event=2003 ") && record.contains(SERVICE), "{record}");
     // Up to the skew ahead it is a state a fast sender's envelope could
     // not have produced either (a floor is never past the clock), but the
     // clock may have been corrected: within the skew it is obeyed.
-    plant(now + 300);
-    assert_eq!(wrap_from_envelope(SERVICE, &envelope(2, now - 10, now + 600)).expect_err("refused").status, status::ENVELOPE_REPLAYED);
+    for floor in [now + 300, now - 100] {
+        plant(floor, now + 300);
+        let refused = wrap_from_envelope(SERVICE, &envelope(2, now - 10, now + 600)).expect_err("refused");
+        assert_eq!(refused.status, status::ENVELOPE_REPLAYED, "{}", refused.message);
+    }
     // With the planted file gone, deliveries go on.
     std::fs::remove_file(&state).unwrap();
     wrap_from_envelope(SERVICE, &envelope(3, now - 10, now + 600)).unwrap().1.commit().unwrap();

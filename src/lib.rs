@@ -915,11 +915,8 @@ pub(crate) fn harden_process_impl(flags: c_uint) -> c_int {
     // so with the flag that is looked for first, before anything is
     // changed: a tracer reads whatever this process does.
     if flags & harden_flags::REQUIRE_PROTECTED_SIGNATURE != 0 && !cfg!(miri) {
-        if let Some(tracer) = tracer_pid() {
-            log::error!(
-                "hkdfguard: hkdfguard_harden_process_with_flags: process {tracer} is already tracing this one (a \
-                 debugger or strace), and can read its memory whatever is done now"
-            );
+        if let Err(why) = require_untraced(std::fs::read_to_string("/proc/self/status")) {
+            log::error!("hkdfguard: hkdfguard_harden_process_with_flags: {why}");
             return status::PROCESS_HARDENING_FAILED;
         }
     }
@@ -949,13 +946,26 @@ pub(crate) fn harden_process_impl(flags: c_uint) -> c_int {
     harden_steps(dumpable_calls, &no_core)
 }
 
-/// The process tracing this one (`TracerPid` in /proc/self/status), if
-/// any. `None` too when that can't be read (no /proc): there is then no
-/// way to tell, and hardening is not refused for it.
-fn tracer_pid() -> Option<u32> {
-    let status = std::fs::read_to_string("/proc/self/status").ok()?;
-    let pid = status.lines().find_map(|line| line.strip_prefix("TracerPid:"))?.trim().parse::<u32>().ok()?;
-    (pid != 0).then_some(pid)
+/// Whether no process is tracing this one, by `TracerPid` in
+/// /proc/self/status, read by the caller. Not being able to tell (no
+/// /proc, or no such line) is an error too: the strict flag asks for a
+/// process known not to be traced.
+fn require_untraced(proc_status: std::io::Result<String>) -> std::result::Result<(), String> {
+    let cannot_tell = |why: &str| {
+        format!("whether a debugger is already tracing this process can't be determined ({why}); mount /proc, or call without the flag")
+    };
+    let text = proc_status.map_err(|e| cannot_tell(&format!("/proc/self/status can't be read: {e}")))?;
+    let tracer = text
+        .lines()
+        .find_map(|line| line.strip_prefix("TracerPid:"))
+        .and_then(|pid| pid.trim().parse::<u32>().ok())
+        .ok_or_else(|| cannot_tell("/proc/self/status has no TracerPid"))?;
+    if tracer != 0 {
+        return Err(format!(
+            "process {tracer} is already tracing this one (a debugger or strace), and can read its memory whatever is done now"
+        ));
+    }
+    Ok(())
 }
 
 /// The dumpable flag's getter and setter (Linux's `prctl`), for
@@ -2189,6 +2199,18 @@ fn open_file_impl(kind: key_file::Kind, path: *const c_char, out: *mut u8, out_l
 
 #[cfg(test)]
 mod ffi_tests {
+    #[test]
+    fn strict_hardening_needs_to_know_that_nothing_traces_the_process() {
+        let check = |text: &str| super::require_untraced(Ok(text.to_string()));
+        assert_eq!(check("Name:\tx\nTracerPid:\t0\nUid:\t1\n"), Ok(()));
+        assert!(check("TracerPid:\t42\n").unwrap_err().contains("process 42 is already tracing"));
+        for unknown in ["", "Name:\tx\n", "TracerPid:\n", "TracerPid:\tnone\n"] {
+            assert!(check(unknown).unwrap_err().contains("can't be determined"), "{unknown:?}");
+        }
+        let no_proc = super::require_untraced(Err(std::io::Error::from(std::io::ErrorKind::NotFound)));
+        assert!(no_proc.unwrap_err().contains("can't be determined"));
+    }
+
     #[test]
     fn hardening_clears_the_dumpable_flag_first_and_restores_it_if_core_dumps_cant_be_disabled() {
         use std::cell::RefCell;

@@ -2330,6 +2330,7 @@ fn run_rewrap(key_file_path: String, mut service_name: String, expected: Option<
     // any provider is reached: a re-wrap that can't be written wastes an
     // unwrap and a wrap, and is audited as one that failed.
     let meta = fs::symlink_metadata(&target.checked).map_err(|e| format!("{shown}: can't be examined: {e}"))?;
+    let read = ReadKeyFile { dev: meta.dev(), ino: meta.ino(), bytes: old };
     require_may_give(&shown, meta.uid(), meta.gid())?;
     let mode = rewrapped_mode(meta.mode());
     let group = (meta.gid(), format!("gid {}", meta.gid()));
@@ -2383,12 +2384,12 @@ fn run_rewrap(key_file_path: String, mut service_name: String, expected: Option<
         ));
     }
 
-    // 5. Replaced atomically: staged beside it, flushed, renamed over it,
-    // the folder flushed. Any failure before the rename leaves the original
+    // 5. Replaced atomically: staged beside it, flushed, renamed over it --
+    // if it is still the file read in step 2 -- the folder flushed. Any failure before the rename leaves the original
     // as it was.
     let staged = stage_key_file_owned(&target.checked, &shown, pending.payload(), Some(meta.uid()), Some(&group), mode)?;
     let mut published = false;
-    let result = publish_key_file_reporting(staged, &target.checked, &shown, true, &mut published);
+    let result = publish_key_file_reporting(staged, &target.checked, &shown, true, Some(&read), &mut published);
     let new = pending.payload().to_vec();
     if published {
         pending.commit();
@@ -2860,7 +2861,28 @@ fn stage_key_file_owned(
 // that follow the rename, so none of them failing leaves it intact on the
 // disk.
 fn publish_key_file(staged: StagedKeyFile, path: &Path, shown: &str, force: bool) -> Result<Option<String>, String> {
-    publish_key_file_reporting(staged, path, shown, force, &mut false)
+    publish_key_file_reporting(staged, path, shown, force, None, &mut false)
+}
+
+// The key file `rewrap` read, which the re-wrapped one may replace.
+struct ReadKeyFile<'a> {
+    dev: u64,
+    ino: u64,
+    bytes: &'a [u8],
+}
+
+impl ReadKeyFile<'_> {
+    // Whether `name` in `dir` is still that file, holding those bytes.
+    fn is_still_at(&self, dir: &File, name: &CStr) -> std::io::Result<bool> {
+        let file = open_at(dir, name, libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY, 0)?;
+        let meta = file.metadata()?;
+        if (meta.dev(), meta.ino()) != (self.dev, self.ino) {
+            return Ok(false);
+        }
+        let mut now = Vec::with_capacity(self.bytes.len() + 1);
+        file.take(self.bytes.len() as u64 + 1).read_to_end(&mut now)?;
+        Ok(now == self.bytes)
+    }
 }
 
 // `publish_key_file`, setting `published` once the new key file has taken
@@ -2871,11 +2893,19 @@ fn publish_key_file(staged: StagedKeyFile, path: &Path, shown: &str, force: bool
 // The staged name must still be the file this run wrote: one replaced in
 // between -- the folder's owner can -- is refused and left alone, and
 // nothing is published. Once named, the key file must still be that file.
+//
+// With `only_over`, the file replaced must be the one it describes, as of
+// the last thing done before the rename: `rewrap` spends a while in the
+// provider, and a `wrap --force` that lands meanwhile has put a newer DEK
+// there, which the old one must not overwrite. (rename(2) can't compare,
+// so a write between that check and the rename, two system calls apart,
+// is not seen.)
 fn publish_key_file_reporting(
     staged: StagedKeyFile,
     path: &Path,
     shown: &str,
     force: bool,
+    only_over: Option<&ReadKeyFile>,
     published: &mut bool,
 ) -> Result<Option<String>, String> {
     // `_interrupted` is held to the end: by then the temporary name is gone.
@@ -2910,6 +2940,20 @@ fn publish_key_file_reporting(
     } else {
         None
     };
+
+    if let Some(read) = only_over {
+        let unchanged = if replacing { read.is_still_at(&dir, &name) } else { Ok(false) };
+        match unchanged {
+            Ok(true) => {}
+            Ok(false) => {
+                return fail(format!(
+                    "{shown} was changed, replaced or removed by something else while it was being re-wrapped; it was left \
+                     as it is now. If it holds a new key file that still needs re-wrapping, run rewrap again"
+                ))
+            }
+            Err(e) => return fail(format!("{shown} could not be compared with the key file that was read ({e}); it was not replaced")),
+        }
+    }
 
     if replacing {
         // SAFETY: a valid descriptor and NUL-terminated names.
@@ -3994,9 +4038,8 @@ fn main() -> ExitCode {
     // Before anything is read: this process holds a plaintext DEK, so it
     // must not be dumpable or debuggable by other processes of the same
     // user. Refuse to run rather than handle a DEK unprotected. The strict
-    // flag, as the Windows tool passes: on Linux it adds no check
-    // (PR_SET_DUMPABLE 0 already bars same-user ptrace), but the three
-    // tools should ask for the same thing.
+    // flag, as the Windows tool passes: on Linux it also refuses a process
+    // that is being traced already, or can't tell (no /proc).
     let rc = hkdfguard_harden_process_with_flags(harden_flags::REQUIRE_PROTECTED_SIGNATURE);
     if rc != status::OK {
         eprintln!("error: {}; refusing to handle key material", describe_status(rc));
@@ -6080,6 +6123,46 @@ mod tests {
                 assert!(!path_is_taken(&key), "nothing published");
             }
         }
+    }
+
+    // A re-wrapped key file replaces the one that was read and nothing
+    // else: not a newer one, not the same file rewritten in place, and a
+    // name that is gone is not brought back.
+    #[test]
+    fn a_rewrapped_key_file_replaces_only_the_file_it_was_made_from() {
+        // What happens meanwhile, and what is at the path afterwards.
+        type Case = (&'static str, Option<fn(&Path)>, Option<&'static [u8]>);
+        let changes: [Case; 4] = [
+            ("nothing", None, Some(b"re-wrapped old DEK")),
+            ("replaced", Some(|key| rename_new_over(key, b"a newer DEK's file")), Some(b"a newer DEK's file")),
+            ("rewritten", Some(|key| fs::write(key, b"THE OLD KEY FILE").unwrap()), Some(b"THE OLD KEY FILE")),
+            ("removed", Some(|key| fs::remove_file(key).unwrap()), None),
+        ];
+        for (what, change, left) in changes {
+            let dir = private_tempdir();
+            let key = fs::canonicalize(dir.path()).unwrap().join("wrapped.key");
+            write_key(&key, b"the old key file", false).unwrap();
+            let meta = fs::metadata(&key).unwrap();
+            let read = ReadKeyFile { dev: meta.dev(), ino: meta.ino(), bytes: b"the old key file" };
+            let staged = stage_key_file(&key, "wrapped.key", b"re-wrapped old DEK", None, KEY_FILE_MODE).unwrap();
+            if let Some(change) = change {
+                let key = key.clone();
+                test_hooks::set_before_publish(move |_| change(&key));
+            }
+            let mut published = false;
+            let result = publish_key_file_reporting(staged, &key, "wrapped.key", true, Some(&read), &mut published);
+            assert_eq!(result.is_ok(), change.is_none(), "{what}: {result:?}");
+            assert_eq!(published, change.is_none(), "{what}: event 1016 is written only if published");
+            assert_eq!(fs::read(&key).ok().as_deref(), left, "{what}");
+            assert_only(dir.path(), if left.is_some() { &["wrapped.key"] } else { &[] });
+        }
+    }
+
+    // A new file renamed over `path`, as `wrap --force` in another process.
+    fn rename_new_over(path: &Path, payload: &[u8]) {
+        let new = path.with_extension("new");
+        fs::write(&new, payload).unwrap();
+        fs::rename(&new, path).unwrap();
     }
 
     // F17: publishing happens in the folder that was checked, through its

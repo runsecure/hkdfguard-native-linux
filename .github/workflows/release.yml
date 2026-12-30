@@ -15,9 +15,10 @@
 #     --source-ref refs/tags/v<version>
 # (--repo alone accepts an attestation from any workflow on any branch.)
 #
-# Two rules are enforced here rather than left to repository settings: a
-# tag is released only if its commit is on main (the `on-main` job), and an
-# overlay image tag that already exists is never pushed over. The publish
+# Three rules are enforced here rather than left to repository settings: a
+# tag is released only if its commit is on main, and only if it is signed
+# by a key in main's .github/release-signers (both the `on-main` job), and
+# an overlay image tag that already exists is never pushed over. The publish
 # and overlay jobs also run in the `release` environment: give it required
 # reviewers and restrict it to v* tags in the repository settings, and
 # protect v* tags so only maintainers can push them.
@@ -35,7 +36,7 @@ jobs:
   # a fork's commit pushed as a tag -- is not a release: nothing below may
   # sign or publish it.
   on-main:
-    name: the tagged commit is on main
+    name: the tagged commit is on main, and the tag is signed
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -53,6 +54,52 @@ jobs:
             exit 1
           fi
           echo "$GITHUB_REF_NAME ($GITHUB_SHA) is on main"
+
+      # Being on main isn't enough: anyone who can push a v* tag could
+      # otherwise release whatever main holds, whenever they chose. The tag
+      # must carry an SSH signature by a key in .github/release-signers.
+      # The tag is fetched again as itself: checkout stores a tag's commit
+      # as the plain ref, without its tag object, and so without its
+      # signature. The allowed signers come from main, never from the tagged
+      # commit, so a tag can't bring its own key. (This file itself still
+      # comes from the tagged commit; the tag ruleset and the release
+      # environment's reviewers remain the controls against someone who can
+      # push tags and edits this step out.) The token goes to this one fetch
+      # only, since checkout keeps no credentials.
+      #
+      # verify-tag checks the signature on whatever tag object the ref
+      # points at, so two more checks bind that object to this release: its
+      # own "tag" header must name this tag, and it must resolve to the
+      # commit being built. Without them, a new ref pointing at an old
+      # release's signed tag object would pass and publish old code as a new
+      # version.
+      - name: Require a tag signed by a release signer
+        env:
+          TAG: ${{ github.ref_name }}
+          COMMIT: ${{ github.sha }}
+          TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')"
+          git -c "http.https://github.com/.extraheader=$auth" \
+            fetch --force origin "refs/tags/$TAG:refs/tags/$TAG"
+          [ "$(git cat-file -t "refs/tags/$TAG")" = tag ] \
+            || { echo "::error::$TAG is not an annotated, signed tag"; exit 1; }
+          signers="$RUNNER_TEMP/release-signers"
+          git show refs/remotes/origin/main:.github/release-signers > "$signers" \
+            || { echo "::error::main has no .github/release-signers"; exit 1; }
+          # git picks the verifier from the signature itself, not from gpg.format:
+          # OpenPGP's and X.509's are replaced with a program that always fails,
+          # so only an SSH signature is ever accepted.
+          git -c gpg.format=ssh -c gpg.program=false -c gpg.openpgp.program=false -c gpg.x509.program=false \
+            -c gpg.ssh.allowedSignersFile="$signers" verify-tag "$TAG" \
+            || { echo "::error::$TAG is not signed by a key in main's .github/release-signers"; exit 1; }
+          named="$(git cat-file tag "refs/tags/$TAG" | sed -n '/^$/q; s/^tag //p')"
+          [ "$named" = "$TAG" ] \
+            || { echo "::error::$TAG points at the signed tag object for '$named', not for $TAG"; exit 1; }
+          [ "$(git rev-parse --verify "refs/tags/$TAG^{commit}")" = "$COMMIT" ] \
+            || { echo "::error::$TAG does not resolve to the commit being built ($COMMIT)"; exit 1; }
+          echo "$TAG is signed by a release signer and names $COMMIT."
 
   build:
     needs: on-main

@@ -53,6 +53,25 @@ so it is much slower.
 Say in the pull request what you ran and on which architecture. The pull
 request template has a checklist for it.
 
+## Releasing
+
+Pushing a `v*` tag runs `.github/workflows/release.yml`. The tagged commit
+must be on `main`, and the tag must be annotated and signed with an SSH key
+listed in `.github/release-signers` on `main`:
+
+```sh
+git config gpg.format ssh
+git config user.signingkey ~/.ssh/<release key>.pub
+git tag -s v0.9.5 -m v0.9.5 && git push origin v0.9.5
+```
+
+The workflow refuses a tag that is unsigned, lightweight, signed by another
+key, or made for another name or commit. It runs from the tagged commit's own
+copy of the file, so this stops mistakes, not someone who edits the checks
+out: a ruleset restricting who may push `v*` tags, and required reviewers on
+the `release` environment, do that. Add or remove a signer only in a reviewed
+commit to `main`.
+
 ## Adding a distribution
 
 1. Add a row to the matrix in `docker/run-distro-tests.sh`: a name, the

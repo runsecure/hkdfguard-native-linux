@@ -10,7 +10,7 @@
 //! Every frame buffer wipes itself when dropped: a request may carry a
 //! secret's plaintext, and a plain-mode export response carries the DEK.
 
-use crate::values::Purpose;
+use crate::values::{Purpose, MAX_KEY_VERSION};
 use hkdfguard::admin::ValueAlgorithm;
 use std::io::{self, Read, Write};
 use zeroize::Zeroizing;
@@ -222,7 +222,10 @@ impl Request {
                 let purpose = Purpose::from_code(r.u8()?).ok_or("an unknown purpose")?;
                 let key_version = match r.u8()? {
                     0 => None,
-                    1 => Some(r.u32()?),
+                    1 => match r.u32()? {
+                        v if v <= MAX_KEY_VERSION => Some(v),
+                        _ => return Err("a key version no reader accepts"),
+                    },
                     _ => return Err("a malformed key version"),
                 };
                 let name = r.string()?;
@@ -449,6 +452,18 @@ mod tests {
         enc.truncate(enc.len() - 1);
         assert!(Request::decode(&enc).is_err(), "short field");
         assert!(Request::decode(&[ENCRYPT, 3, 1, 0]).is_err(), "unknown algorithm");
+        let versioned = |v: u32| {
+            Request::Encrypt {
+                algorithm: ValueAlgorithm::AesGcm256,
+                purpose: Purpose::Configuration,
+                key_version: Some(v),
+                name: "n".into(),
+                plaintext: Zeroizing::new(vec![0; 4]),
+            }
+            .encode()
+        };
+        assert!(Request::decode(&versioned(MAX_KEY_VERSION)).is_ok());
+        assert!(Request::decode(&versioned(MAX_KEY_VERSION + 1)).is_err(), "a key version over 32 signed bits");
         // A length that runs past the end is refused, not trusted.
         assert!(Request::decode(&[ENCRYPT, 1, 1, 0, 0xff, 0xff, 0xff, 0xff]).is_err());
     }
