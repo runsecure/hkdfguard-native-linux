@@ -26,6 +26,7 @@ mod security_model; // production/developer: who may create and retire KEKs, and
 #[cfg(test)]
 mod test_tmp; // where tests make temp dirs: a private root, not the sticky /tmp nothing this crate reads may live under
 mod stack_scrub; // zeroes the dead stack frames a key derivation leaves key material in
+mod version_note; // the library's version as an ELF note, which the language bindings read before loading it
 mod wall_clock; // the wall clock a payload's dek_created_at comes from (ADR-0005 decision 11)
 mod dek_age; // the [payloads] age limits on a DEK, from its dek_created_at (spec §17.3-17.4)
 #[cfg(feature = "pipeline")]

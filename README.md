@@ -1662,6 +1662,12 @@ COPY --from=ghcr.io/runsecure/hkdfguard-overlay:0.9.5 / /
 - **dpkg doesn't know about these files.** `apt` won't upgrade them, and
   installing the `libhkdfguard1` package later in the same image conflicts
   with them; update by changing the overlay tag.
+- **The language bindings read the version from the library itself.** Each
+  refuses a library older than it supports. From 0.9.5 on the library states
+  its version in an ELF note
+  ([`src/version_note.rs`](src/version_note.rs)), so a binding that reads the
+  note loads this copy like a package's. Earlier libraries have no note, and
+  a binding refuses one that no package installed.
 - **To use SoftHSM2 with the `hkdfguard-overlay-dev` image**, install `softhsm2`, initialize
   a token labelled `hkdfguard`
   (`softhsm2-util --init-token --free --label hkdfguard ...`), and write

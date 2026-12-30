@@ -8,8 +8,12 @@ hkdfguard (0.9.5-1) trixie; urgency=medium
     packages.
   * The library gains a `pipeline` Cargo feature for that package
     (admin::ProtectedDek, Rust only). It is off in every distribution
-    package and in the hkdfguard CLI, and never in the C ABI: the shared
-    library, the header and the exported symbols are unchanged from 0.9.4.
+    package and in the hkdfguard CLI, and never in the C ABI: the header
+    and the exported symbols are unchanged from 0.9.4.
+  * The shared library states its version in an ELF note, .note.hkdfguard,
+    which the language bindings read before loading it. They can so load
+    the copy from the container overlay image or the standalone tarball,
+    which no package manager has a record of.
   * Envelope sealing takes its protected stacks' lock rule from its
     caller; `seal-dek` still follows [session] require_locked_memory, as
     in 0.9.4.

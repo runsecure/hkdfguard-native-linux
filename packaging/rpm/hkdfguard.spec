@@ -281,7 +281,10 @@ done
   generates a DEK in protected memory, encrypts values under it and seals it
   to hosts. A new Cargo workspace member, not part of this package.
 - The library's new `pipeline` Cargo feature is off in this package; the
-  shared library, header and exported symbols are unchanged from 0.9.4.
+  header and exported symbols are unchanged from 0.9.4.
+- The shared library states its version in an ELF note, .note.hkdfguard,
+  which the language bindings read before loading it. They can so load a
+  copy that no package manager has a record of.
 
 * Wed Dec 16 2026 runsecure <torin@torinblair.com> - 0.9.4-1
 - Envelope delivery (ADR-0004): a DEK can be delivered to `hkdfguard wrap`

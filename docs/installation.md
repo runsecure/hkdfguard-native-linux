@@ -244,6 +244,12 @@ sudo install -d -m 0755 -o root -g root /etc/hkdfguard
 sudo ldconfig
 ```
 
+The language bindings (.NET, Go, Java, Node, Python, Ruby) don't look in
+`/usr/local`. They load the library only from where the packages put it, so
+for them install it there instead, as root:
+`/usr/lib/x86_64-linux-gnu/` or `/usr/lib/aarch64-linux-gnu/` on Debian and
+Ubuntu, `/usr/lib64/` on RPM distributions.
+
 If you distribute software that includes these binaries, ship `LICENSE` and
 `THIRD-PARTY-LICENSES.txt` with it: the binaries statically link Rust crates
 whose licenses require their notices to accompany them.
@@ -300,6 +306,10 @@ Things to know:
 - **dpkg doesn't know about the copied files**, so installing the
   `libhkdfguard1` package later in the same image conflicts with them.
   Update by changing the image tag.
+- **For the language bindings, use 0.9.5 or later**, with a binding release
+  that reads the version from the library. An earlier library or binding
+  relies on the package manager's record, which this copy doesn't have, and
+  the binding refuses to load it.
 - **License notices aren't in the image.** If you distribute an image that
   contains it, add `LICENSE` and `THIRD-PARTY-LICENSES.txt` from the
   release's `linux-<arch>` tarball.
