@@ -18,7 +18,7 @@ set -euo pipefail
 
 section() { printf '\n\033[1;36m== %s ==\033[0m\n' "$1"; }
 
-[ $# -eq 1 ] || { echo "usage: $0 plain|dev" >&2; exit 2; }
+[[ $# -eq 1 ]] || { echo "usage: $0 plain|dev" >&2; exit 2; }
 mode=$1
 # Root's own private directory, not /tmp: the library refuses a key file
 # anywhere under a sticky, world-writable directory, and `hkdfguard wrap`
@@ -30,15 +30,15 @@ libdir=/usr/lib/$multiarch
 
 section "overlay layout"
 for f in "$libdir/libhkdfguard.so.1" /usr/bin/hkdfguard; do
-    [ -e "$f" ] || { echo "missing: $f" >&2; exit 1; }
+    [[ -e "$f" ]] || { echo "missing: $f" >&2; exit 1; }
 done
 case "$mode" in
     # Not even /etc/hkdfguard: the policy is the consumer image's to
     # write, and until it does the library refuses every call.
-    plain) [ ! -e /etc/hkdfguard ] || { echo "the overlay target must not create /etc/hkdfguard" >&2; exit 1; } ;;
-    dev)   [ "$(stat -c '%U:%G %a' /etc/hkdfguard)" = "root:root 755" ] \
+    plain) [[ ! -e /etc/hkdfguard ]] || { echo "the overlay target must not create /etc/hkdfguard" >&2; exit 1; } ;;
+    dev)   [[ "$(stat -c '%U:%G %a' /etc/hkdfguard)" = "root:root 755" ]] \
                || { echo "/etc/hkdfguard must be root:root 0755" >&2; exit 1; }
-           [ "$(stat -c '%U:%G %a' /etc/hkdfguard/policy.toml)" = "root:root 644" ] \
+           [[ "$(stat -c '%U:%G %a' /etc/hkdfguard/policy.toml)" = "root:root 644" ]] \
                || { echo "overlay-dev must ship /etc/hkdfguard/policy.toml as root:root 0644" >&2; exit 1; } ;;
     *) echo "usage: $0 plain|dev" >&2; exit 2 ;;
 esac
@@ -63,7 +63,7 @@ C
 cc -o "$work/dlopen_check" "$work/dlopen_check.c" -ldl
 "$work/dlopen_check"
 
-if [ -e /binding-check ]; then
+if [[ -e /binding-check ]]; then
     section "a language binding loads the library"
     # No package installed it, so the binding can only go by the version the
     # library states itself (src/version_note.rs).
@@ -102,11 +102,11 @@ cli_round_trip() { # cli_round_trip <service> <expected provider byte>
     rm -f "$work/wrapped.key" "$work/dek.bin"
     local provider
     provider=$(od -An -tu1 -j1 -N1 "$keys/wrapped.key" | tr -d ' ')
-    [ "$provider" = "$2" ] || { echo "wrapped by provider $provider, expected $2" >&2; exit 1; }
+    [[ "$provider" = "$2" ]] || { echo "wrapped by provider $provider, expected $2" >&2; exit 1; }
     echo "wrapped and unwrapped by provider $provider"
 }
 
-if [ "$mode" = plain ]; then
+if [[ "$mode" = plain ]]; then
     section "no policy file: every call is refused, saying one is required"
     if out=$(hkdfguard provision -sn com.company.cli 2>&1); then
         echo "provision succeeded with no policy file: $out" >&2

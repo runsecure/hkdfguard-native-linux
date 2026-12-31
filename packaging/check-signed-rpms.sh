@@ -16,15 +16,15 @@ set -euo pipefail
 
 die() { echo "error: $*" >&2; exit 1; }
 
-[ $# -eq 2 ] || { echo "usage: $0 <unsigned-dir> <signed-dir>" >&2; exit 2; }
+[[ $# -eq 2 ]] || { echo "usage: $0 <unsigned-dir> <signed-dir>" >&2; exit 2; }
 unsigned=$(realpath "$1")
 signed=$(realpath "$2")
 cd "$(dirname "$0")/.."
 public_key=$(pwd)/packaging/repo/hkdfguard-signing-key.asc
-[ -f "$public_key" ] || die "$public_key is missing: commit the signing key's public half there"
+[[ -f "$public_key" ]] || die "$public_key is missing: commit the signing key's public half there"
 
 list() { (cd "$1" && find . -type f | LC_ALL=C sort); }
-[ "$(list "$unsigned")" = "$(list "$signed")" ] \
+[[ "$(list "$unsigned")" = "$(list "$signed")" ]] \
     || die "$signed does not hold exactly the files of $unsigned"
 
 rpmdb=$(mktemp -d)
@@ -38,7 +38,7 @@ while IFS= read -r rel; do
         before=$(rpm -qp --nosignature --qf '%{SHA256HEADER}' "$unsigned/$rel")
         after=$(rpm -qp --nosignature --qf '%{SHA256HEADER}' "$signed/$rel")
         [[ "$before" =~ ^[0-9a-f]{64}$ ]] || die "$rel has no SHA-256 header digest"
-        [ "$before" = "$after" ] || die "$rel: signing changed more than the signature"
+        [[ "$before" = "$after" ]] || die "$rel: signing changed more than the signature"
         checked=$(rpmkeys --dbpath "$rpmdb" --checksig "$signed/$rel" || true)
         case "$checked" in
         *"digests signatures OK") ;;
@@ -51,5 +51,5 @@ while IFS= read -r rel; do
         ;;
     esac
 done < <(list "$unsigned")
-[ "$rpms" -gt 0 ] || die "no RPMs in $unsigned"
+[[ "$rpms" -gt 0 ]] || die "no RPMs in $unsigned"
 echo "$rpms RPMs signed, and otherwise unchanged"

@@ -23,7 +23,7 @@ mkdir -p "$LOG_DIR"
 echo "== 1/2: full matrix (docker/run-tests.sh); log: $LOG_DIR/full-matrix.log"
 docker/run-tests.sh >"$LOG_DIR/full-matrix.log" 2>&1
 full=$?
-[ "$full" -eq 0 ] && echo "   PASS" || echo "   FAIL (see $LOG_DIR/full-matrix.log)"
+[[ "$full" -eq 0 ]] && echo "   PASS" || echo "   FAIL (see $LOG_DIR/full-matrix.log)"
 
 echo
 echo "== 2/2: distributions (docker/run-distro-tests.sh)"
@@ -31,10 +31,10 @@ docker/run-distro-tests.sh
 distros=$?
 
 echo
-if [ "$full" -eq 0 ] && [ "$distros" -eq 0 ]; then
+if [[ "$full" -eq 0 ]] && [[ "$distros" -eq 0 ]]; then
     echo "Every containerized suite passed."
     exit 0
 fi
-[ "$full" -eq 0 ] || echo "FAILED: full matrix (docker/run-tests.sh)" >&2
-[ "$distros" -eq 0 ] || echo "FAILED: one or more distributions (summary above)" >&2
+[[ "$full" -eq 0 ]] || echo "FAILED: full matrix (docker/run-tests.sh)" >&2
+[[ "$distros" -eq 0 ]] || echo "FAILED: one or more distributions (summary above)" >&2
 exit 1

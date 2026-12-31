@@ -13,7 +13,7 @@ set -euo pipefail
 
 section() { printf '\n\033[1;36m== %s ==\033[0m\n' "$1"; }
 
-[ "$(id -u)" -eq 0 ] || { echo "build-rpm.sh starts as root and drops to builder itself" >&2; exit 1; }
+[[ "$(id -u)" -eq 0 ]] || { echo "build-rpm.sh starts as root and drops to builder itself" >&2; exit 1; }
 as_builder() { setpriv --reuid=builder --regid=builder --init-groups env HOME=/home/builder USER=builder LOGNAME=builder "$@"; }
 
 section "version consistency"

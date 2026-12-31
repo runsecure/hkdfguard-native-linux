@@ -22,7 +22,7 @@ set -euo pipefail
 section() { printf '\n\033[1;36m== %s ==\033[0m\n' "$1"; }
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
-[ "$(id -u)" -eq 0 ] || fail "entrypoint-distro-test.sh starts as root and drops to ci itself"
+[[ "$(id -u)" -eq 0 ]] || fail "entrypoint-distro-test.sh starts as root and drops to ci itself"
 # Runs a command as `ci`, keeping this script's environment (setpriv
 # drops every capability along with root).
 as_ci() { setpriv --reuid=ci --regid=ci --init-groups env HOME=/home/ci USER=ci LOGNAME=ci "$@"; }
@@ -51,7 +51,7 @@ PREBUILT=${HKDFGUARD_PREBUILT:-0}
 # package root and with CARGO_MANIFEST_DIR set, as cargo test would.
 run_test_list() {
     local list=target/test-lists/$1 exe; shift
-    [ -s "$list" ] || fail "$list is missing or empty"
+    [[ -s "$list" ]] || fail "$list is missing or empty"
     while read -r exe; do
         echo "     Running $exe"
         as_ci env CARGO_MANIFEST_DIR=/work "$exe" "$@" || fail "$exe $*"
@@ -63,23 +63,23 @@ DISTRO="$PRETTY_NAME"
 section "platform: $DISTRO"
 echo "arch:     $(uname -m)"
 echo "libc:     $(ldd --version 2>&1 | head -n1)"
-if [ "$PREBUILT" = 1 ]; then
+if [[ "$PREBUILT" = 1 ]]; then
     echo "rustc:    none in this image; tests prebuilt in its builder stage"
 else
     echo "rustc:    $(as_ci rustc --version)"
 fi
 echo "softhsm:  $(softhsm2-util --version)"
-[ -z "$BASE_RUSTFLAGS" ] || echo "rustflags: $BASE_RUSTFLAGS"
+[[ -z "$BASE_RUSTFLAGS" ]] || echo "rustflags: $BASE_RUSTFLAGS"
 
 # An image may name the module (UBI Micro has no find). Otherwise search;
 # not every distribution has /usr/lib64, which makes find fail (pipefail).
-if [ -z "${SOFTHSM_MODULE:-}" ]; then
+if [[ -z "${SOFTHSM_MODULE:-}" ]]; then
     SOFTHSM_MODULE=$( (find /usr/lib /usr/lib64 -name libsofthsm2.so 2>/dev/null || true) | head -n1)
 fi
-[ -f "$SOFTHSM_MODULE" ] || fail "libsofthsm2.so not found"
+[[ -f "$SOFTHSM_MODULE" ]] || fail "libsofthsm2.so not found"
 echo "module:   $SOFTHSM_MODULE"
 
-if [ "$PREBUILT" = 1 ]; then
+if [[ "$PREBUILT" = 1 ]]; then
     section "tests (default features: external-secret, ephemeral; prebuilt)"
     run_test_list default
 else
@@ -114,7 +114,7 @@ chmod 0644 "$HARNESS/policy.toml"
 chown -R ci:ci "$HARNESS"
 export HKDFGUARD_POLICY_FILE="$HARNESS/policy.toml"
 
-if [ "$PREBUILT" = 1 ]; then
+if [[ "$PREBUILT" = 1 ]]; then
     section "tests --features pkcs11 (test build: unit, CLI and integration tests, ephemeral policy tests; prebuilt)"
     run_test_list test-paths
 
@@ -137,7 +137,7 @@ rm -rf "$HARNESS"
 # Everything below uses release builds -- the shape that ships -- which
 # take their configuration only from the root-owned
 # /etc/hkdfguard/policy.toml, installed the way a deployment would.
-if [ "$PREBUILT" = 1 ]; then
+if [[ "$PREBUILT" = 1 ]]; then
     section "release library and CLI link only what the base image ships"
     # The final image adds openssl-libs and libstdc++ for SoftHSM2 alone:
     # HKDFGuard itself must run on stock UBI Micro, i.e. need nothing

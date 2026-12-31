@@ -17,12 +17,12 @@ set -euo pipefail
 
 die() { echo "error: $*" >&2; exit 1; }
 
-[ $# -eq 1 ] || { echo "usage: $0 <dir>" >&2; exit 2; }
-[ -n "${PACKAGE_SIGNING_KEY:-}" ] || die "PACKAGE_SIGNING_KEY is not set"
+[[ $# -eq 1 ]] || { echo "usage: $0 <dir>" >&2; exit 2; }
+[[ -n "${PACKAGE_SIGNING_KEY:-}" ]] || die "PACKAGE_SIGNING_KEY is not set"
 dir=$(realpath "$1")
 cd "$(dirname "$0")/.."
 public_key=$(pwd)/packaging/repo/hkdfguard-signing-key.asc
-[ -f "$public_key" ] || die "$public_key is missing: commit the signing key's public half there"
+[[ -f "$public_key" ]] || die "$public_key is missing: commit the signing key's public half there"
 
 work=$(mktemp -d)
 export GNUPGHOME="$work/gnupg"
@@ -34,13 +34,13 @@ trap cleanup EXIT
 install -d -m 0700 "$GNUPGHOME"
 gpg --batch --quiet --import <<<"$PACKAGE_SIGNING_KEY"
 key=$(gpg --batch --list-secret-keys --with-colons | awk -F: '$1 == "fpr" { print $10; exit }')
-[ -n "$key" ] || die "PACKAGE_SIGNING_KEY holds no secret key"
+[[ -n "$key" ]] || die "PACKAGE_SIGNING_KEY holds no secret key"
 gpg --batch --show-keys --with-colons "$public_key" \
     | awk -F: '$1 == "fpr" { print $10 }' | grep -qx "$key" \
     || die "PACKAGE_SIGNING_KEY ($key) is not the key in $public_key"
 
 mapfile -d '' rpms < <(find "$dir" -type f -name '*.rpm' -print0 | sort -z)
-[ "${#rpms[@]}" -gt 0 ] || die "no .rpm files under $dir"
+[[ "${#rpms[@]}" -gt 0 ]] || die "no .rpm files under $dir"
 # Ubuntu's rpm looks for /usr/bin/gpg2, which Ubuntu doesn't ship: name the gpg
 # that is here.
 rpmsign --define "__gpg $(command -v gpg)" --define "_gpg_name $key" --define "_gpg_digest_algo sha256" --addsign "${rpms[@]}"

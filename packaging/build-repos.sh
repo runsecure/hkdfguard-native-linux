@@ -30,18 +30,18 @@ set -euo pipefail
 
 die() { echo "error: $*" >&2; exit 1; }
 
-[ $# -eq 2 ] || { echo "usage: $0 <assets-dir> <site-dir>" >&2; exit 2; }
+[[ $# -eq 2 ]] || { echo "usage: $0 <assets-dir> <site-dir>" >&2; exit 2; }
 : "${REPO_URL:?set REPO_URL to the address the repositories are served from}"
 : "${SIGNING_KEY:?set SIGNING_KEY to the fingerprint of the signing key}"
 REPO_URL=${REPO_URL%/}
 assets=$(realpath "$1")
 mkdir -p "$2"
 site=$(realpath "$2")
-[ -z "$(ls -A "$site")" ] || die "$site is not empty"
+[[ -z "$(ls -A "$site")" ]] || die "$site is not empty"
 cd "$(dirname "$0")/.."
 
 public_key=$(pwd)/packaging/repo/hkdfguard-signing-key.asc
-[ -f "$public_key" ] || die "$public_key is missing: commit the signing key's public half there"
+[[ -f "$public_key" ]] || die "$public_key is missing: commit the signing key's public half there"
 # The key that signs must be the one users are told to trust.
 gpg --batch --show-keys --with-colons "$public_key" \
     | awk -F: '$1 == "fpr" { print $10 }' | grep -qx "$SIGNING_KEY" \
@@ -72,7 +72,7 @@ sign() {   # sign <gpg signing mode...> <output> <input>
 publish() {
     local to="$2/$(basename "$1")"
     mkdir -p "$2"
-    if [ -e "$to" ]; then
+    if [[ -e "$to" ]]; then
         cmp -s "$1" "$to" || die "two different files are both named $(basename "$1")"
     else
         install -m 0644 "$1" "$to"
@@ -84,14 +84,14 @@ mkdir -p "$rpm_keys"
 declare -A apt_arches=() rpm_dirs=()
 found=0
 for tarball in "$assets"/hkdfguard-*.tar.gz; do
-    [ -f "$tarball" ] || continue
+    [[ -f "$tarball" ]] || continue
     # hkdfguard-<version>-<distro>-<arch>: the version may hold a `-`, the
     # other two never do.
     name=$(basename "$tarball" .tar.gz)
     arch=${name##*-}
     rest=${name%-*}
     distro=${rest##*-}
-    [ "$distro" != linux ] || continue   # the standalone binaries
+    [[ "$distro" != linux ]] || continue   # the standalone binaries
     unpacked="$stage/unpacked/$name"
     mkdir -p "$unpacked"
     tar -xzf "$tarball" -C "$unpacked" --strip-components=1
@@ -99,15 +99,15 @@ for tarball in "$assets"/hkdfguard-*.tar.gz; do
     if target=$(apt_target "$distro"); then
         read -r dir suite <<<"$target"
         debs=("$unpacked"/*.deb)
-        [ -f "${debs[0]}" ] || die "no .deb files in $tarball"
+        [[ -f "${debs[0]}" ]] || die "no .deb files in $tarball"
         for deb in "${debs[@]}"; do
             publish "$deb" "$site/apt/$dir/pool/main/h/hkdfguard"
         done
         apt_arches["$dir $suite"]+=" $arch"
     elif rpm_target "$distro"; then
         rpms=("$unpacked"/*.rpm)
-        [ -f "${rpms[0]}" ] || die "no .rpm files in $tarball"
-        [ -n "$(ls -A "$rpm_keys")" ] || rpmkeys --dbpath "$rpm_keys" --import "$public_key"
+        [[ -f "${rpms[0]}" ]] || die "no .rpm files in $tarball"
+        [[ -n "$(ls -A "$rpm_keys")" ]] || rpmkeys --dbpath "$rpm_keys" --import "$public_key"
         for rpm in "${rpms[@]}"; do
             checked=$(rpmkeys --dbpath "$rpm_keys" --checksig "$rpm" || true)
             case "$checked" in
@@ -122,7 +122,7 @@ for tarball in "$assets"/hkdfguard-*.tar.gz; do
     fi
     found=$((found + 1))
 done
-[ "$found" -gt 0 ] || die "no package tarballs in $assets"
+[[ "$found" -gt 0 ]] || die "no package tarballs in $assets"
 
 install -m 0644 "$public_key" "$site/hkdfguard-signing-key.asc"
 
@@ -136,7 +136,7 @@ for key in "${!apt_arches[@]}"; do
             index="dists/$suite/main/binary-$arch"
             mkdir -p "$index"
             apt-ftparchive --arch "$arch" packages pool > "$index/Packages"
-            [ -s "$index/Packages" ] || die "no $arch packages for apt/$dir"
+            [[ -s "$index/Packages" ]] || die "no $arch packages for apt/$dir"
             gzip -9n --keep "$index/Packages"
         done
         # Written outside dists/ first, so the Release file doesn't list itself.
@@ -213,7 +213,7 @@ sudo apt update && sudo apt install hkdfguard</pre>
 EOF
     done
     for distro in $(printf '%s\n' "${!rpm_dirs[@]}" | cut -d/ -f1 | sort -u); do
-        if [ "$distro" = sles16 ]; then
+        if [[ "$distro" = sles16 ]]; then
             install="sudo zypper addrepo --refresh $REPO_URL/rpm/$distro/hkdfguard.repo
 sudo zypper install hkdfguard"
         else
@@ -228,9 +228,9 @@ sudo dnf install hkdfguard"
 # Cloudflare Pages refuses a deployment over either limit; say so here,
 # with the file's name, not in the middle of an upload.
 big=$(find "$site" -type f -size +25M)
-[ -z "$big" ] || die "over Cloudflare Pages' 25 MiB file limit: $big"
+[[ -z "$big" ]] || die "over Cloudflare Pages' 25 MiB file limit: $big"
 count=$(find "$site" -type f | wc -l)
-[ "$count" -le 20000 ] || die "$count files: over Cloudflare Pages' 20,000 file limit"
+[[ "$count" -le 20000 ]] || die "$count files: over Cloudflare Pages' 20,000 file limit"
 
 echo "$count files in $site:"
 (cd "$site" && find . -type f | sort)

@@ -97,10 +97,10 @@ put_planted() {
 #   write the real one, before the agent starts.
 start_job() {
     local name=$1 agent_uid=$2 app_uid=$3 perms=$4 layout=$5 fsgroup="" mode=$7 plant=$8
-    [ "$6" != - ] && fsgroup="fsGroup: $6"
+    [[ "$6" != - ]] && fsgroup="fsGroup: $6"
     local dest=/shared/$SERVICE sub_path="" prep="" planter="" planted_volume="" medium="{ medium: Memory }"
-    [ "$layout" = whole-disk ] && medium="{}"
-    if [ "$layout" = subdir ]; then
+    [[ "$layout" = whole-disk ]] && medium="{}"
+    if [[ "$layout" = subdir ]]; then
         dest=/shared/hkdfguard/$SERVICE
         sub_path="subPath: hkdfguard"
         prep="
@@ -112,7 +112,7 @@ start_job() {
           volumeMounts:
             - { name: shared, mountPath: /shared }"
     fi
-    if [ "$plant" = yes ]; then
+    if [[ "$plant" = yes ]]; then
         # Runs as the app's own user, so the planted file passes every
         # ownership and mode check; only its fingerprint can give it away.
         # The agent's startupProbe passes on it, as it would in a real pod.
@@ -314,7 +314,7 @@ vault-planted-pinned|10001|10001|0400|subdir|-|once|match|yes|refused|not the on
 failures=0
 summary=""
 while IFS='|' read -r name agent app perms layout fsgroup run pin plant expected reason; do
-    [ -n "$name" ] || continue
+    [[ -n "$name" ]] || continue
     echo
     echo "================ $name (agent uid $agent, app uid $app, perms $perms, $layout, fsGroup $fsgroup, pin $pin, plant $plant)"
     key=$WORK/$name.key next=$WORK/$name.next.key
@@ -324,7 +324,7 @@ while IFS='|' read -r name agent app perms layout fsgroup run pin plant expected
         other) put_policy "$name" pin "$next" ;;
         *) put_policy "$name" "$pin" ;;
     esac
-    if [ "$plant" = yes ]; then
+    if [[ "$plant" = yes ]]; then
         planted=$WORK/$name.planted.key
         new_key "$planted" || exit 1
         put_planted "$name" "$planted"
@@ -335,7 +335,7 @@ while IFS='|' read -r name agent app perms layout fsgroup run pin plant expected
     fi
     start_job "$name" "$agent" "$app" "$perms" "$layout" "$fsgroup" "$run" "$plant"
 
-    if [ "$run" = rotate ]; then
+    if [[ "$run" = rotate ]]; then
         for _ in $(seq 1 180); do
             kubectl -n "$NS" logs "job/$name" -c test 2>/dev/null | grep -q READY_FOR_ROTATION && break
             sleep 1
@@ -348,11 +348,11 @@ while IFS='|' read -r name agent app perms layout fsgroup run pin plant expected
     printf '%s\n' "$out" | sed 's/^/   /'
     result=$(printf '%s\n' "$out" | sed -n 's/^RESULT: //p' | tail -n 1)
     v=$(verdict "$out" "$result" "$expected" "$reason")
-    [ "$v" = "as expected" ] || failures=$((failures + 1))
+    [[ "$v" = "as expected" ]] || failures=$((failures + 1))
     summary+=$(printf '\n  %-31s %-45s %s' "$name" "${result:-no result}" "$v")
 done <<<"$SCENARIOS"
 
 echo
 echo "Summary:$summary"
-[ "$failures" -eq 0 ] && echo "Every scenario behaved as expected." || echo "$failures scenario(s) did not behave as expected."
+[[ "$failures" -eq 0 ]] && echo "Every scenario behaved as expected." || echo "$failures scenario(s) did not behave as expected."
 exit "$failures"

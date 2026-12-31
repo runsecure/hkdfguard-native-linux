@@ -31,7 +31,7 @@
 # Usage: packaging/release-assets.sh <artifacts-dir> <out-dir>
 set -euo pipefail
 
-[ $# -eq 2 ] || { echo "usage: $0 <artifacts-dir> <out-dir>" >&2; exit 2; }
+[[ $# -eq 2 ]] || { echo "usage: $0 <artifacts-dir> <out-dir>" >&2; exit 2; }
 artifacts=$(realpath "$1")
 mkdir -p "$2"
 out=$(realpath "$2")
@@ -57,7 +57,7 @@ tarball() {
 
 found=0
 for dir in "$artifacts"/packages-*/; do
-    [ -d "$dir" ] || continue
+    [[ -d "$dir" ]] || continue
     target=$(basename "$dir"); target=${target#packages-}
     pkg="$stage/pkg-$target"
     mkdir -p "$pkg"
@@ -71,7 +71,7 @@ python3 packaging/third-party-licenses.py > "$stage/THIRD-PARTY-LICENSES.txt"
 mkdir "$stage/pipeline-licenses"
 python3 packaging/third-party-licenses.py --pipeline > "$stage/pipeline-licenses/THIRD-PARTY-LICENSES.txt"
 for dir in "$artifacts"/binaries-*/; do
-    [ -d "$dir" ] || continue
+    [[ -d "$dir" ]] || continue
     arch=$(basename "$dir"); arch=${arch#binaries-}
     bin="$stage/bin-$arch"
     mkdir -p "$bin/lib" "$bin/bin" "$bin/include"
@@ -95,7 +95,7 @@ for dir in "$artifacts"/binaries-*/; do
     found=$((found + 1))
 done
 
-[ "$found" -gt 0 ] || { echo "no packages-* or binaries-* directories in $artifacts" >&2; exit 1; }
+[[ "$found" -gt 0 ]] || { echo "no packages-* or binaries-* directories in $artifacts" >&2; exit 1; }
 
 (cd "$out" && sha256sum -- *.tar.gz > SHA256SUMS)
 cat "$out/SHA256SUMS" >> "$subjects"

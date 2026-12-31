@@ -9,7 +9,7 @@
 # where <distro> is a target of packaging/build-packages.sh.
 set -euo pipefail
 
-[ $# -ge 2 ] || { echo "usage: $0 <repo-url> <distro> [expected-version]" >&2; exit 2; }
+[[ $# -ge 2 ]] || { echo "usage: $0 <repo-url> <distro> [expected-version]" >&2; exit 2; }
 url=${1%/}
 distro=$2
 expected=${3:-}

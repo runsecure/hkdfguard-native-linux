@@ -40,13 +40,13 @@ write_policy() {
     {
         printf 'security_model = "developer"\n[selection]\nmode = "require"\nprovider = "external-secret"\n'
         printf '[external_secret]\n'
-        [ "$dir" != - ] && printf 'dir = "%s"\n' "$dir"
-        if [ "$pin" = off ]; then
+        [[ "$dir" != - ]] && printf 'dir = "%s"\n' "$dir"
+        if [[ "$pin" = off ]]; then
             printf 'require_pinned_keys = false\n'
         else
             printf 'require_pinned_keys = true\n'
         fi
-        if [ "$pin" = pin ]; then
+        if [[ "$pin" = pin ]]; then
             local fps="" key
             for key in "$@"; do
                 fps+="${fps:+, }\"$(fingerprint "$key")\""
@@ -66,7 +66,7 @@ write_policy() {
 # and is refused; `policy_volume <name> configmap` mounts one that way.
 POLICY_MOUNT='{ name: policy, mountPath: /etc/hkdfguard, readOnly: true }'
 policy_volume() {
-    if [ "${2:-}" = configmap ]; then
+    if [[ "${2:-}" = configmap ]]; then
         printf '{ name: policy, configMap: { name: %s } }' "$1"
     else
         printf '{ name: policy, projected: { sources: [{ configMap: { name: %s } }] } }' "$1"
@@ -79,9 +79,9 @@ policy_volume() {
 # reason the scenario is about.
 verdict() {
     local out=$1 result=$2 expected=$3 reason=$4
-    if [ -z "$result" ] || [ "${result#"$expected"}" = "$result" ]; then
+    if [[ -z "$result" ]] || [[ "${result#"$expected"}" = "$result" ]]; then
         echo "UNEXPECTED (expected: $expected)"
-    elif [ "$reason" != - ] && ! printf '%s\n' "$out" | grep -qF -- "$reason"; then
+    elif [[ "$reason" != - ]] && ! printf '%s\n' "$out" | grep -qF -- "$reason"; then
         echo "UNEXPECTED (expected the reason: $reason)"
     else
         echo "as expected"

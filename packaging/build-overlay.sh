@@ -26,7 +26,7 @@ case "${ARCH:-$(uname -m)}" in
     *) echo "unsupported ARCH ${ARCH:-$(uname -m)}" >&2; exit 1 ;;
 esac
 platform=linux/$arch
-[ -d "dist/packages/ubuntu24.04-$arch" ] \
+[[ -d "dist/packages/ubuntu24.04-$arch" ]] \
     || { echo "dist/packages/ubuntu24.04-$arch missing: run DISTROS=ubuntu24.04 ARCHES=$arch packaging/build-packages.sh" >&2; exit 1; }
 
 # Pinned like packaging/build-packages.sh's ubuntu24.04 target.
@@ -40,12 +40,12 @@ binding=$(mktemp -d)
 cleanup() {
     rm -rf "$no_bundle" "$binding"
     for tag in "${TEMP_TAGS[@]}"; do docker rmi -f "$tag" >/dev/null 2>&1 || true; done
-    if [ "${KEEP:-1}" = 0 ]; then docker rmi -f hkdfguard-overlay:local hkdfguard-overlay-dev:local >/dev/null 2>&1 || true; fi
+    if [[ "${KEEP:-1}" = 0 ]]; then docker rmi -f hkdfguard-overlay:local hkdfguard-overlay-dev:local >/dev/null 2>&1 || true; fi
 }
 trap cleanup EXIT
 
 binding_mount=()
-if [ -n "${GO_BINDING:-}" ]; then
+if [[ -n "${GO_BINDING:-}" ]]; then
     echo "=== Building the Go binding's load check ==="
     module=$(cd "$GO_BINDING/native" && pwd)
     # As a package of the binding's own module, so its go.mod and go.sum
@@ -79,13 +79,13 @@ for target in overlay overlay-dev; do
     # the dev policy), root-owned. Docker adds its own empty /etc/hosts,
     # /etc/hostname, /etc/resolv.conf, /etc/mtab, /.dockerenv, /dev and /proc to the
     # exported container, never to the image.
-    expected=$expected_overlay; [ "$target" = overlay-dev ] && expected=$expected_dev
+    expected=$expected_overlay; [[ "$target" = overlay-dev ]] && expected=$expected_dev
     container=$(docker create --platform "$platform" "$tag" /none)
     actual=$(docker export "$container" | tar -tvf - \
         | awk '$1 !~ /^d/ { $3 = $4 = $5 = ""; print }' | sed 's/  */ /g' \
         | grep -v -E ' (\.dockerenv|etc/(hosts|hostname|resolv\.conf)|etc/mtab -> /proc/mounts|dev/.*|proc/.*)$' | sort)
     docker rm "$container" >/dev/null
-    if [ "$actual" != "$(sort <<< "$expected")" ]; then
+    if [[ "$actual" != "$(sort <<< "$expected")" ]]; then
         printf 'unexpected contents in %s:\n%s\nexpected:\n%s\n' "$tag" "$actual" "$expected" >&2
         exit 1
     fi
@@ -97,7 +97,7 @@ done
 # image installs the same. gcc and libc6-dev build the test programs;
 # softhsm2 is for the dev policy's PKCS#11 half.
 for mode in plain dev; do
-    overlay=hkdfguard-overlay:local; [ "$mode" = dev ] && overlay=hkdfguard-overlay-dev:local
+    overlay=hkdfguard-overlay:local; [[ "$mode" = dev ]] && overlay=hkdfguard-overlay-dev:local
     echo
     echo "=== Consumer image: $ubuntu + $overlay ==="
     docker buildx build --platform "$platform" --load -t "hkdfguard-overlay-consumer:$mode" \

@@ -17,7 +17,7 @@
 # Uses skopeo, which reads its own login or docker's.
 set -euo pipefail
 
-[ $# -eq 1 ] || { echo "usage: $0 <registry/name:tag> | oci-archive:<file>" >&2; exit 2; }
+[[ $# -eq 1 ]] || { echo "usage: $0 <registry/name:tag> | oci-archive:<file>" >&2; exit 2; }
 
 case "$1" in
 oci-archive:*)

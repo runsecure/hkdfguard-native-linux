@@ -9,7 +9,7 @@ set -euo pipefail
 
 section() { printf '\n\033[1;36m== %s ==\033[0m\n' "$1"; }
 
-[ "$(id -u)" -eq 0 ] || { echo "build-deb.sh starts as root and drops to builder itself" >&2; exit 1; }
+[[ "$(id -u)" -eq 0 ]] || { echo "build-deb.sh starts as root and drops to builder itself" >&2; exit 1; }
 as_builder() { setpriv --reuid=builder --regid=builder --init-groups env HOME=/home/builder USER=builder LOGNAME=builder "$@"; }
 
 section "version consistency"
@@ -23,7 +23,7 @@ packaging/check-version.sh
 # shellcheck disable=SC1091
 . /etc/os-release
 changelog_dist=$(sed -n '1s/^[^ ]* ([^)]*) \([^;]*\);.*/\1/p' debian/changelog)
-if [ "${VERSION_CODENAME:?}" != "$changelog_dist" ]; then
+if [[ "${VERSION_CODENAME:?}" != "$changelog_dist" ]]; then
     section "changelog entry for $PRETTY_NAME"
     version=$(sed -n '1s/^[^ ]* (\([^)]*\)).*/\1/p' debian/changelog)
     # The newest entry's maintainer, dated one second after it: lintian
