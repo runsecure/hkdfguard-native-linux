@@ -21,7 +21,7 @@
 %global linked_licenses Apache-2.0 AND BSD-3-Clause AND ISC AND MIT AND (Apache-2.0 OR MIT) AND (MIT OR Unlicense)
 
 Name:           hkdfguard
-Version:        0.9.4
+Version:        0.9.5
 Release:        1%{?dist}
 Summary:        DEK wrapping under a TPM2, PKCS#11 or external-secret KEK (CLI)
 License:        MPL-2.0 AND %{linked_licenses}
@@ -117,7 +117,9 @@ This package contains the static library.
 # profile strips it, which suits the tarball release.
 export CARGO_PROFILE_RELEASE_STRIP=false
 export CARGO_PROFILE_RELEASE_DEBUG=line-tables-only
-cargo build --locked --offline --release --all-features
+# Every provider, on top of the default features. Named, not
+# --all-features: that would also turn on `pipeline`, which no package has.
+cargo build --locked --offline --release -p hkdfguard --features tpm2,pkcs11
 python3 packaging/third-party-licenses.py > target/THIRD-PARTY-LICENSES.txt
 
 %install
@@ -142,7 +144,7 @@ install -D -m 0644 packaging/hkdfguard.sysusers %{buildroot}%{_prefix}/lib/sysus
 
 %check
 cargo test --locked --offline
-cargo test --locked --offline --all-features
+cargo test --locked --offline -p hkdfguard --features tpm2,pkcs11
 
 # The groups in packaging/hkdfguard.sysusers, created before the files land.
 # Plain groupadd rather than each distribution's sysusers macros, which
@@ -274,6 +276,39 @@ done
 %{_libdir}/libhkdfguard.a
 
 %changelog
+* Tue Dec 22 2026 runsecure <torin@torinblair.com> - 0.9.5-1
+- The pipeline package, hkdfguard-pipeline (ADR-0006), for build machines:
+  generates a DEK in protected memory, encrypts values under it and seals it
+  to hosts. A new Cargo workspace member, not part of this package.
+- The library's new `pipeline` Cargo feature is off in this package; the
+  exported symbols are unchanged from 0.9.4. The header gains only a reason
+  code of the CLI's, HKDFGUARD_ERR_ENVELOPE_WRONG_SECRET (-139), and
+  corrected comments.
+- The pkcs11 provider refuses a KEK unless the token reports that it
+  generated the key with CKM_GENERIC_SECRET_KEY_GEN (CKA_KEY_GEN_MECHANISM),
+  as every key the library makes is. If your token doesn't report this for
+  the library's own keys, every operation under them fails after the upgrade:
+  test one host before the rest.
+- The pkcs11 provider refuses a pkcs11.pin_state_dir whose path goes through
+  a link in a folder other accounts can write to.
+- hkdfguard_harden_process_with_flags with
+  HKDFGUARD_HARDEN_REQUIRE_PROTECTED_SIGNATURE fails where /proc/self/status
+  can't be read: mount /proc, or call without the flag.
+- A named secret can be delivered sealed, as a DEK can (ADR-0008):
+  `protect --secret-envelope-stdin` and `--secret-envelope-file`. New policy
+  setting delivery.require_signed_secrets, which an older library refuses:
+  upgrade the library before the policy. New audit event 1017.
+- delivery.max_envelope_lifetime_seconds now limits the age of an envelope,
+  not the lifetime its sender gave it.
+- A key's encryption count is kept when its sessions end, however few
+  encryptions it had counted. Keys can share a count, so the warning and the
+  limit may come early, never late.
+- The shared library states its version in an ELF note, .note.hkdfguard,
+  which the language bindings read before loading it. They can so load a
+  copy that no package manager has a record of.
+- `rewrap` no longer overwrites a key file that something else puts in place
+  at the moment it replaces the old one: the newer file is kept.
+
 * Wed Dec 16 2026 runsecure <torin@torinblair.com> - 0.9.4-1
 - Envelope delivery (ADR-0004): a DEK can be delivered to `hkdfguard wrap`
   encrypted to an ML-KEM-1024 delivery key the host holds and signed with an

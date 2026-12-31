@@ -51,15 +51,36 @@ fn failed(why: String) -> AdminError {
 /// be made: `f` has then not run. A panic in `f` is carried back to the
 /// caller, after the wipe.
 pub(crate) fn run<R: Send>(f: impl FnOnce() -> R + Send) -> Result<R, AdminError> {
+    run_with(StackLock::AsPolicySays, f)
+}
+
+/// Whether a stack that cannot be locked into RAM fails the call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StackLock {
+    /// As `[session] require_locked_memory` says: required unless a valid
+    /// policy turns it off. The host commands, and `seal-dek`.
+    AsPolicySays,
+    /// Always required, and the policy is never read: the pipeline
+    /// package's `ProtectedDek` (ADR-0006 decision 3), which runs on build
+    /// machines and has no warn-and-continue mode.
+    #[cfg_attr(not(feature = "pipeline"), allow(dead_code))]
+    Required,
+}
+
+/// [`run`], with the lock rule given.
+pub(crate) fn run_with<R: Send>(lock: StackLock, f: impl FnOnce() -> R + Send) -> Result<R, AdminError> {
     // Miri has no pthread_attr_setstack; it checks the closure's own code.
     #[cfg(miri)]
-    return Ok(f());
+    {
+        let _ = lock;
+        return Ok(f());
+    }
     #[cfg(not(miri))]
-    run_on_own_stack(f)
+    run_on_own_stack(lock, f)
 }
 
 #[cfg(not(miri))]
-fn run_on_own_stack<R: Send>(f: impl FnOnce() -> R + Send) -> Result<R, AdminError> {
+fn run_on_own_stack<R: Send>(lock: StackLock, f: impl FnOnce() -> R + Send) -> Result<R, AdminError> {
     // Held until the stack is wiped and unmapped: no fork in between.
     let _no_fork = fork_gate::hold();
     let pages = SecurePages::new(STACK_LEN, Options { guard_pages: true, secretmem: false })
@@ -70,11 +91,18 @@ fn run_on_own_stack<R: Send>(f: impl FnOnce() -> R + Send) -> Result<R, AdminErr
     // none) or an invalid one, the default holds. (`lock` is mlock(2), an
     // `io::Result<()>`: there is no guard to keep.)
     if let Err(e) = pages.lock() {
-        let required = crate::policy::session_settings().map_or(true, |s| s.require_locked_memory);
+        let required = match lock {
+            StackLock::Required => true,
+            StackLock::AsPolicySays => crate::policy::session_settings().map_or(true, |s| s.require_locked_memory),
+        };
         if required {
+            let hint = match lock {
+                StackLock::Required => "",
+                StackLock::AsPolicySays => ", or set session.require_locked_memory = false",
+            };
             return Err(failed(format!(
                 "its memory could not be locked into RAM (mlock: {e}); raise RLIMIT_MEMLOCK (the stack is {} MiB) or run \
-                 with CAP_IPC_LOCK, or set session.require_locked_memory = false",
+                 with CAP_IPC_LOCK{hint}",
                 STACK_LEN >> 20
             )));
         }

@@ -34,6 +34,7 @@ Each release contains:
 |---|---|
 | `hkdfguard-<version>-<distro>-<arch>.tar.gz` | The packages for one distribution: `<distro>` is `debian`, `ubuntu24.04`, `el10`, `al2023` or `sles16`; `<arch>` is `amd64` or `arm64` |
 | `hkdfguard-<version>-linux-<arch>.tar.gz` | The standalone library, CLI and header |
+| `hkdfguard-pipeline-<version>-linux-<arch>.tar.gz` | The pipeline tool, for build machines |
 | `SHA256SUMS` | Checksums of every tarball |
 | `hkdfguard-<version>.sigstore.json` | The signed build-provenance attestation, for offline verification |
 
@@ -46,16 +47,19 @@ sha256sum --check --ignore-missing SHA256SUMS
 
 # Needs the GitHub CLI (https://cli.github.com). Works on a tarball, or on a
 # .deb, .rpm or binary taken out of one.
-gh attestation verify hkdfguard-0.9.4-ubuntu24.04-amd64.tar.gz \
+gh attestation verify hkdfguard-0.9.5-ubuntu24.04-amd64.tar.gz \
     --repo runsecure/hkdfguard-native-linux \
     --signer-workflow runsecure/hkdfguard-native-linux/.github/workflows/release.yml \
-    --source-ref refs/tags/v0.9.4
+    --source-ref refs/heads/main
 ```
 
 Without network access to GitHub, add
 `--bundle hkdfguard-<version>.sigstore.json`. A successful verification proves
-the file was built by this repository's release workflow from the tagged
-commit.
+the file was built by this repository's release workflow, run from `main`;
+add `--source-digest <commit>`, the commit the version's tag points at, to
+pin it to that commit. Releases up to 0.9.4 were made from their pushed
+tag: verify those with `--source-ref refs/tags/v<version>`, and with cosign
+below, the identity `.../release.yml@refs/tags/v<version>`.
 
 **With cosign instead of the GitHub CLI**
 
@@ -64,12 +68,12 @@ no GitHub account. Name the exact workflow and tag the file must have been
 signed by:
 
 ```sh
-v=0.9.4
+v=0.9.5
 cosign verify-blob-attestation --new-bundle-format \
     --bundle "hkdfguard-$v.sigstore.json" \
     --type https://slsa.dev/provenance/v1 \
     --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-    --certificate-identity "https://github.com/runsecure/hkdfguard-native-linux/.github/workflows/release.yml@refs/tags/v$v" \
+    --certificate-identity "https://github.com/runsecure/hkdfguard-native-linux/.github/workflows/release.yml@refs/heads/main" \
     "hkdfguard-$v-ubuntu24.04-amd64.tar.gz"
 ```
 
@@ -91,7 +95,7 @@ ARG UBUNTU=ubuntu:24.04@sha256:<digest>
 FROM ${COSIGN} AS cosign
 
 FROM ${UBUNTU} AS verify
-ARG HKDFGUARD_VERSION=0.9.4
+ARG HKDFGUARD_VERSION=0.9.5
 ARG TARGETARCH
 COPY --from=cosign /ko-app/cosign /usr/local/bin/cosign
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl
@@ -105,7 +109,7 @@ RUN set -eu; \
         --bundle "hkdfguard-$v.sigstore.json" \
         --type https://slsa.dev/provenance/v1 \
         --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-        --certificate-identity "https://github.com/runsecure/hkdfguard-native-linux/.github/workflows/release.yml@refs/tags/v$v" \
+        --certificate-identity "https://github.com/runsecure/hkdfguard-native-linux/.github/workflows/release.yml@refs/heads/main" \
         "$tgz"; \
     mkdir pkgs; \
     tar -xzf "$tgz" -C pkgs --strip-components=1
@@ -135,8 +139,8 @@ together. Install the development packages only on build machines.
 **Debian and Ubuntu**
 
 ```sh
-tar -xzf hkdfguard-0.9.4-ubuntu24.04-amd64.tar.gz
-cd hkdfguard-0.9.4-ubuntu24.04-amd64
+tar -xzf hkdfguard-0.9.5-ubuntu24.04-amd64.tar.gz
+cd hkdfguard-0.9.5-ubuntu24.04-amd64
 sudo apt install ./libhkdfguard1_*.deb ./hkdfguard_*.deb
 ```
 
@@ -146,8 +150,8 @@ instead of using the local files.
 **RHEL 10 and compatibles, Amazon Linux 2023**
 
 ```sh
-tar -xzf hkdfguard-0.9.4-el10-amd64.tar.gz
-cd hkdfguard-0.9.4-el10-amd64
+tar -xzf hkdfguard-0.9.5-el10-amd64.tar.gz
+cd hkdfguard-0.9.5-el10-amd64
 sudo dnf install ./hkdfguard-libs-0*.rpm ./hkdfguard-0*.rpm
 ```
 
@@ -157,14 +161,41 @@ the CRB repository (`sudo dnf config-manager --set-enabled crb`).
 **SLES 16 and openSUSE Leap 16**
 
 ```sh
-tar -xzf hkdfguard-0.9.4-sles16-amd64.tar.gz
-cd hkdfguard-0.9.4-sles16-amd64
-sudo zypper install --allow-unsigned-rpm ./libhkdfguard1-*.rpm ./hkdfguard-0*.rpm
+tar -xzf hkdfguard-0.9.5-sles16-amd64.tar.gz
+cd hkdfguard-0.9.5-sles16-amd64
+sudo rpm --import https://raw.githubusercontent.com/runsecure/hkdfguard-native-linux/main/packaging/repo/hkdfguard-signing-key.asc
+sudo zypper install ./libhkdfguard1-*.rpm ./hkdfguard-0*.rpm
 ```
 
-The packages in a release are not signed individually; their integrity comes
-from the attestation and checksums you verified above, so zypper needs
-`--allow-unsigned-rpm` for these local files.
+From 0.9.5 the RPMs are signed with the project's package signing key,
+[packaging/repo/hkdfguard-signing-key.asc](../packaging/repo/hkdfguard-signing-key.asc),
+and zypper refuses them until that key is imported. The signature is added
+before the release is attested, so the attestation and checksums you
+verified above cover the signed files. The `.deb` packages are not signed
+individually; apt checks the signed index instead when you install from the
+package repository. (0.9.4 and earlier shipped unsigned RPMs: install those
+with `--allow-unsigned-rpm`.)
+
+To keep keys in a TPM on openSUSE Leap 16, install two more packages. The
+packages above don't bring them in, and neither does `tpm2.0-tools`:
+
+```sh
+sudo zypper install tpm2-0-tss libtss2-tcti-device0
+```
+
+- `tpm2-0-tss` installs the udev rules that give the `tss` group access to
+  `/dev/tpmrm0`, and creates the group. Without it, only root can open the
+  TPM.
+- `libtss2-tcti-device0` is the tpm2-tss module that talks to a TPM device.
+  The library loads it at run time, so nothing reports it missing at
+  installation.
+
+Check the result, then add each service's account to the group
+([configuration.md](configuration.md#tpm-20)):
+
+```sh
+ls -l /dev/tpmrm0                      # crw-rw---- root tss ...
+```
 
 **Check the installation**
 
@@ -196,12 +227,15 @@ hkdfguard-<version>-linux-<arch>/
 
 It was built on Ubuntu 24.04, so it needs glibc 2.39 or newer and the
 tpm2-tss 4.x runtime libraries from your distribution (on Debian and Ubuntu:
-`libtss2-esys-3.0.2-0t64`, `libtss2-mu-4.0.1-0t64`, `libtss2-tctildr0t64`).
+`libtss2-esys-3.0.2-0t64`, `libtss2-mu-4.0.1-0t64`, `libtss2-tctildr0t64`;
+on openSUSE Leap 16: `libtss2-esys0`, `libtss2-mu0`, `libtss2-tctildr0`, and
+for a TPM the two packages under
+[SLES 16 and openSUSE Leap 16](#packages-deb-and-rpm)).
 To install it under `/usr/local`:
 
 ```sh
-tar -xzf hkdfguard-0.9.4-linux-amd64.tar.gz
-cd hkdfguard-0.9.4-linux-amd64
+tar -xzf hkdfguard-0.9.5-linux-amd64.tar.gz
+cd hkdfguard-0.9.5-linux-amd64
 sudo install -m 0644 lib/libhkdfguard.so.1 /usr/local/lib/
 sudo ln -sf libhkdfguard.so.1 /usr/local/lib/libhkdfguard.so
 sudo install -m 0755 bin/hkdfguard /usr/local/bin/
@@ -210,9 +244,30 @@ sudo install -d -m 0755 -o root -g root /etc/hkdfguard
 sudo ldconfig
 ```
 
+The language bindings (.NET, Go, Java, Node, Python, Ruby) don't look in
+`/usr/local`. They load the library only from where the packages put it, so
+for them install it there instead, as root:
+`/usr/lib/x86_64-linux-gnu/` or `/usr/lib/aarch64-linux-gnu/` on Debian and
+Ubuntu, `/usr/lib64/` on RPM distributions.
+
 If you distribute software that includes these binaries, ship `LICENSE` and
 `THIRD-PARTY-LICENSES.txt` with it: the binaries statically link Rust crates
 whose licenses require their notices to accompany them.
+
+## Pipeline tool
+
+`hkdfguard-pipeline` creates a DEK on a build machine, encrypts values under it
+and seals it to your hosts. It has a tarball of its own,
+`hkdfguard-pipeline-<version>-linux-<arch>.tar.gz`, and is in no package,
+because it belongs on build machines only: don't install it on a host.
+[Verify the download](#download-and-verify) first, then:
+
+```sh
+tar -xzf hkdfguard-pipeline-0.9.5-linux-amd64.tar.gz
+sudo install -m 0755 hkdfguard-pipeline-0.9.5-linux-amd64/bin/hkdfguard-pipeline /usr/local/bin/
+```
+
+It needs glibc 2.39 or newer, but neither tpm2-tss nor a policy file.
 
 ## Container overlay image
 
@@ -240,7 +295,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         libtss2-esys-3.0.2-0t64 libtss2-mu-4.0.1-0t64 libtss2-tctildr0t64 \
     && rm -rf /var/lib/apt/lists/*
-COPY --from=ghcr.io/runsecure/hkdfguard-overlay:0.9.4 / /
+COPY --from=ghcr.io/runsecure/hkdfguard-overlay:0.9.5 / /
 ```
 
 Things to know:
@@ -251,16 +306,20 @@ Things to know:
 - **dpkg doesn't know about the copied files**, so installing the
   `libhkdfguard1` package later in the same image conflicts with them.
   Update by changing the image tag.
+- **For the language bindings, use 0.9.5 or later**, with a binding release
+  that reads the version from the library. An earlier library or binding
+  relies on the package manager's record, which this copy doesn't have, and
+  the binding refuses to load it.
 - **License notices aren't in the image.** If you distribute an image that
   contains it, add `LICENSE` and `THIRD-PARTY-LICENSES.txt` from the
   release's `linux-<arch>` tarball.
 - **Verify the image** before using it:
 
   ```sh
-  gh attestation verify oci://ghcr.io/runsecure/hkdfguard-overlay:0.9.4 \
+  gh attestation verify oci://ghcr.io/runsecure/hkdfguard-overlay:0.9.5 \
       --repo runsecure/hkdfguard-native-linux \
       --signer-workflow runsecure/hkdfguard-native-linux/.github/workflows/release.yml \
-      --source-ref refs/tags/v0.9.4
+      --source-ref refs/heads/main
   ```
 
   Each image is also signed with cosign. To check that signature with
@@ -269,12 +328,12 @@ Things to know:
   from:
 
   ```sh
-  v=0.9.4
+  v=0.9.5
   image=ghcr.io/runsecure/hkdfguard-overlay
   digest=$(docker buildx imagetools inspect "$image:$v" --format '{{json .Manifest.Digest}}' | tr -d '"')
   cosign verify "$image@$digest" \
       --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-      --certificate-identity "https://github.com/runsecure/hkdfguard-native-linux/.github/workflows/release.yml@refs/tags/v$v"
+      --certificate-identity "https://github.com/runsecure/hkdfguard-native-linux/.github/workflows/release.yml@refs/heads/main"
   docker build --build-arg HKDFGUARD_OVERLAY="$image@$digest" .
   ```
 
@@ -290,7 +349,7 @@ Things to know:
   gh attestation verify "$lib" --bundle "$lib.sigstore.json" \
       --repo runsecure/hkdfguard-native-linux \
       --signer-workflow runsecure/hkdfguard-native-linux/.github/workflows/release.yml \
-      --source-ref refs/tags/v0.9.4
+      --source-ref refs/heads/main
   ```
 
 ## Building from source
@@ -302,7 +361,7 @@ development headers (`libtss2-dev` on Debian and Ubuntu).
 ```sh
 git clone https://github.com/runsecure/hkdfguard-native-linux.git
 cd hkdfguard-native-linux
-cargo build --release --all-features    # tpm2 and pkcs11 are not in the default features
+cargo build --release --features tpm2,pkcs11    # neither is in the default features
 ```
 
 The library is `target/release/libhkdfguard.so` (Cargo can't produce the

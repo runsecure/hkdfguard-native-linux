@@ -18,15 +18,21 @@ rpm_log_v=$(sed -n '/^%changelog/,$ s/^\*.* - \([^-]*\)-[^-]*$/\1/p' packaging/r
 
 status=0
 check() {
-    if [ "$2" != "$cargo_v" ]; then
+    if [[ "$2" != "$cargo_v" ]]; then
         echo "error: $1 has version '$2', Cargo.toml has '$cargo_v'" >&2
         status=1
     fi
 }
 check debian/changelog "$deb_v"
+# hkdfguard-pipeline (ADR-0006) is versioned with the library, and depends
+# on exactly that version of it.
+pipeline_v=$(sed -n 's/^version = "\(.*\)"$/\1/p' pipeline/Cargo.toml | head -n 1)
+pipeline_dep_v=$(sed -n 's/^hkdfguard = {.*version = "=\([^"]*\)".*/\1/p' pipeline/Cargo.toml)
+check "pipeline/Cargo.toml version" "$pipeline_v"
+check "pipeline/Cargo.toml's hkdfguard dependency" "$pipeline_dep_v"
 check "packaging/rpm/hkdfguard.spec Version" "$rpm_v"
 check "packaging/rpm/hkdfguard.spec %changelog" "$rpm_log_v"
-[ $# -eq 0 ] || check "tag $1" "${1#v}"
+[[ $# -eq 0 ]] || check "tag $1" "${1#v}"
 
 # Each symbol in the Debian symbols file is tagged with the first version
 # that exported it, so no tag may be newer than the version being built:
@@ -38,5 +44,5 @@ while read -r symbol since; do
         status=1
     fi
 done < <(sed -n 's/^ \([^ ]*\) \([0-9][^ ]*\)$/\1 \2/p' debian/libhkdfguard1.symbols | tr -d '\r')
-[ $status -eq 0 ] && echo "version $cargo_v is consistent"
+[[ $status -eq 0 ]] && echo "version $cargo_v is consistent"
 exit $status

@@ -47,7 +47,7 @@ TCTI="swtpm:host=127.0.0.1,port=2321"
 
 SWTPM_PID=""
 cleanup() {
-    [ -n "$SWTPM_PID" ] && kill "$SWTPM_PID" 2>/dev/null || true
+    [[ -n "$SWTPM_PID" ]] && kill "$SWTPM_PID" 2>/dev/null || true
 }
 trap cleanup EXIT
 

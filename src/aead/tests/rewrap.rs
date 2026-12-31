@@ -159,7 +159,12 @@ fn the_checks_run_in_order() {
     crate::secure_pages::test_seams::set_mlock_fails(true);
     rewrap_fails(&service, &payload, status::MEMORY_PROTECTION_FAILED);
     e.layers.pop();
+    crate::audit::MEMORY_UNLOCKED_WRITTEN.store(false, Ordering::SeqCst);
     assert_eq!(unwrap_dek(&service, &rewrap(&service, &payload)), Ok([22; 32]), "allowed unlocked by the policy");
+    rewrap(&service, &payload);
+    let unlocked = captured_containing("event=1012 op=hkdfguard_rewrap_dek result=OK service=\"aead.rewrap.order\"");
+    assert_eq!(unlocked.len(), 1, "once per process: {unlocked:?}");
+    assert!(unlocked[0].contains(&format!("payload_sha256={}", sha_hex(&payload))), "{}", unlocked[0]);
     crate::secure_pages::test_seams::set_mlock_fails(false);
 
     // Failures are audited as the unwrap's are; caller mistakes are not.

@@ -64,11 +64,13 @@ comments and its own accommodations.
 
 ### C ABI entry points (`src/lib.rs`)
 
-The sixteen `extern "C"` functions read and write caller memory through
+The twenty `extern "C"` functions read and write caller memory through
 raw pointers. 0.9.2 added `hkdfguard_wrap_secret`,
 `hkdfguard_unwrap_secret` and `hkdfguard_open_secret_file`, which follow
 the DEK functions' pattern line for line; 0.9.3 added `hkdfguard_encrypt`
-and `hkdfguard_decrypt` (see "Encrypt and decrypt").
+and `hkdfguard_decrypt` (see "Encrypt and decrypt"); since then
+`hkdfguard_encrypt_wrapped`, `hkdfguard_decrypt_wrapped`,
+`hkdfguard_wrapped_key_release` and `hkdfguard_rewrap_dek` were added.
 
 | Invariant | Where it is established |
 |---|---|
@@ -321,6 +323,12 @@ addresses and lengths as integers and never dereferences them. The
 providers' new `prf_into` and `crypto::unwrap_into` contain no `unsafe`
 code: they write into `&mut` slices that point into the slab.
 
+**Tests only.** `aead::tests::stack_residue` and
+`tests/security_review_2026_12.rs` write and read the test thread's own
+stack with volatile accesses, as `src/delivery/review.rs` does, to scan
+its dead frames for key bytes. `src/stack_scrub.rs`, which they test, has
+no `unsafe`: it zeroes an array in its own frame.
+
 **Tests only.** The fork tests (`tests/aead_fork.rs`, `aead::tests`) call
 `fork`, `waitpid` and `_exit`, and `clone(CLONE_VM | CLONE_VFORK)` with
 a stack the parent allocates and keeps alive until the child has exited;
@@ -440,8 +448,8 @@ cannot reach another mapping. Under Miri, which has no
 `pthread_attr_setstack`, `run` calls the closure directly.
 
 - **The CLI's `isatty(STDIN_FILENO)` and `File::from_raw_fd(STDIN_FILENO)`
-  in `read_envelope`** are the two calls `load_dek` makes, for
-  `--dek-envelope-stdin`: a descriptor number, and descriptor 0 wrapped
+  in `read_delivery`** (`read_envelope` in 0.9.4) are the two calls `load_dek` makes, for
+  `--dek-envelope-stdin` and `--secret-envelope-stdin`: a descriptor number, and descriptor 0 wrapped
   in `ManuallyDrop` so that it is never closed (see "Process state").
 - **`key_dir::running_as_root` and the `flock` in `key_dir::Lock`** are
   the TPM provider's, moved (see "File locking" and "Calls with no
@@ -513,6 +521,16 @@ descriptor, which lives for the whole command, and a NUL-terminated name.
 `stat`. The `/proc/self/fd/<n>` path given to `linkat` names a descriptor
 the caller holds open.
 
+### `rewrap`'s exchange of names (December 2026 review, L-2)
+
+Five blocks in `src/bin/hkdfguard.rs`, and more in its tests.
+
+| Invariant | Why it holds |
+|---|---|
+| **`exchange_at` (`renameat2`), and the `renameat` and `unlinkat` in `replace_only_over`, take a live descriptor and NUL-terminated names.** | The key folder's descriptor and names, as in the paragraph above. |
+| **`SignalsHeld` reads no uninitialized signal set.** | Both sets start zeroed; `sigemptyset` initializes the one it blocks, and `pthread_sigmask` fills the one it restores. It can fail only for an unknown first argument, and these are constants. |
+| **The mask is restored on the thread it was taken from.** | The guard is a local of one function, dropped when that returns. Blocking only defers the three signals, and changes no handler. |
+
 ### The audit trail's stream socket (December 2026 review, F10)
 
 `send_stream` (`src/audit.rs`) sends a record over a new connection when
@@ -528,6 +546,30 @@ the caller holds open.
 The socket is `SOCK_NONBLOCK | SOCK_CLOEXEC`, so the call never waits,
 and a forked or exec'd child inherits nothing. The tests (`audit::tests`)
 call `listen(2)` again on a listener they own, to shrink its backlog.
+
+### Pipeline package (ADR-0006, unreleased)
+
+`src/pipeline.rs`, compiled only with the `pipeline` feature (which no
+distribution package and not the `hkdfguard` CLI enables), adds eleven
+blocks, two of them for `seal-secret` (ADR-0008). The `hkdfguard-pipeline` crate itself has none
+(`#![forbid(unsafe_code)]`): every system call it needs is one of these.
+
+| Invariant | Where it is established |
+|---|---|
+| **`ProtectedDek::slot` and `ProtectedSigningKey::slot` turn the base of a `SecurePages` mapping into `&mut Slot` / `&mut SeedSlot`; `ProtectedSigningKey::seed` into `&SeedSlot`.** The pointer is the mapping's own base, mapped for as long as the owner lives. | `locked_mapping` makes the mapping and the type owns it; the methods borrow `self`, so the reference cannot outlive it. |
+| The mapping is at least the slot's size. | It is asked for by that size, and a mapping is whole pages; a `debug_assert` restates it. |
+| **`ProtectedSecret::slot` and `ends_with_newline` turn such a base into `&mut SecretSlot` and `&SecretSlot`.** | As the rows around this one: its own `locked_mapping` of `size_of::<SecretSlot>()`, borrowed from `&mut self` and `&self`. |
+| Any bytes are a valid slot, at any address. | `Slot`, `SeedSlot` and `SecretSlot` are `repr(C)` byte arrays: alignment 1, no padding, no invalid bit pattern. The mapping starts zero-filled. |
+| No second reference to those bytes exists. | `slot` takes `&mut self`, `seed` `&self`, so the borrow checker keeps them apart. The `&mut Slot` that `encrypt_value`, `seal` and `export_plaintext` move into a wiped-stack closure lives no longer than that call, which joins the thread before returning. |
+| **`peer_uid`: `getsockopt(SO_PEERCRED)` writes a `ucred` into a live local of the size passed.** | `len` is `size_of::<ucred>()`; the result is used only on success and only if the kernel wrote the whole structure. |
+| **`effective_uid`, `memlock_limit`**: `geteuid` takes nothing; `getrlimit` fills a live local `rlimit`. | Read only on success. |
+| **The termination signals**: `sigemptyset`/`sigaddset` initialize a zeroed local `sigset_t` before it is read; `pthread_sigmask` takes it and no old mask; `sigwait` fills a live local. | `termination_set` builds the set in one place. Blocking only defers the three signals to the waiting thread; it changes no handler, so no async-signal-safety question arises. |
+
+Miri ran the module's tests that it can execute (8 of 15; the others do
+ML-KEM and ML-DSA work it would take hours over, or system calls it does
+not model: `SO_PEERCRED`, the file checks, `mlock`). It found nothing.
+Under Miri the mappings are ordinary ones (no `memfd_secret`, no guard
+pages), as elsewhere in the crate.
 
 ### Calls with no preconditions
 

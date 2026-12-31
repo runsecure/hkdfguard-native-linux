@@ -25,13 +25,13 @@ set -euo pipefail
 section() { printf '\n\033[1;36m== %s ==\033[0m\n' "$1"; }
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
-[ $# -eq 2 ] || { echo "usage: $0 <hkdfguard CLI> <cli_unwrap_check>" >&2; exit 2; }
+[[ $# -eq 2 ]] || { echo "usage: $0 <hkdfguard CLI> <cli_unwrap_check>" >&2; exit 2; }
 CLI=$(realpath "$1")
 CHECK=$(realpath "$2")
-[ "$(id -u)" -eq 0 ] || fail "run as root: the script creates accounts and installs a policy"
+[[ "$(id -u)" -eq 0 ]] || fail "run as root: the script creates accounts and installs a policy"
 POLICY=/etc/hkdfguard/policy.toml
-[ ! -e "$POLICY" ] || fail "$POLICY exists; this script installs its own, so run it where there is none"
-[ -d /etc/hkdfguard ] || fail "/etc/hkdfguard does not exist (the packages create it)"
+[[ ! -e "$POLICY" ]] || fail "$POLICY exists; this script installs its own, so run it where there is none"
+[[ -d /etc/hkdfguard ]] || fail "/etc/hkdfguard does not exist (the packages create it)"
 
 DEPLOYER=hkgroles-deployer
 APP=hkgroles-app
@@ -48,7 +48,7 @@ cleanup() {
         if getent group "$user" >/dev/null; then groupdel "$user" 2>/dev/null || true; fi
     done
     for group in "${created_groups[@]}"; do groupdel "$group" 2>/dev/null || true; done
-    [ -z "$BASE" ] || rm -rf "$BASE"
+    [[ -z "$BASE" ]] || rm -rf "$BASE"
 }
 trap cleanup EXIT
 
@@ -132,7 +132,7 @@ echo "the application's provision and retire refused; an unpinned service refuse
 section "deployment admin: the deployer wraps, into the deployers' folder"
 base64 -w0 < "$BASE/dek" | as_user "$DEPLOYER" "$CLI" wrap -kf "$BASE/keys/$SERVICE.key" -sn "$SERVICE" \
     --dek-stdin -g hkdfguard -fp "$FP"
-[ "$(stat -c '%U:%G %a' "$BASE/keys/$SERVICE.key")" = "$DEPLOYER:hkdfguard 640" ] \
+[[ "$(stat -c '%U:%G %a' "$BASE/keys/$SERVICE.key")" = "$DEPLOYER:hkdfguard 640" ]] \
     || fail "unexpected key file ownership: $(stat -c '%U:%G %a' "$BASE/keys/$SERVICE.key")"
 as_user "$APP" "$CHECK" "$BASE/keys/$SERVICE.key" "$SERVICE" "$BASE/dek"
 echo "the deployer's key file opens and unwraps for the application."
@@ -141,7 +141,7 @@ section "application: unwrap only"
 OUT=$(base64 -w0 < "$BASE/dek" | as_user "$APP" "$CLI" wrap -kf "$BASE/app/own.key" -sn "$SERVICE" --dek-stdin 2>&1) \
     && fail "the application's wrap succeeded"
 grep -q 'may not persist key files' <<<"$OUT" || fail "unexpected refusal of the application's wrap: $OUT"
-[ ! -e "$BASE/app/own.key" ] || fail "a refused wrap wrote a key file"
+[[ ! -e "$BASE/app/own.key" ]] || fail "a refused wrap wrote a key file"
 echo "the application's wrap refused; nothing written."
 
 if as_user "$APP" cp "$BASE/keys/$SERVICE.key" "$BASE/keys/planted.key" 2>/dev/null; then

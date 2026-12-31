@@ -249,9 +249,10 @@ const UTF16_DEK_MESSAGE: &str = "the DEK input is UTF-16 encoded; send it as ASC
 enum DekSource {
     Stdin,
     File(String),
-    // `wrap` only: the DEK arrives in a signed, ML-KEM-encrypted envelope
-    // (docs/specs/dek-delivery-v1.md), read as raw bytes. The library
-    // opens it; this program never sees the DEK.
+    // The DEK arrives in a signed, ML-KEM-encrypted envelope
+    // (docs/specs/dek-delivery-v1.md), or `protect`'s secret in a sealed
+    // secret (docs/specs/secret-delivery-v1.md), read as raw bytes. The
+    // library opens it; this program never sees what is inside.
     EnvelopeStdin,
     EnvelopeFile(String),
 }
@@ -435,7 +436,8 @@ fn print_usage() {
          \x20      (--dek-stdin | --dek-file <path> | --dek-envelope-stdin | --dek-envelope-file <path>)\n\
          \x20      [--group|-g <name>] [--fingerprint|-fp <64 hex chars>] [--force|-f]\n\
          \x20 {PROGRAM_NAME} protect --service-name|-sn <name> --secret-name|-sid <name>\n\
-         \x20      (--secret-stdin | --secret-file <path>) [--base64] [--fingerprint|-fp <64 hex chars>]\n\
+         \x20      ((--secret-stdin | --secret-file <path>) [--base64]\n\
+         \x20       | --secret-envelope-stdin | --secret-envelope-file <path>) [--fingerprint|-fp <64 hex chars>]\n\
          \x20      (--key-file-path|-kf <path> [--group|-g <name>] [--force|-f] | --stdout)\n\
          \x20 {PROGRAM_NAME} rewrap --key-file-path|-kf <path> --service-name|-sn <name> [--fingerprint|-fp <64 hex chars>]\n\
          \x20 {PROGRAM_NAME} retire --service-name|-sn <name> --fingerprint|-fp <64 hex chars>\n\
@@ -477,6 +479,10 @@ fn print_usage() {
          \x20          --stdout: then store it where only root or a deployer can write. The\n\
          \x20          secret is read as is (one trailing newline ignored), or as base64 with\n\
          \x20          --base64 -- needed for a binary secret or one ending in a newline.\n\
+         \x20          --secret-envelope-* takes a secret sealed by hkdfguard-pipeline\n\
+         \x20          seal-secret instead: signed, encrypted to this host's delivery key,\n\
+         \x20          accepted once, and only until it expires or is older than the policy\n\
+         \x20          allows.\n\
          retire     permanently deletes the service's KEK, only if its fingerprint is the\n\
          \x20          one given; every DEK wrapped under it becomes unrecoverable. TPM2 and\n\
          \x20          PKCS#11 only.\n\
@@ -510,7 +516,8 @@ fn print_usage() {
          \x20                With --unsigned it writes the envelope unsigned, and the message\n\
          \x20                and its 64-byte mu for a KMS or HSM to sign (ML-DSA-87, pure, empty\n\
          \x20                context).\n\
-         attach-signature (pipeline) checks such a signature and completes the envelope.\n\
+         attach-signature (pipeline) checks such a signature and completes the envelope, or\n\
+         \x20                the sealed secret, that --envelope names.\n\
          The pipeline commands need no policy, provider or KEK.\n\
          \n\
          Under the production security model (the default), provision and retire need\n\
@@ -529,6 +536,7 @@ fn print_usage() {
          \x20 {PROGRAM_NAME} wrap -kf key.bin -sn svc --dek-envelope-file dek.envelope\n\
          \x20 printf '%s' \"$PASS\" | {PROGRAM_NAME} protect -sn svc -sid ssl.certificate --secret-stdin -kf cert.pass\n\
          \x20 {PROGRAM_NAME} protect -sn svc -sid vault.password --secret-file /run/secrets/vault --stdout\n\
+         \x20 {PROGRAM_NAME} protect -sn svc -sid ssl.certificate --secret-envelope-file ssl.certificate.sealed -kf cert.pass\n\
          \x20 {PROGRAM_NAME} rewrap -kf key.bin -sn svc\n\
          \x20 {PROGRAM_NAME} decrypt -kf key.bin -sn svc -alg aesgcm256 -sid ConnectionStrings:Db -v \"${{VALUE#enc::v*::}}\"\n\
          \x20 printf '%s' \"$VALUE\" | {PROGRAM_NAME} decrypt -kf key.bin -sn svc -alg chachapoly --purpose none --value-stdin --raw"
@@ -828,8 +836,13 @@ fn parse_protect(args: &mut impl Iterator<Item = String>) -> Result<ParseOutcome
     let mut expected_fingerprint: Option<[u8; FINGERPRINT_LEN]> = None;
 
     fn set_source(slot: &mut Option<DekSource>, source: DekSource) -> Result<(), String> {
-        if slot.is_some() {
-            return Err("give exactly one of --secret-stdin or --secret-file".to_string());
+        let is_envelope = |s: &DekSource| matches!(s, DekSource::EnvelopeStdin | DekSource::EnvelopeFile(_));
+        match slot {
+            Some(first) if is_envelope(first) || is_envelope(&source) => {
+                return Err("give exactly one of --secret-stdin, --secret-file, --secret-envelope-stdin or --secret-envelope-file".to_string())
+            }
+            Some(_) => return Err("give exactly one of --secret-stdin or --secret-file".to_string()),
+            None => {}
         }
         *slot = Some(source);
         Ok(())
@@ -860,6 +873,11 @@ fn parse_protect(args: &mut impl Iterator<Item = String>) -> Result<ParseOutcome
                 let value = take_value(&arg, "--secret-file", args)?;
                 set_source(&mut source, DekSource::File(value))?;
             }
+            "--secret-envelope-stdin" => set_source(&mut source, DekSource::EnvelopeStdin)?,
+            "--secret-envelope-file" => {
+                let value = take_value(&arg, "--secret-envelope-file", args)?;
+                set_source(&mut source, DekSource::EnvelopeFile(value))?;
+            }
             "--base64" => set_flag(&mut base64, "--base64")?,
             "--force" | "-f" => set_flag(&mut force, "--force")?,
             "--group" | "-g" => {
@@ -879,7 +897,13 @@ fn parse_protect(args: &mut impl Iterator<Item = String>) -> Result<ParseOutcome
 
     let service_name = service_name.ok_or("protect: missing required --service-name|-sn")?;
     let secret_name = secret_name.ok_or("protect: missing required --secret-name|-sid")?;
-    let source = source.ok_or("protect: missing required --secret-stdin or --secret-file <path>")?;
+    let source = source.ok_or(
+        "protect: missing required --secret-stdin or --secret-file <path> (or, for a secret delivered sealed, \
+         --secret-envelope-stdin or --secret-envelope-file <path>)",
+    )?;
+    if base64 && matches!(source, DekSource::EnvelopeStdin | DekSource::EnvelopeFile(_)) {
+        return Err("protect: --base64 applies only to --secret-stdin and --secret-file: a sealed secret is raw bytes".to_string());
+    }
     let output = match (key_file_path, to_stdout) {
         (Some(_), true) => return Err("protect: give exactly one of --key-file-path or --stdout".to_string()),
         (None, false) => return Err("protect: missing required --key-file-path|-kf <path> or --stdout".to_string()),
@@ -1439,21 +1463,22 @@ fn describe_status(code: c_int) -> String {
         }
         status::DELIVERY_UNSUPPORTED => "this build of hkdfguard has no envelope delivery".to_string(),
         status::DELIVERY_KEY_NOT_FOUND => "the service has no such delivery key on this host".to_string(),
-        status::ENVELOPE_MALFORMED => "not a delivery envelope this version understands".to_string(),
-        status::ENVELOPE_WRONG_SERVICE => "the envelope was sealed for another service".to_string(),
+        status::ENVELOPE_MALFORMED => "not a delivery this version understands".to_string(),
+        status::ENVELOPE_WRONG_SERVICE => "it was sealed for another service".to_string(),
         status::ENVELOPE_WRONG_DELIVERY_KEY => {
-            "the envelope was sealed to a key that is not this service's current or previous delivery key".to_string()
+            "it was sealed to a key that is not this service's current or previous delivery key".to_string()
         }
-        status::ENVELOPE_SIGNER_UNTRUSTED => "the envelope's signer is not pinned for this service in the policy".to_string(),
-        status::ENVELOPE_SIGNATURE_INVALID => "the envelope's signature does not verify".to_string(),
+        status::ENVELOPE_SIGNER_UNTRUSTED => "its signer is not pinned for this service in the policy".to_string(),
+        status::ENVELOPE_SIGNATURE_INVALID => "its signature does not verify".to_string(),
         status::ENVELOPE_EXPIRED => {
-            "the envelope has expired, is not yet valid, or lives longer than the policy allows".to_string()
+            "it has expired, is not yet valid, or is older than the policy allows".to_string()
         }
-        status::ENVELOPE_REPLAYED => "the envelope was accepted before, or is older than one that was".to_string(),
-        status::ENVELOPE_AUTH_FAILED => "the envelope's DEK failed authentication after decapsulation".to_string(),
+        status::ENVELOPE_REPLAYED => "it was accepted before, or is older than one that was".to_string(),
+        status::ENVELOPE_AUTH_FAILED => "its content failed authentication after decapsulation".to_string(),
         status::SIGNED_DELIVERY_REQUIRED => {
-            "the policy requires this service's DEK to be delivered in a signed envelope".to_string()
+            "the policy requires this service's DEK or secrets to be delivered signed and sealed".to_string()
         }
+        status::ENVELOPE_WRONG_SECRET => "the sealed secret was sealed under another secret name".to_string(),
         status::LINUX_GROUP_INVALID => format!(
             "a deployer group can't be used: one listed in the policy's deployer_groups (or {DEPLOYERS_GROUP}) \
              doesn't exist, is over-broad, or can't be looked up (see the library's log for which)"
@@ -2305,6 +2330,7 @@ fn run_rewrap(key_file_path: String, mut service_name: String, expected: Option<
     // any provider is reached: a re-wrap that can't be written wastes an
     // unwrap and a wrap, and is audited as one that failed.
     let meta = fs::symlink_metadata(&target.checked).map_err(|e| format!("{shown}: can't be examined: {e}"))?;
+    let read = ReadKeyFile { dev: meta.dev(), ino: meta.ino(), bytes: old };
     require_may_give(&shown, meta.uid(), meta.gid())?;
     let mode = rewrapped_mode(meta.mode());
     let group = (meta.gid(), format!("gid {}", meta.gid()));
@@ -2358,12 +2384,12 @@ fn run_rewrap(key_file_path: String, mut service_name: String, expected: Option<
         ));
     }
 
-    // 5. Replaced atomically: staged beside it, flushed, renamed over it,
-    // the folder flushed. Any failure before the rename leaves the original
-    // as it was.
+    // 5. Replaced atomically: staged beside it, flushed, put in its place
+    // if that is still the file read in step 2, the folder flushed. A
+    // failure before then leaves what is there as it was.
     let staged = stage_key_file_owned(&target.checked, &shown, pending.payload(), Some(meta.uid()), Some(&group), mode)?;
     let mut published = false;
-    let result = publish_key_file_reporting(staged, &target.checked, &shown, true, &mut published);
+    let result = publish_key_file_reporting(staged, &target.checked, &shown, true, Some(&read), &mut published);
     let new = pending.payload().to_vec();
     if published {
         pending.commit();
@@ -2455,6 +2481,14 @@ fn run_protect(
     output: ProtectOutput,
     expected_fingerprint: Option<[u8; FINGERPRINT_LEN]>,
 ) -> Result<(), String> {
+    let sealed = matches!(source, DekSource::EnvelopeStdin | DekSource::EnvelopeFile(_));
+    // As in `run_wrap`: a plaintext secret, for a service the policy opted
+    // into sealed ones only (delivery.require_signed_secrets).
+    if !sealed {
+        if let Some(refusal) = admin::refuse_plaintext_secret(&service_name, &secret_name) {
+            return Err(format!("{} ({})", refusal.message, status_name(refusal.status)));
+        }
+    }
     // Every check that needs nothing secret, first.
     let target = match output {
         ProtectOutput::KeyFile { key_file_path, force, group } => {
@@ -2465,20 +2499,39 @@ fn run_protect(
     let name_c = validate_secret_name(&secret_name)?;
     let service_c = prepare_service(&mut service_name)?;
 
-    let wrapped = {
+    // Dropping `pending` on a failure below records nothing: the sealed
+    // secret may be delivered again.
+    let (wrapped, pending) = if sealed {
+        let bytes = read_delivery(&source, "--secret-envelope-file", "the sealed secret", admin::MAX_SEALED_SECRET_LEN)?;
+        let (wrapped, pending) = admin::wrap_from_sealed_secret(&service_name, &secret_name, &bytes)
+            .map_err(|e| format!("the sealed secret was not accepted: {}; nothing was written", describe_admin_error(&e)))?;
+        (wrapped, Some(pending))
+    } else {
         // As in `run_wrap`: the plaintext lives only in the locked scratch
         // buffer, zeroed when this block ends.
         let mut scratch = SecretScratch::new();
         let secret = load_secret(&source, base64, &mut scratch)?;
-        wrap_secret(&service_c, &service_name, &name_c, secret)?
+        (wrap_secret(&service_c, &service_name, &name_c, secret)?, None)
+    };
+    // Once the payload is out: records the sealed secret as accepted.
+    let commit = |to: &str| match pending {
+        None => Ok(()),
+        Some(pending) => pending.commit().map_err(|e| {
+            format!(
+                "the protected secret was written to {to}, but the sealed secret was not recorded as accepted, so it could be \
+                 delivered again until it expires: {}",
+                describe_admin_error(&e)
+            )
+        }),
     };
 
-    let used_fingerprint =
-        confirm_fingerprint(&wrapped, expected_fingerprint, &service_name, "hkdfguard_wrap_secret", "the secret")?;
+    let function = if sealed { "the wrap from the sealed secret" } else { "hkdfguard_wrap_secret" };
+    let used_fingerprint = confirm_fingerprint(&wrapped, expected_fingerprint, &service_name, function, "the secret")?;
     let fingerprint = fingerprint_line(&used_fingerprint, expected_fingerprint.is_some());
     match target {
         Some(target) => {
             let access = write_key_file(&target, &wrapped)?;
+            commit(&target.shown)?;
             report(
                 "the protected secret was written",
                 &format!(
@@ -2498,6 +2551,7 @@ fn run_protect(
             // be written, nothing was produced.
             write_stdout(encoded)
                 .map_err(|e| format!("could not write the protected secret to standard output: {e}; nothing was stored"))?;
+            commit("standard output")?;
             eprintln!(
                 "protected secret printed as base64 ({} bytes wrapped, service \"{service_name}\", secret \"{secret_name}\"). \
                  Store it where only root or a deployer can write: anyone who can replace it, and can wrap under \
@@ -2807,7 +2861,184 @@ fn stage_key_file_owned(
 // that follow the rename, so none of them failing leaves it intact on the
 // disk.
 fn publish_key_file(staged: StagedKeyFile, path: &Path, shown: &str, force: bool) -> Result<Option<String>, String> {
-    publish_key_file_reporting(staged, path, shown, force, &mut false)
+    publish_key_file_reporting(staged, path, shown, force, None, &mut false)
+}
+
+// The key file `rewrap` read, which the re-wrapped one may replace.
+struct ReadKeyFile<'a> {
+    dev: u64,
+    ino: u64,
+    bytes: &'a [u8],
+}
+
+impl ReadKeyFile<'_> {
+    // Whether `name` in `dir` is still that file, holding those bytes.
+    fn is_still_at(&self, dir: &File, name: &CStr) -> std::io::Result<bool> {
+        let file = open_at(dir, name, libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY, 0)?;
+        let meta = file.metadata()?;
+        if (meta.dev(), meta.ino()) != (self.dev, self.ino) {
+            return Ok(false);
+        }
+        let mut now = Vec::with_capacity(self.bytes.len() + 1);
+        file.take(self.bytes.len() as u64 + 1).read_to_end(&mut now)?;
+        Ok(now == self.bytes)
+    }
+}
+
+fn changed_meanwhile(shown: &str) -> String {
+    format!(
+        "{shown} was changed, replaced or removed by something else while it was being re-wrapped; it was left as it is \
+         now. If it holds a new key file that still needs re-wrapping, run rewrap again"
+    )
+}
+
+fn not_compared(shown: &str, e: &std::io::Error) -> String {
+    format!("{shown} could not be compared with the key file that was read ({e}); it was not replaced")
+}
+
+// Exchanges what `a` and `b` in `dir` name, in one step: both names exist
+// throughout.
+fn exchange_at(dir: &File, a: &CStr, b: &CStr) -> std::io::Result<()> {
+    #[cfg(test)]
+    if test_hooks::exchange_unsupported() {
+        return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+    }
+    // SAFETY: a valid descriptor and NUL-terminated names.
+    if unsafe { libc::renameat2(dir.as_raw_fd(), a.as_ptr(), dir.as_raw_fd(), b.as_ptr(), libc::RENAME_EXCHANGE) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+// Holds back the signals `RemoveOnSignal` handles while it lives; one that
+// arrives meanwhile is delivered when it is dropped.
+struct SignalsHeld {
+    before: libc::sigset_t,
+}
+
+impl SignalsHeld {
+    fn hold() -> Self {
+        // SAFETY: an all-zero `sigset_t` is valid storage for sigemptyset
+        // and pthread_sigmask to fill; both sets live for the calls. None
+        // of these can fail with these arguments.
+        unsafe {
+            let mut held: libc::sigset_t = std::mem::zeroed();
+            let mut before: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut held);
+            for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+                libc::sigaddset(&mut held, signal);
+            }
+            libc::pthread_sigmask(libc::SIG_BLOCK, &held, &mut before);
+            SignalsHeld { before }
+        }
+    }
+}
+
+impl Drop for SignalsHeld {
+    fn drop(&mut self) {
+        // SAFETY: the mask pthread_sigmask returned in `hold`; no old one
+        // is asked for.
+        unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &self.before, std::ptr::null_mut()) };
+    }
+}
+
+// Puts the staged `file` at `name` in place of the file `read` describes,
+// and of no other. rename(2) can't compare, and destroys what it replaces.
+// So the two names are exchanged, which destroys nothing, and the file
+// that came out is compared: if it is not the one that was read, it is
+// newer, and goes back (`put_back`). No lock is involved, so this holds
+// whatever wrote the newer file, and nobody can block it by holding one.
+//
+// On success the old file has lost its name, as after a rename. On failure
+// `name` holds what something else put there, except where the message
+// says otherwise.
+//
+// Once exchanged, the temporary name may be a newer key file's only one,
+// so from just before then a signal must not remove it: `interrupted` is
+// let go, and the signals wait until the names are settled.
+//
+// A filesystem that can't exchange names (EINVAL; ENOSYS from a kernel or
+// sandbox without the call) gets a plain rename, straight after the
+// caller's comparison: only there is a file that lands between the two
+// still overwritten.
+#[allow(clippy::too_many_arguments)]
+fn replace_only_over(
+    read: &ReadKeyFile,
+    dir: &File,
+    name: &CStr,
+    temp_name: &CStr,
+    file: &File,
+    shown: &str,
+    temp: &Path,
+    interrupted: &mut Option<RemoveOnSignal>,
+) -> Result<(), String> {
+    #[cfg(test)]
+    test_hooks::before_exchange(temp);
+    let _held = SignalsHeld::hold();
+    drop(interrupted.take());
+    if let Err(e) = exchange_at(dir, temp_name, name) {
+        let result = match e.raw_os_error() {
+            Some(libc::EINVAL | libc::ENOSYS) => {
+                // SAFETY: a valid descriptor and NUL-terminated names.
+                if unsafe { libc::renameat(dir.as_raw_fd(), temp_name.as_ptr(), dir.as_raw_fd(), name.as_ptr()) } == 0 {
+                    return Ok(());
+                }
+                format!("failed to replace {shown}: {}", std::io::Error::last_os_error())
+            }
+            Some(libc::ENOENT) => changed_meanwhile(shown),
+            _ => format!("failed to replace {shown}: {e}"),
+        };
+        remove_created_at(dir, temp_name, file);
+        return Err(result);
+    }
+    #[cfg(test)]
+    test_hooks::after_exchange(temp);
+
+    let why = match read.is_still_at(dir, temp_name) {
+        Ok(true) => {
+            // The old file, just confirmed. If its name can't be removed,
+            // the caller finds it still has one and warns.
+            // SAFETY: a valid descriptor and a NUL-terminated name.
+            unsafe { libc::unlinkat(dir.as_raw_fd(), temp_name.as_ptr(), 0) };
+            return Ok(());
+        }
+        Ok(false) => changed_meanwhile(shown),
+        Err(e) => not_compared(shown, &e),
+    };
+    match put_back(dir, name, temp_name, file) {
+        Ok(()) => Err(why),
+        Err(e) => Err(format!(
+            "{shown} was replaced by something else just as the re-wrapped file took its name, and the newer file could \
+             not be put back ({e}). It may be the only copy of a new key: look for it at {}, and check it and {shown} \
+             before using or deleting either",
+            temp.display()
+        )),
+    }
+}
+
+// How many newer key files in a row `put_back` gives way to.
+const PUT_BACK_ATTEMPTS: usize = 16;
+
+// After an exchange that put `file` at `name` and moved a newer file to
+// `temp_name`: exchanges them back, and removes `file`. If what comes out
+// is not what this run last put at `name`, something newer still had
+// landed there, so that goes back in turn, and the one it had replaced is
+// removed. Until it succeeds nothing is removed, so an error leaves the
+// newer file at one of the two names.
+fn put_back(dir: &File, name: &CStr, temp_name: &CStr, file: &File) -> std::io::Result<()> {
+    let mut placed = file.try_clone()?;
+    for _ in 0..PUT_BACK_ATTEMPTS {
+        // Held open, so that its inode number can't be another file's.
+        let newer = open_at(dir, temp_name, libc::O_PATH | libc::O_NOFOLLOW, 0)?;
+        exchange_at(dir, temp_name, name)?;
+        if is_file_at(&placed, dir, temp_name) {
+            dir.sync_all()?;
+            remove_created_at(dir, temp_name, &placed);
+            return Ok(());
+        }
+        placed = newer;
+    }
+    Err(std::io::Error::other("it kept being replaced"))
 }
 
 // `publish_key_file`, setting `published` once the new key file has taken
@@ -2818,19 +3049,26 @@ fn publish_key_file(staged: StagedKeyFile, path: &Path, shown: &str, force: bool
 // The staged name must still be the file this run wrote: one replaced in
 // between -- the folder's owner can -- is refused and left alone, and
 // nothing is published. Once named, the key file must still be that file.
+//
+// With `only_over`, the file replaced must be the one it describes:
+// `rewrap` spends a while in the provider, and a `wrap --force` that lands
+// meanwhile has put a newer DEK there, which the old one must not
+// overwrite. It is compared before anything is replaced, and again by
+// `replace_only_over`, for a file that lands after the first comparison.
 fn publish_key_file_reporting(
     staged: StagedKeyFile,
     path: &Path,
     shown: &str,
     force: bool,
+    only_over: Option<&ReadKeyFile>,
     published: &mut bool,
 ) -> Result<Option<String>, String> {
-    // `_interrupted` is held to the end: by then the temporary name is gone.
-    let StagedKeyFile { dir, folder, name, temp_name, file, temp, interrupted: _interrupted } = staged;
+    // `interrupted` is held to the end: by then the temporary name is gone.
+    // (`replace_only_over` lets go of it sooner.)
+    let StagedKeyFile { dir, folder, name, temp_name, file, temp, interrupted } = staged;
+    let mut interrupted = Some(interrupted);
     #[cfg(test)]
     test_hooks::before_publish(&temp);
-    #[cfg(not(test))]
-    let _ = &temp;
     let fail = |e: String| {
         remove_created_at(&dir, &temp_name, &file);
         Err(e)
@@ -2858,7 +3096,19 @@ fn publish_key_file_reporting(
         None
     };
 
-    if replacing {
+    if let Some(read) = only_over {
+        let unchanged = if replacing { read.is_still_at(&dir, &name) } else { Ok(false) };
+        match unchanged {
+            Ok(true) => {}
+            Ok(false) => return fail(changed_meanwhile(shown)),
+            Err(e) => return fail(not_compared(shown, &e)),
+        }
+        if let Err(e) = replace_only_over(read, &dir, &name, &temp_name, &file, shown, &temp, &mut interrupted) {
+            // Only if the newer file could not be put back.
+            *published = is_file_at(&file, &dir, &name);
+            return Err(e);
+        }
+    } else if replacing {
         // SAFETY: a valid descriptor and NUL-terminated names.
         if unsafe { libc::renameat(dir.as_raw_fd(), temp_name.as_ptr(), dir.as_raw_fd(), name.as_ptr()) } != 0 {
             return fail(format!("failed to replace {shown}: {}", std::io::Error::last_os_error()));
@@ -2963,7 +3213,7 @@ fn run(command: Command) -> Result<(), String> {
 const KNOWN_FLAGS: &[&str] = &[
     "--service-name", "-sn", "--key-file-path", "-kf", "--dek-stdin", "--dek-file", "--dek-envelope-stdin",
     "--dek-envelope-file", "--force", "-f", "--group", "-g", "--fingerprint", "-fp", "--secret-name", "-sid",
-    "--secret-stdin", "--secret-file", "--base64", "--stdout", "--algorithm", "-alg", "--value", "-v", "--value-stdin",
+    "--secret-stdin", "--secret-file", "--secret-envelope-stdin", "--secret-envelope-file", "--base64", "--stdout", "--algorithm", "-alg", "--value", "-v", "--value-stdin",
     "--value-file", "--purpose", "--aad-hex", "--raw", "--public-key-out", "--private-key-out", "--public-key", "--to",
     "--to-fingerprint", "--expires-in", "--out", "--sign-key", "--unsigned", "--signer-public-key", "--message-out",
     "--mu-out", "--envelope", "--signature", "--previous",
@@ -3249,6 +3499,15 @@ fn describe_admin_error(e: &admin::AdminError) -> String {
 // owner and mode are not checked: what it holds is public or ciphertext,
 // and a signature or a pinned fingerprint is what authenticates it.
 fn read_public_file(flag: &str, path: &str, max_len: usize) -> Result<Vec<u8>, String> {
+    let bytes = read_public_prefix(flag, path, max_len + 1)?;
+    if bytes.len() > max_len {
+        return Err(format!("{flag} {path} is longer than {max_len} bytes"));
+    }
+    Ok(bytes)
+}
+
+// The first `limit` bytes of such a file, or all of a shorter one.
+fn read_public_prefix(flag: &str, path: &str, limit: usize) -> Result<Vec<u8>, String> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY) // a FIFO must fail the regular-file check below, not block the open
@@ -3264,36 +3523,34 @@ fn read_public_file(flag: &str, path: &str, max_len: usize) -> Result<Vec<u8>, S
     if !meta.file_type().is_file() {
         return Err(format!("{flag} {path} is not a regular file"));
     }
-    let mut bytes = Vec::with_capacity(max_len + 1);
-    file.take(max_len as u64 + 1).read_to_end(&mut bytes).map_err(|e| format!("failed to read {flag} {path}: {e}"))?;
-    if bytes.len() > max_len {
-        return Err(format!("{flag} {path} is longer than {max_len} bytes"));
-    }
+    let mut bytes = Vec::with_capacity(limit);
+    file.take(limit as u64).read_to_end(&mut bytes).map_err(|e| format!("failed to read {flag} {path}: {e}"))?;
     Ok(bytes)
 }
 
-// The envelope `wrap` was pointed at: raw bytes, at most one more than the
-// largest envelope (so one that is too long is seen to be), never base64,
-// and no trailing newline stripped. Standard input may be a pipe or a
-// file, never a terminal.
-fn read_envelope(source: &DekSource) -> Result<Vec<u8>, String> {
+// The envelope `wrap`, or the sealed secret `protect`, was pointed at: raw
+// bytes, at most one more than the largest there is (so one that is too
+// long is seen to be, and refused and audited by the library), never
+// base64, and no trailing newline stripped. Standard input may be a pipe
+// or a file, never a terminal.
+fn read_delivery(source: &DekSource, flag: &str, what: &str, max_len: usize) -> Result<Vec<u8>, String> {
     match source {
-        DekSource::EnvelopeFile(path) => read_public_file("--dek-envelope-file", path, admin::MAX_ENVELOPE_LEN + 1),
+        DekSource::EnvelopeFile(path) => read_public_prefix(flag, path, max_len + 1),
         _ => {
             // SAFETY: isatty takes a descriptor number and only inspects it.
             if unsafe { libc::isatty(libc::STDIN_FILENO) } == 1 {
-                return Err("refusing to read the envelope from an interactive terminal: it is binary; pipe it in, or use \
-                            --dek-envelope-file <path>"
-                    .to_string());
+                return Err(format!(
+                    "refusing to read {what} from an interactive terminal: it is binary; pipe it in, or use {flag} <path>"
+                ));
             }
             // SAFETY: as in `load_dek`: descriptor 0 is open for the
             // process's lifetime, and ManuallyDrop never closes it.
             let fd0 = std::mem::ManuallyDrop::new(unsafe { File::from_raw_fd(libc::STDIN_FILENO) });
-            let mut bytes = Vec::with_capacity(admin::MAX_ENVELOPE_LEN + 2);
+            let mut bytes = Vec::with_capacity(max_len + 1);
             (&*fd0)
-                .take(admin::MAX_ENVELOPE_LEN as u64 + 1)
+                .take(max_len as u64 + 1)
                 .read_to_end(&mut bytes)
-                .map_err(|e| format!("failed to read the envelope on stdin: {e}"))?;
+                .map_err(|e| format!("failed to read {what} on stdin: {e}"))?;
             Ok(bytes)
         }
     }
@@ -3310,7 +3567,8 @@ fn require_free_output(flag: &str, path: &str) -> Result<(), String> {
 
 // Creates `path` with exactly `mode` and writes `bytes` to it. Never
 // replaces a file, and never writes through a symlink. A file that could
-// not be written in full is removed.
+// not be written in full is removed, and what was written of it zeroed
+// first: `bytes` may be a signing seed.
 fn write_new_file(flag: &str, path: &str, bytes: &[u8], mode: u32) -> Result<File, String> {
     let mut file = OpenOptions::new()
         .write(true)
@@ -3331,7 +3589,7 @@ fn write_new_file(flag: &str, path: &str, bytes: &[u8], mode: u32) -> Result<Fil
         .and_then(|()| file.write_all(bytes))
         .and_then(|()| file.sync_all());
     if let Err(e) = written {
-        remove_created_file(Path::new(path), &file);
+        destroy_created_file(Path::new(path), file);
         return Err(format!("failed to write {flag} {path}: {e}"));
     }
     Ok(file)
@@ -3571,7 +3829,7 @@ fn run_seal_dek(args: SealDekArgs) -> Result<(), String> {
 
 fn run_attach_signature(envelope: String, signature: String, out: String) -> Result<(), String> {
     require_free_output("--out", &out)?;
-    let unsigned = read_public_file("--envelope", &envelope, admin::MAX_UNSIGNED_ENVELOPE_LEN)?;
+    let unsigned = read_public_file("--envelope", &envelope, admin::MAX_UNSIGNED_SEALED_SECRET_LEN)?;
     let signature_bytes = read_public_file("--signature", &signature, admin::SIGNATURE_LEN)?;
     let signed = admin::attach_signature(&unsigned, &signature_bytes).map_err(|e| describe_admin_error(&e))?;
     write_new_file("--out", &out, &signed, 0o600)?;
@@ -3592,7 +3850,7 @@ fn run_wrap_envelope(
 ) -> Result<(), String> {
     let target = prepare_key_file_target(key_file_path, force, group)?;
     prepare_service(&mut service_name)?;
-    let envelope = read_envelope(&source)?;
+    let envelope = read_delivery(&source, "--dek-envelope-file", "the envelope", admin::MAX_ENVELOPE_LEN)?;
 
     // Every refusal carries the library's own sentence and its reason
     // code. (A service whose KEK is gone is refused when the delivery
@@ -3675,6 +3933,7 @@ fn status_name(code: c_int) -> &'static str {
         status::ENVELOPE_REPLAYED => "ENVELOPE_REPLAYED",
         status::ENVELOPE_AUTH_FAILED => "ENVELOPE_AUTH_FAILED",
         status::SIGNED_DELIVERY_REQUIRED => "SIGNED_DELIVERY_REQUIRED",
+        status::ENVELOPE_WRONG_SECRET => "ENVELOPE_WRONG_SECRET",
         _ => "ERROR",
     }
 }
@@ -3932,9 +4191,8 @@ fn main() -> ExitCode {
     // Before anything is read: this process holds a plaintext DEK, so it
     // must not be dumpable or debuggable by other processes of the same
     // user. Refuse to run rather than handle a DEK unprotected. The strict
-    // flag, as the Windows tool passes: on Linux it adds no check
-    // (PR_SET_DUMPABLE 0 already bars same-user ptrace), but the three
-    // tools should ask for the same thing.
+    // flag, as the Windows tool passes: on Linux it also refuses a process
+    // that is being traced already, or can't tell (no /proc).
     let rc = hkdfguard_harden_process_with_flags(harden_flags::REQUIRE_PROTECTED_SIGNATURE);
     if rc != status::OK {
         eprintln!("error: {}; refusing to handle key material", describe_status(rc));
@@ -3981,6 +4239,42 @@ mod test_hooks {
     thread_local! {
         static BEFORE_PUBLISH: RefCell<Option<Hook>> = RefCell::new(None);
         static SIGNING_KEY_WRITTEN: RefCell<Option<Hook>> = RefCell::new(None);
+        static BEFORE_EXCHANGE: RefCell<Option<Hook>> = RefCell::new(None);
+        static AFTER_EXCHANGE: RefCell<Option<Hook>> = RefCell::new(None);
+        static EXCHANGE_UNSUPPORTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Runs `hook` with the staged file's path when the next `rewrap` on
+    /// this thread has compared the key file and is about to replace it.
+    pub(super) fn set_before_exchange(hook: impl FnOnce(&Path) + 'static) {
+        BEFORE_EXCHANGE.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(super) fn before_exchange(temp: &Path) {
+        if let Some(hook) = BEFORE_EXCHANGE.with(|h| h.borrow_mut().take()) {
+            hook(temp);
+        }
+    }
+
+    /// Runs `hook` with the staged file's path, which by then names the
+    /// file that was replaced, straight after the exchange.
+    pub(super) fn set_after_exchange(hook: impl FnOnce(&Path) + 'static) {
+        AFTER_EXCHANGE.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(super) fn after_exchange(temp: &Path) {
+        if let Some(hook) = AFTER_EXCHANGE.with(|h| h.borrow_mut().take()) {
+            hook(temp);
+        }
+    }
+
+    /// Whether this thread's exchanges fail as on a filesystem without them.
+    pub(super) fn set_exchange_unsupported(unsupported: bool) {
+        EXCHANGE_UNSUPPORTED.with(|u| u.set(unsupported));
+    }
+
+    pub(super) fn exchange_unsupported() -> bool {
+        EXCHANGE_UNSUPPORTED.with(|u| u.get())
     }
 
     /// Runs `hook` with the staged temporary file's path when the next
@@ -4616,6 +4910,18 @@ mod tests {
         let moved = base.join("moved.key");
         remove_created_file(&moved, &file);
         assert!(!moved.exists(), "the created file itself is removed");
+    }
+
+    // A second name shows what is left in the file once the first is gone.
+    #[test]
+    fn a_created_secret_file_is_zeroed_before_it_is_removed() {
+        let dir = private_tempdir();
+        let (path, other) = (dir.path().join("signer.key"), dir.path().join("other-name"));
+        let file = write_new_file("--private-key-out", path.to_str().unwrap(), &[0x5a; 100], 0o600).unwrap();
+        fs::hard_link(&path, &other).unwrap();
+        destroy_created_file(&path, file);
+        assert!(!path.exists());
+        assert_eq!(fs::read(&other).unwrap(), [0u8; 100]);
     }
 
     #[test]
@@ -5886,19 +6192,20 @@ mod tests {
             (status::ENVELOPE_REPLAYED, "ENVELOPE_REPLAYED"),
             (status::ENVELOPE_AUTH_FAILED, "ENVELOPE_AUTH_FAILED"),
             (status::SIGNED_DELIVERY_REQUIRED, "SIGNED_DELIVERY_REQUIRED"),
+            (status::ENVELOPE_WRONG_SECRET, "ENVELOPE_WRONG_SECRET"),
         ] {
             assert_eq!(status_name(code), name);
             assert!(!describe_status(code).starts_with("unknown"), "{name} has no description");
         }
         // The band's reserved codes name nothing.
-        for code in -143..=-139 {
+        for code in -143..=-140 {
             assert_eq!(status_name(code), "ERROR");
             assert!(describe_status(code).starts_with("unknown"));
         }
         let e = admin::AdminError { status: status::ENVELOPE_REPLAYED, message: "envelope 00 was refused".into() };
         assert_eq!(
             describe_admin_error(&e),
-            "envelope 00 was refused (ENVELOPE_REPLAYED: the envelope was accepted before, or is older than one that was)"
+            "envelope 00 was refused (ENVELOPE_REPLAYED: it was accepted before, or is older than one that was)"
         );
     }
 
@@ -6005,6 +6312,177 @@ mod tests {
                 assert!(!path_is_taken(&key), "nothing published");
             }
         }
+    }
+
+    // A re-wrapped key file replaces the one that was read and nothing
+    // else: not a newer one, not the same file rewritten in place, and a
+    // name that is gone is not brought back.
+    #[test]
+    fn a_rewrapped_key_file_replaces_only_the_file_it_was_made_from() {
+        // What happens meanwhile, and what is at the path afterwards.
+        type Case = (&'static str, Option<fn(&Path)>, Option<&'static [u8]>);
+        let changes: [Case; 4] = [
+            ("nothing", None, Some(b"re-wrapped old DEK")),
+            ("replaced", Some(|key| rename_new_over(key, b"a newer DEK's file")), Some(b"a newer DEK's file")),
+            ("rewritten", Some(|key| fs::write(key, b"THE OLD KEY FILE").unwrap()), Some(b"THE OLD KEY FILE")),
+            ("removed", Some(|key| fs::remove_file(key).unwrap()), None),
+        ];
+        for (what, change, left) in changes {
+            let dir = private_tempdir();
+            let key = fs::canonicalize(dir.path()).unwrap().join("wrapped.key");
+            write_key(&key, b"the old key file", false).unwrap();
+            let meta = fs::metadata(&key).unwrap();
+            let read = ReadKeyFile { dev: meta.dev(), ino: meta.ino(), bytes: b"the old key file" };
+            let staged = stage_key_file(&key, "wrapped.key", b"re-wrapped old DEK", None, KEY_FILE_MODE).unwrap();
+            if let Some(change) = change {
+                let key = key.clone();
+                test_hooks::set_before_publish(move |_| change(&key));
+            }
+            let mut published = false;
+            let result = publish_key_file_reporting(staged, &key, "wrapped.key", true, Some(&read), &mut published);
+            assert_eq!(result.is_ok(), change.is_none(), "{what}: {result:?}");
+            assert_eq!(published, change.is_none(), "{what}: event 1016 is written only if published");
+            assert_eq!(fs::read(&key).ok().as_deref(), left, "{what}");
+            assert_only(dir.path(), if left.is_some() { &["wrapped.key"] } else { &[] });
+        }
+    }
+
+    // Publishes `new` as `rewrap` would over the key file at `key`, which
+    // it reads now.
+    fn rewrap_over(key: &Path, new: &[u8], published: &mut bool) -> Result<Option<String>, String> {
+        let bytes = fs::read(key).unwrap();
+        let meta = fs::metadata(key).unwrap();
+        let read = ReadKeyFile { dev: meta.dev(), ino: meta.ino(), bytes: &bytes };
+        let staged = stage_key_file(key, "wrapped.key", new, None, KEY_FILE_MODE).unwrap();
+        publish_key_file_reporting(staged, key, "wrapped.key", true, Some(&read), published)
+    }
+
+    fn old_key_file(dir: &tempfile::TempDir) -> PathBuf {
+        let key = fs::canonicalize(dir.path()).unwrap().join("wrapped.key");
+        write_key(&key, b"the old key file", false).unwrap();
+        key
+    }
+
+    // L-2: a key file that lands after the comparison, when nothing but
+    // the replacement itself is left to do, is not overwritten either.
+    #[test]
+    fn a_key_file_that_lands_after_the_comparison_is_put_back() {
+        type Case = (&'static str, fn(&Path), Option<&'static [u8]>);
+        let changes: [Case; 3] = [
+            ("replaced", |key| rename_new_over(key, b"a newer DEK's file"), Some(b"a newer DEK's file")),
+            ("rewritten", |key| fs::write(key, b"THE OLD KEY FILE").unwrap(), Some(b"THE OLD KEY FILE")),
+            ("removed", |key| fs::remove_file(key).unwrap(), None),
+        ];
+        for (what, change, left) in changes {
+            let dir = private_tempdir();
+            let key = old_key_file(&dir);
+            let at = key.clone();
+            test_hooks::set_before_exchange(move |_| change(&at));
+            let mut published = false;
+            let err = rewrap_over(&key, b"re-wrapped old DEK", &mut published).unwrap_err();
+            assert!(err.contains("while it was being re-wrapped"), "{what}: {err}");
+            assert!(!published, "{what}");
+            assert_eq!(fs::read(&key).ok().as_deref(), left, "{what}");
+            assert_only(dir.path(), if left.is_some() { &["wrapped.key"] } else { &[] });
+        }
+    }
+
+    // And one that lands while the first is being put back wins over both.
+    #[test]
+    fn the_newest_of_several_key_files_that_land_is_the_one_kept() {
+        let dir = private_tempdir();
+        let key = old_key_file(&dir);
+        let (first, second) = (key.clone(), key.clone());
+        test_hooks::set_before_exchange(move |_| rename_new_over(&first, b"newer"));
+        test_hooks::set_after_exchange(move |_| rename_new_over(&second, b"newest"));
+        let mut published = false;
+        rewrap_over(&key, b"re-wrapped old DEK", &mut published).unwrap_err();
+        assert!(!published);
+        assert_eq!(fs::read(&key).unwrap(), b"newest");
+        assert_only(dir.path(), &["wrapped.key"]);
+    }
+
+    // A newer key file that can't be put back is kept, and the message
+    // says where.
+    #[test]
+    fn a_newer_key_file_that_cannot_be_put_back_is_kept_and_named() {
+        let dir = private_tempdir();
+        let key = old_key_file(&dir);
+        let at = key.clone();
+        test_hooks::set_before_exchange(move |_| rename_new_over(&at, b"a newer DEK's file"));
+        let kept: std::rc::Rc<std::cell::RefCell<PathBuf>> = Default::default();
+        let temp = kept.clone();
+        test_hooks::set_after_exchange(move |t| {
+            *temp.borrow_mut() = t.to_path_buf();
+            test_hooks::set_exchange_unsupported(true);
+        });
+        let mut published = false;
+        let result = rewrap_over(&key, b"re-wrapped old DEK", &mut published);
+        test_hooks::set_exchange_unsupported(false);
+        let (err, kept) = (result.unwrap_err(), kept.borrow().clone());
+        assert!(err.contains("could not be put back") && err.contains(kept.to_str().unwrap()), "{err}");
+        assert!(published, "the re-wrapped file does have the name");
+        assert_eq!(fs::read(&kept).unwrap(), b"a newer DEK's file");
+        assert_eq!(fs::read(&key).unwrap(), b"re-wrapped old DEK");
+    }
+
+    // A signal while the names are exchanged must not remove the temporary
+    // name, which may then be a newer key file's only one.
+    #[test]
+    fn nothing_is_removed_by_a_signal_once_the_names_are_exchanged() {
+        let dir = private_tempdir();
+        let key = old_key_file(&dir);
+        let ran = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen = ran.clone();
+        test_hooks::set_after_exchange(move |temp| {
+            // SAFETY: valid storage, filled by the calls; a null set only
+            // asks for the current mask.
+            unsafe {
+                let mut mask: libc::sigset_t = std::mem::zeroed();
+                libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &mut mask);
+                for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+                    assert_eq!(libc::sigismember(&mask, signal), 1);
+                }
+            }
+            // Another test may have armed its own by now, but not this one.
+            let armed = STAGED_TEMP.load(std::sync::atomic::Ordering::SeqCst);
+            if !armed.is_null() {
+                // SAFETY: a non-null STAGED_TEMP is never freed.
+                let armed = unsafe { CStr::from_ptr(armed) };
+                assert_ne!(armed.to_bytes(), temp.as_os_str().as_encoded_bytes());
+            }
+            seen.set(true);
+        });
+        assert_eq!(rewrap_over(&key, b"re-wrapped old DEK", &mut false).unwrap(), None, "and the old file was overwritten");
+        assert!(ran.get());
+        // SAFETY: as above.
+        unsafe {
+            let mut mask: libc::sigset_t = std::mem::zeroed();
+            libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &mut mask);
+            assert_eq!(libc::sigismember(&mask, libc::SIGTERM), 0, "the mask is restored");
+        }
+    }
+
+    // Where names can't be exchanged, the file is replaced all the same.
+    #[test]
+    fn without_an_exchange_the_key_file_is_replaced_by_a_rename() {
+        let dir = private_tempdir();
+        let key = old_key_file(&dir);
+        test_hooks::set_exchange_unsupported(true);
+        let mut published = false;
+        let result = rewrap_over(&key, b"re-wrapped old DEK", &mut published);
+        test_hooks::set_exchange_unsupported(false);
+        assert_eq!(result.unwrap(), None);
+        assert!(published);
+        assert_eq!(fs::read(&key).unwrap(), b"re-wrapped old DEK");
+        assert_only(dir.path(), &["wrapped.key"]);
+    }
+
+    // A new file renamed over `path`, as `wrap --force` in another process.
+    fn rename_new_over(path: &Path, payload: &[u8]) {
+        let new = path.with_extension("new");
+        fs::write(&new, payload).unwrap();
+        fs::rename(&new, path).unwrap();
     }
 
     // F17: publishing happens in the folder that was checked, through its

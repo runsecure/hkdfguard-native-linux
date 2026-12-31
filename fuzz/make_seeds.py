@@ -235,6 +235,42 @@ def unwrap_dek():
     return seeds
 
 
+def rewrap_dek():
+    body_genuine = variant(0, 3)
+
+    def body_raw(b):
+        return variant(1, 3) + blob(b)
+
+    def body_patched(ops, truncate, extend):
+        return variant(2, 3) + patches(ops) + option(None if truncate is None else u16(truncate)) + blob(extend)
+
+    whole, null = variant(0, 4), variant(1, 4)
+
+    def not_positive(n):
+        return variant(2, 4) + u16(n)
+
+    def overlapping(at):
+        return variant(3, 4) + u16(at)
+
+    good = call(284)
+    seeds = {}
+    for name, cap, out_null, out_len_null in calls(284):
+        seeds[f"buffer-{name}"] = service("fuzz") + body_genuine + call(cap, out_null, out_len_null) + whole
+    for name, svc in service_strings():
+        seeds[f"service-{name}"] = svc + body_genuine + good + whole
+    for name, ops, truncate, extend in payload_edits():
+        seeds[f"payload-{name}"] = service("fuzz") + body_patched(ops, truncate, extend) + good + whole
+    for name, raw in RAW_PAYLOADS:
+        seeds[f"raw-{name}"] = service("fuzz") + body_raw(raw) + good + whole
+    seeds["payload-null"] = service("fuzz") + body_genuine + good + null
+    for n in (0, 1, 65535):
+        seeds[f"payload-length-minus-{n}"] = service("fuzz") + body_genuine + good + not_positive(n)
+    for at in (0, 1, 100):
+        seeds[f"overlapping-at-{at}"] = service("fuzz") + body_genuine + good + overlapping(at)
+    seeds["everything-wrong"] = service("null") + body_raw(b"") + call(-1, True, True) + null
+    return seeds
+
+
 def unwrap_secret():
     body_genuine, body_dek = variant(0, 4), variant(1, 4)
 
@@ -694,13 +730,13 @@ def aead_threads():
 # ---- envelope delivery ----
 
 
-def envelope():
-    """The spec's envelope vectors (docs/specs/dek-delivery-v1-vectors.json),
-    as they are: the target takes raw bytes. Every valid envelope, and
-    every invalid one with the reason it is refused for in its name."""
+def delivery_vectors(file):
+    """A spec's delivery vectors, as they are: the targets take raw bytes.
+    Every valid delivery, and every invalid one with the reason it is
+    refused for in its name."""
     import json
 
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "docs", "specs", "dek-delivery-v1-vectors.json")
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "docs", "specs", file)
     with open(path) as f:
         vectors = json.load(f)
     seeds = {f"valid-{case['name']}": bytes.fromhex(case["envelope"]) for case in vectors["valid"]}
@@ -710,8 +746,17 @@ def envelope():
     return seeds
 
 
+def envelope():
+    return delivery_vectors("dek-delivery-v1-vectors.json")
+
+
+def sealed_secret():
+    return delivery_vectors("secret-delivery-v1-vectors.json")
+
+
 TARGETS = {
     "unwrap_dek": unwrap_dek,
+    "rewrap_dek": rewrap_dek,
     "unwrap_secret": unwrap_secret,
     "wrap_round_trip": wrap_round_trip,
     "wrap_secret_round_trip": wrap_secret_round_trip,
@@ -723,14 +768,16 @@ TARGETS = {
     "encrypt_round_trip": encrypt_round_trip,
     "aead_threads": aead_threads,
     "envelope": envelope,
+    "sealed_secret": sealed_secret,
 }
 
 # libFuzzer's default: a longer input is never run.
 MAX_SEED_LEN = 4096
 # Targets whose inputs are longer, and are run with this -max_len
 # (fuzz/campaign.sh and fuzz/replay-seeds.sh pass it): an envelope is up
-# to 9047 bytes, and one byte more is the first length that is too long.
-MAX_SEED_LEN_FOR = {"envelope": 9100}
+# to 9047 bytes and a sealed secret 9338, and one byte more is the first
+# length that is too long.
+MAX_SEED_LEN_FOR = {"envelope": 9100, "sealed_secret": 9400}
 # Below an `Input`'s smallest encoding the harness skips the input unseen;
 # trailing zeros decode to nothing, so every seed is padded past it.
 MIN_SEED_LEN = 64

@@ -60,12 +60,12 @@ alpine-3.24      | apk    | alpine:3.24@sha256:294b683cb724975bec92580e1e685676b
 "
 
 trim() { local s=$1; s=${s#"${s%%[![:space:]]*}"}; s=${s%"${s##*[![:space:]]}"}; printf '%s' "$s"; }
-names() { while IFS='|' read -r name _; do name=$(trim "$name"); if [ -n "$name" ]; then echo "$name"; fi; done <<<"$MATRIX"; }
-row() { while IFS='|' read -r name rest; do [ "$(trim "$name")" = "$1" ] && { echo "$rest"; return 0; }; done <<<"$MATRIX"; return 1; }
+names() { while IFS='|' read -r name _; do name=$(trim "$name"); if [[ -n "$name" ]]; then echo "$name"; fi; done <<<"$MATRIX"; }
+row() { while IFS='|' read -r name rest; do [[ "$(trim "$name")" = "$1" ]] && { echo "$rest"; return 0; }; done <<<"$MATRIX"; return 1; }
 
-if [ "${1:-}" = "--list" ]; then names; exit 0; fi
+if [[ "${1:-}" = "--list" ]]; then names; exit 0; fi
 
-if [ $# -gt 0 ]; then
+if [[ $# -gt 0 ]]; then
     SELECTED=("$@")
     for n in "${SELECTED[@]}"; do
         row "$n" >/dev/null || { echo "unknown distribution '$n'; one of:" >&2; names >&2; exit 2; }
@@ -75,13 +75,16 @@ else
 fi
 
 JOBS=${JOBS:-1}
+# A number before it reaches [[ ... -ge "$JOBS" ]], which evaluates its
+# operands as arithmetic: any other text would be read as an expression.
+[[ "$JOBS" =~ ^[1-9][0-9]*$ ]] || { echo "JOBS must be a positive integer, not '$JOBS'" >&2; exit 2; }
 # A single distribution streams its output as well as logging it.
 STREAM=0
-[ "${#SELECTED[@]}" -eq 1 ] && STREAM=1
+[[ "${#SELECTED[@]}" -eq 1 ]] && STREAM=1
 LOG_DIR=${LOG_DIR:-target/distro-tests}
 mkdir -p "$LOG_DIR"
 PLATFORM_ARGS=()
-[ -z "${PLATFORM:-}" ] || PLATFORM_ARGS=(--platform "$PLATFORM")
+[[ -z "${PLATFORM:-}" ]] || PLATFORM_ARGS=(--platform "$PLATFORM")
 
 LABEL=hkdfguard.distro-test=1
 CONTAINER_PREFIX="hkdfguard-distro-test-$$"
@@ -111,12 +114,12 @@ cleanup() {
     # signalling the group stops its docker build/run too: docker build
     # cancels, and docker run passes the signal on to the container.
     pids=$(jobs -p)
-    if [ -n "$pids" ]; then
+    if [[ -n "$pids" ]]; then
         for pid in $pids; do kill -TERM -- "-$pid" 2>/dev/null || true; done
         wait 2>/dev/null || true
     fi
     for n in "${SELECTED[@]}"; do docker rm -f "$CONTAINER_PREFIX-$n" >/dev/null 2>&1 || true; done
-    [ "${KEEP_IMAGES:-}" = 1 ] && return
+    [[ "${KEEP_IMAGES:-}" = 1 ]] && return
     for n in "${SELECTED[@]}"; do docker rmi -f "hkdfguard-distro-test:$n" >/dev/null 2>&1 || true; done
     for ref in ${NEW_BASE_IMAGES[@]+"${NEW_BASE_IMAGES[@]}"}; do
         id=$(docker image inspect --format '{{.Id}}' "$ref" 2>/dev/null) || continue
@@ -144,10 +147,10 @@ run_one() {
             --label "$LABEL" -f "docker/distros/Dockerfile.$family" -t "$tag" . &&
         docker run --rm --name "$CONTAINER_PREFIX-$name" \
             ${PLATFORM_ARGS[@]+"${PLATFORM_ARGS[@]}"} "$tag"
-    } 2>&1 | if [ "$STREAM" = 1 ]; then tee "$LOG_DIR/$name.log"; else cat >"$LOG_DIR/$name.log"; fi || rc=$?
+    } 2>&1 | if [[ "$STREAM" = 1 ]]; then tee "$LOG_DIR/$name.log"; else cat >"$LOG_DIR/$name.log"; fi || rc=$?
 
     # Done with this image whatever the result; the log has the details.
-    [ "${KEEP_IMAGES:-}" = 1 ] || docker rmi -f "$tag" >/dev/null 2>&1 || true
+    [[ "${KEEP_IMAGES:-}" = 1 ]] || docker rmi -f "$tag" >/dev/null 2>&1 || true
     return "$rc"
 }
 
@@ -155,7 +158,7 @@ echo "Testing ${#SELECTED[@]} distribution(s), $JOBS at a time; logs in $LOG_DIR
 set -m   # a process group per distribution, for cleanup to stop as a unit
 for n in "${SELECTED[@]}"; do
     rm -f "$LOG_DIR/$n.status"
-    while [ "$(jobs -rp | wc -l)" -ge "$JOBS" ]; do sleep 2; done
+    while [[ "$(jobs -rp | wc -l)" -ge "$JOBS" ]]; do sleep 2; done
     (
         start=$(date +%s)
         if run_one "$n"; then status=PASS; else status=FAIL; fi
@@ -170,8 +173,8 @@ echo "Summary:"
 failed=0
 for n in "${SELECTED[@]}"; do
     read -r status secs < "$LOG_DIR/$n.status" || { status=FAIL; secs=0; }
-    [ "$status" = PASS ] || failed=$((failed + 1))
+    [[ "$status" = PASS ]] || failed=$((failed + 1))
     printf '  %-18s %-4s %4ss  %s\n' "$n" "$status" "$secs" "$LOG_DIR/$n.log"
 done
-[ "$failed" -eq 0 ] || { echo "$failed distribution(s) failed" >&2; exit 1; }
+[[ "$failed" -eq 0 ]] || { echo "$failed distribution(s) failed" >&2; exit 1; }
 echo "All ${#SELECTED[@]} distribution(s) passed."

@@ -1,3 +1,55 @@
+hkdfguard (0.9.5-1) trixie; urgency=medium
+
+  * The pipeline package, hkdfguard-pipeline (ADR-0006): a separate
+    executable for build machines that generates a DEK in protected
+    memory, encrypts configuration values under it, and seals it to hosts
+    (ML-KEM-1024, signed with ML-DSA-87) or exports it for legacy hosts.
+    It is built from a new Cargo workspace member and is not part of these
+    packages.
+  * The library gains a `pipeline` Cargo feature for that package
+    (admin::ProtectedDek, Rust only). It is off in every distribution
+    package and in the hkdfguard CLI, and never in the C ABI: the
+    exported symbols are unchanged from 0.9.4. The header gains only a
+    reason code of the CLI's, HKDFGUARD_ERR_ENVELOPE_WRONG_SECRET (-139),
+    and corrected comments.
+  * The pkcs11 provider refuses a KEK unless the token reports that it
+    generated the key with CKM_GENERIC_SECRET_KEY_GEN
+    (CKA_KEY_GEN_MECHANISM), as every key the library makes is: a key a
+    token derives from a password passed the other checks. If your token
+    doesn't report this for the library's own keys, every operation under
+    them fails after the upgrade: test one host before the rest.
+  * The pkcs11 provider refuses a pkcs11.pin_state_dir whose path goes
+    through a link in a folder other accounts can write to.
+  * hkdfguard_harden_process_with_flags with
+    HKDFGUARD_HARDEN_REQUIRE_PROTECTED_SIGNATURE fails where
+    /proc/self/status can't be read, since whether a debugger is attached
+    can't be told: mount /proc, or call without the flag.
+  * A named secret can be delivered sealed, as a DEK can (ADR-0008;
+    docs/specs/secret-delivery-v1.md): `protect --secret-envelope-stdin`
+    and `--secret-envelope-file`. The new policy setting
+    delivery.require_signed_secrets refuses plaintext ones; a library
+    older than this refuses a policy that has it, so upgrade the library
+    before the policy. New audit event 1017.
+  * delivery.max_envelope_lifetime_seconds now limits the age of an
+    envelope, not the lifetime its sender gave it. One sealed for longer
+    than the host allows is accepted until it reaches that age, where it
+    was always refused.
+  * A key's encryption count is kept when its sessions end, however few
+    encryptions it had counted. Keys can share a count, so the warning
+    and the limit may come early, never late.
+  * The shared library states its version in an ELF note, .note.hkdfguard,
+    which the language bindings read before loading it. They can so load
+    the copy from the container overlay image or the standalone tarball,
+    which no package manager has a record of.
+  * Envelope sealing takes its protected stacks' lock rule from its
+    caller; `seal-dek` still follows [session] require_locked_memory, as
+    in 0.9.4.
+  * `rewrap` no longer overwrites a key file that `wrap --force`, or
+    anything else, puts in place at the moment it replaces the old one:
+    the newer file is kept and `rewrap` exits 1.
+
+ -- runsecure <torin@torinblair.com>  Tue, 22 Dec 2026 12:00:00 +0000
+
 hkdfguard (0.9.4-1) trixie; urgency=medium
 
   * Envelope delivery (ADR-0004; docs/specs/dek-delivery-v1.md): a DEK can

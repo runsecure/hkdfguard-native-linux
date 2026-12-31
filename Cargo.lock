@@ -215,9 +215,9 @@ dependencies = [
 
 [[package]]
 name = "ctutils"
-version = "0.4.8"
+version = "0.4.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "261af4dc7a06ea8a527a8717d8cbba3417530d6ea14e1edb3de6b67806be474f"
+checksum = "46e5308b8efe0682b61acf9a49226e64aadfad52dfe9d6e21566550b0bc3ae13"
 dependencies = [
  "cmov",
 ]
@@ -352,7 +352,7 @@ checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
 
 [[package]]
 name = "hkdfguard"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "aes-gcm",
  "base64",
@@ -373,6 +373,25 @@ dependencies = [
  "tempfile",
  "toml",
  "tss-esapi",
+ "zeroize",
+]
+
+[[package]]
+name = "hkdfguard-pipeline"
+version = "0.9.5"
+dependencies = [
+ "aes-gcm",
+ "base64ct",
+ "chacha20poly1305",
+ "hkdfguard",
+ "hmac",
+ "libc",
+ "ml-dsa",
+ "ml-kem",
+ "serde",
+ "sha2",
+ "tempfile",
+ "toml",
  "zeroize",
 ]
 
@@ -444,9 +463,9 @@ dependencies = [
 
 [[package]]
 name = "libc"
-version = "0.2.191"
+version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "libloading"

@@ -53,6 +53,32 @@ so it is much slower.
 Say in the pull request what you ran and on which architecture. The pull
 request template has a checklist for it.
 
+## Releasing
+
+Merge a pull request that bumps the version everywhere
+`packaging/check-version.sh` checks, then start the release from `main`:
+
+```sh
+gh workflow run release.yml --ref main -f version=0.9.5
+```
+
+and approve the `release` environment when asked. Don't push a `v*` tag:
+the workflow creates the signed tag and the `release/<version>` branch
+itself, after the approval, and a ruleset lets only its release app create
+`v*` tags. The whole process, its one-time setup and what to do when a run
+fails are in the README, "Releases and verifying downloads".
+
+The release scripts have tests, which CI runs in the `lint` job:
+
+```sh
+bash scripts/tests/release-tag.test.sh
+python3 -I scripts/tests/test_release_manifest.py
+bash scripts/tests/rpm-signing.test.sh     # needs rpm and gnupg
+```
+
+`scripts/release-tag.sh` is shared with `hkdfguard-dotnet`; keep the two
+copies in step.
+
 ## Adding a distribution
 
 1. Add a row to the matrix in `docker/run-distro-tests.sh`: a name, the

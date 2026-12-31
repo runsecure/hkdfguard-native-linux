@@ -1,11 +1,18 @@
 # Continuous integration: lint and supply-chain checks, the full Docker test
 # matrix (swtpm, SoftHSM2) on both architectures, and every package and
-# standalone binary build. release.yml runs this same workflow for a tag and
-# publishes what it builds.
+# standalone binary build. release.yml calls this same workflow and releases
+# what it builds, so there is one definition of "the build", not two.
 #
 # Each architecture builds on its own native runner, not under QEMU.
 # Third-party actions are pinned to commit SHAs (Dependabot keeps them
 # current: .github/dependabot.yml).
+#
+# The packages and binaries jobs pass each artifact on by id, with a SHA-256
+# digest of its files (packaging/release_manifest.py digest) computed before
+# the upload: release.yml downloads by id and checks the digest, because any
+# job in a run can delete an artifact and upload another under its name, and
+# test code runs in some of them. A matrix job's outputs are merged across
+# its legs, so each leg sets an output of its own, named for its artifact.
 name: build
 
 on:
@@ -14,12 +21,22 @@ on:
   pull_request:
   workflow_dispatch:
   workflow_call:
+    outputs:
+      packages:
+        description: 'JSON: {"packages-<distro>-<arch>": "<artifact id> <digest>"}, with "." in a name as "_"'
+        value: ${{ toJSON(jobs.packages.outputs) }}
+      binaries:
+        description: 'JSON: {"binaries-<arch>": "<artifact id> <digest>"}'
+        value: ${{ toJSON(jobs.binaries.outputs) }}
 
 permissions:
   contents: read
 
+# github.workflow is the caller's name when release.yml calls this, so a
+# release's build never shares a group with (and is never cancelled as a
+# pending run by) a push to main.
 concurrency:
-  group: build-${{ github.ref }}
+  group: build-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -31,12 +48,65 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install tpm2-tss headers
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libtss2-dev
+      - name: Install tpm2-tss headers, and rpm and gnupg for the release script tests
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libtss2-dev rpm gnupg
       - name: Install the toolchain pinned in rust-toolchain.toml
         run: rustup toolchain install
       - run: packaging/check-version.sh
+      - name: Test the release scripts
+        run: |
+          bash scripts/tests/release-tag.test.sh
+          python3 -I scripts/tests/test_release_manifest.py
+          bash scripts/tests/rpm-signing.test.sh
+          bash scripts/tests/check-shipped-binary.test.sh
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
+
+  pipeline:
+    # hkdfguard-pipeline (ADR-0006): built and tested on its own, with `-p`,
+    # so its `pipeline` feature never reaches the library the other jobs
+    # build. The end-to-end script runs the agent against a real
+    # `hkdfguard` host (wrap from the envelope, then decrypt).
+    name: pipeline package (${{ matrix.arch }})
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the toolchain pinned in rust-toolchain.toml
+        run: rustup toolchain install
+      - run: cargo clippy --locked -p hkdfguard-pipeline --all-targets -- -D warnings
+      - name: Tests (the agent needs 4 MiB of lockable memory)
+        run: |
+          echo "RLIMIT_MEMLOCK: $(ulimit -l) KiB"
+          umask 077
+          export HKDFGUARD_TEST_TMPDIR="$RUNNER_TEMP/hkdfguard-tests"
+          cargo test --locked -p hkdfguard --features pipeline --lib pipeline::
+          cargo test --locked -p hkdfguard-pipeline -- --include-ignored
+      # Needs two users: the test runs as root, and the client it starts as uid 65534, which can't enter
+      # the runner's home. So it is built in a folder of its own beneath /, and its temporary files go in
+      # another, as root trusts only folders root owns.
+      - name: The client sends nothing to another user's socket (as root)
+        run: |
+          sudo install -d -o "$(id -u)" -m 0755 /hkdfguard-agent
+          binary=$(CARGO_TARGET_DIR=/hkdfguard-agent/target cargo test --locked -p hkdfguard-pipeline --test agent --no-run --message-format=json |
+            jq -r 'select(.reason == "compiler-artifact" and .target.name == "agent" and .profile.test) | .executable')
+          tmp=$(sudo mktemp -d /hkdfguard-agent-tmp.XXXXXX)
+          sudo env HKDFGUARD_TEST_TMPDIR="$tmp" HKDFGUARD_REQUIRE_ROOT_TESTS=1 \
+            "$binary" --exact a_client_sends_nothing_to_another_user_s_socket
+      - name: End to end against a hkdfguard host
+        run: HKDFGUARD_TEST_TMPDIR="$RUNNER_TEMP/hkdfguard-e2e" scripts/pipeline-e2e.sh
+      - name: The pipeline binary links no provider library
+        run: |
+          cargo build --locked --release -p hkdfguard-pipeline
+          if ldd target/release/hkdfguard-pipeline | grep -Ei 'tss2|pkcs11|softhsm'; then
+            echo "error: hkdfguard-pipeline links a provider library" >&2
+            exit 1
+          fi
 
   deny:
     name: cargo deny
@@ -75,8 +145,22 @@ jobs:
       fail-fast: false
       matrix:
         # Keep in step with the target table in packaging/build-packages.sh.
+        # release_manifest.py reads the same table, and a release fails unless
+        # every target's artifact is listed below.
         distro: [debian, ubuntu24.04, el10, al2023, sles16]
         arch: [amd64, arm64]
+    # One per leg ("<artifact id> <digest>"); see the top of this file.
+    outputs:
+      packages-debian-amd64: ${{ steps.handoff.outputs.packages-debian-amd64 }}
+      packages-debian-arm64: ${{ steps.handoff.outputs.packages-debian-arm64 }}
+      packages-ubuntu24_04-amd64: ${{ steps.handoff.outputs.packages-ubuntu24_04-amd64 }}
+      packages-ubuntu24_04-arm64: ${{ steps.handoff.outputs.packages-ubuntu24_04-arm64 }}
+      packages-el10-amd64: ${{ steps.handoff.outputs.packages-el10-amd64 }}
+      packages-el10-arm64: ${{ steps.handoff.outputs.packages-el10-arm64 }}
+      packages-al2023-amd64: ${{ steps.handoff.outputs.packages-al2023-amd64 }}
+      packages-al2023-arm64: ${{ steps.handoff.outputs.packages-al2023-arm64 }}
+      packages-sles16-amd64: ${{ steps.handoff.outputs.packages-sles16-amd64 }}
+      packages-sles16-arm64: ${{ steps.handoff.outputs.packages-sles16-arm64 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -86,11 +170,25 @@ jobs:
         env:
           DISTROS: ${{ matrix.distro }}
           ARCHES: ${{ matrix.arch }}
+      # Just before the upload, so the digest is of exactly what is uploaded.
+      - name: Digest the packages
+        id: digest
+        env:
+          DIR: dist/packages/${{ matrix.distro }}-${{ matrix.arch }}
+        run: echo "digest=$(python3 -I packaging/release_manifest.py digest "$DIR")" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
         with:
           name: packages-${{ matrix.distro }}-${{ matrix.arch }}
           path: dist/packages/${{ matrix.distro }}-${{ matrix.arch }}/
           if-no-files-found: error
+      - name: Pass the artifact on by id and digest
+        id: handoff
+        env:
+          NAME: packages-${{ matrix.distro }}-${{ matrix.arch }}
+          ID: ${{ steps.upload.outputs.artifact-id }}
+          DIGEST: ${{ steps.digest.outputs.digest }}
+        run: echo "${NAME//./_}=$ID $DIGEST" >> "$GITHUB_OUTPUT"
 
   binaries:
     name: standalone binaries (${{ matrix.arch }})
@@ -100,6 +198,9 @@ jobs:
       fail-fast: false
       matrix:
         arch: [amd64, arm64]
+    outputs:
+      binaries-amd64: ${{ steps.handoff.outputs.binaries-amd64 }}
+      binaries-arm64: ${{ steps.handoff.outputs.binaries-arm64 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -107,11 +208,24 @@ jobs:
       - run: docker/build-dist.sh
         env:
           PLATFORMS: linux/${{ matrix.arch }}
+      - name: Digest the binaries
+        id: digest
+        env:
+          DIR: dist/linux-${{ matrix.arch }}
+        run: echo "digest=$(python3 -I packaging/release_manifest.py digest "$DIR")" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
         with:
           name: binaries-${{ matrix.arch }}
           path: dist/linux-${{ matrix.arch }}/
           if-no-files-found: error
+      - name: Pass the artifact on by id and digest
+        id: handoff
+        env:
+          NAME: binaries-${{ matrix.arch }}
+          ID: ${{ steps.upload.outputs.artifact-id }}
+          DIGEST: ${{ steps.digest.outputs.digest }}
+        run: echo "$NAME=$ID $DIGEST" >> "$GITHUB_OUTPUT"
 
   overlay:
     name: scratch overlay (${{ matrix.arch }})
@@ -130,7 +244,21 @@ jobs:
         with:
           name: packages-ubuntu24.04-${{ matrix.arch }}
           path: dist/packages/ubuntu24.04-${{ matrix.arch }}
+      # The Go binding, whose loader refuses a library it can't establish the
+      # version of. At a fixed commit, so a change there can't fail a build
+      # here; move it on when that loader's rules change.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: runsecure/hkdfguard-go
+          ref: 6a74a32ca46592c8be37b10348c7777115b6f23f
+          path: hkdfguard-go
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: hkdfguard-go/native/go.mod
+          cache: false
       - name: Build both overlay targets and test each in a consumer image
         run: packaging/build-overlay.sh
         env:
           ARCH: ${{ matrix.arch }}
+          GO_BINDING: hkdfguard-go

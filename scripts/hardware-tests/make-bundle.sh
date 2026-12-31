@@ -32,7 +32,7 @@ REPO=$PWD
 
 OUT=build-hardware-tests
 DOCKER=0
-while [ $# -gt 0 ]; do
+while [[ $# -gt 0 ]]; do
     case "$1" in
         --docker) DOCKER=1; shift ;;
         --out) OUT=${2:?--out needs a directory}; shift 2 ;;
@@ -44,7 +44,7 @@ OUT=$(cd "$OUT" && pwd)
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
 NAME=hkdfguard-hardware-tests
 
-if [ "$DOCKER" -eq 1 ]; then
+if [[ "$DOCKER" -eq 1 ]]; then
     export MSYS_NO_PATHCONV=1
     TAG="hkdfguard-bundle-build-$$"
     CONTAINER="hkdfguard-bundle-build-$$"
@@ -67,7 +67,7 @@ if [ "$DOCKER" -eq 1 ]; then
     exit 0
 fi
 
-[ "$(uname -s)" = Linux ] || { echo "build the bundle on Linux (or pass --docker)" >&2; exit 1; }
+[[ "$(uname -s)" = Linux ]] || { echo "build the bundle on Linux (or pass --docker)" >&2; exit 1; }
 
 ARCH=$(uname -m)
 STAGE="$OUT/$NAME"
@@ -105,13 +105,15 @@ find "$STAGE/tests/pkcs11" -type f ! -name lib -delete
 
 echo "== tpm2 test build"
 cargo test --locked --features tpm2 --no-run --message-format=json | collect_tests "$STAGE/tests/tpm2"
-[ -x "$STAGE/tests/tpm2/lib" ] && [ -x "$STAGE/tests/pkcs11/lib" ] || { echo "no library test executable found" >&2; exit 1; }
+[[ -x "$STAGE/tests/tpm2/lib" ]] && [[ -x "$STAGE/tests/pkcs11/lib" ]] || { echo "no library test executable found" >&2; exit 1; }
 
 echo "== tpm2 library and CLI"
 cargo build --locked --features tpm2
 cp "$CARGO_TARGET_DIR/debug/hkdfguard" "$STAGE/bin/"
 cp "$CARGO_TARGET_DIR/debug/libhkdfguard.so" "$STAGE/lib/"
 ln -sf libhkdfguard.so "$STAGE/lib/libhkdfguard.so.1" # the SONAME (build.rs)
+# aead_unload opens the library one directory above its own, where cargo puts it.
+ln -sf ../lib/libhkdfguard.so "$STAGE/tests/libhkdfguard.so"
 
 echo "== C consumers"
 for prog in examples/wrap_unwrap.c examples/cli_unwrap_check.c; do

@@ -86,7 +86,7 @@ HAVE_SOFTHSM=0
 # pipefail, `head` closing the pipe early makes `find` report failure
 # even when it found the module.
 SOFTHSM_MODULE=$(find /usr/lib /usr/lib64 /usr/local/lib -iname 'libsofthsm2.so' 2>/dev/null | head -n1 || true)
-if [ -n "$SOFTHSM_MODULE" ]; then
+if [[ -n "$SOFTHSM_MODULE" ]]; then
     FEATURES="tpm2,pkcs11"
     HAVE_SOFTHSM=1
 fi
@@ -100,12 +100,12 @@ require_private_chain() { # require_private_chain <dir> <what to set instead>
     local d=$1 perm owner
     while :; do
         perm=$(stat -Lc '%a' "$d"); owner=$(stat -Lc '%u' "$d")
-        if (( 8#$perm & 8#022 )) || { [ "$owner" != 0 ] && [ "$owner" != "$(id -u)" ]; }; then
+        if (( 8#$perm & 8#022 )) || { [[ "$owner" != 0 ]] && [[ "$owner" != "$(id -u)" ]]; }; then
             echo "$d is $(stat -Lc '%U:%G %a' "$d"): the library refuses policies, secrets and key files under a directory another user could write to (sticky ones like /tmp included)." >&2
             echo "Run 'chmod go-w $d', or set $2 to a private directory." >&2
             exit 1
         fi
-        [ "$d" != / ] || break
+        [[ "$d" != / ]] || break
         d=$(dirname "$d")
     done
 }
@@ -135,7 +135,7 @@ KEY_DIR="$WORK/tpm-keys"
 # the pkcs11 tests can reach it. Same label and PINs as
 # docker/entrypoint-test.sh; the tests select it by label
 # (SOFTHSM_TEST_TOKEN_LABEL in src/provider/pkcs11.rs).
-if [ "$HAVE_SOFTHSM" -eq 1 ]; then
+if [[ "$HAVE_SOFTHSM" -eq 1 ]]; then
     export SOFTHSM2_CONF="$WORK/softhsm2.conf"
     mkdir -p "$WORK/tokens"
     printf 'directories.tokendir = %s\nobjectstore.backend = file\n' "$WORK/tokens" > "$SOFTHSM2_CONF"
@@ -156,7 +156,7 @@ fi
 KEY_ROOTS="\"$(realpath -m "$WORK")\""
 policy() { # policy <selection...> [extra [tpm] keys] [more tables]
     printf 'security_model = "developer"\n%s\n\n[tpm]\ntcti = "%s"\nkey_dir = "%s"\nallow_unpinned_provisioning = true\n%s\n' "$1" "$TCTI" "$KEY_DIR" "${2:-}"
-    if [ "$HAVE_SOFTHSM" -eq 1 ]; then
+    if [[ "$HAVE_SOFTHSM" -eq 1 ]]; then
         printf '\n[pkcs11]\nmodule = "%s"\npin_file = "%s"\ntoken_label = "hkdfguard-test"\n' "$SOFTHSM_MODULE" "$WORK/pkcs11.pin"
     fi
     printf '\n[key_files]\nroots = [%s]\n' "$KEY_ROOTS"
@@ -192,7 +192,7 @@ build_c() { # build_c <source.c> <out>
 # ---------------------------------------------------------------------
 # Reboot persistence: the one thing swtpm can only approximate
 # ---------------------------------------------------------------------
-if [ "$MODE" = "reboot" ]; then
+if [[ "$MODE" = "reboot" ]]; then
     STATE="${HKDFGUARD_NATIVE_TEST_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/hkdfguard-native-tpm-test}"
     SERVICE="com.hkdfguard.nativetest.reboot"
     # The key file must be the same before and after the reboot: keep the
@@ -206,11 +206,11 @@ if [ "$MODE" = "reboot" ]; then
     # -- then the dirs themselves if that left them empty.
     STATE_FILES=(dek.bin wrapped.key srk-name.hex "tpm-keys/$SERVICE.tpmkey" "tpm-keys/$SERVICE.tpmauth")
     remove_state() {
-        [ -d "$STATE" ] || { note "no saved state in $STATE"; return 0; }
+        [[ -d "$STATE" ]] || { note "no saved state in $STATE"; return 0; }
         local f
         for f in "${STATE_FILES[@]}"; do
             f="$STATE/$f"
-            [ -f "$f" ] && [ ! -L "$f" ] || continue
+            [[ -f "$f" ]] && [[ ! -L "$f" ]] || continue
             # Best effort: overwriting in place means little on SSDs and
             # copy-on-write filesystems, but costs nothing elsewhere. The
             # key file is read-only, so make it writable first.
@@ -223,7 +223,7 @@ if [ "$MODE" = "reboot" ]; then
         rmdir "$STATE" 2>/dev/null || note "left $STATE itself in place: it holds files this script did not create"
     }
 
-    if [ "$PHASE" = "clean" ]; then
+    if [[ "$PHASE" = "clean" ]]; then
         section "reboot clean"
         remove_state
         exit 0
@@ -247,7 +247,7 @@ if [ "$MODE" = "reboot" ]; then
             chmod 700 "$STATE"
             ( umask 077; head -c 32 /dev/urandom > "$STATE/dek.bin" )
             learn print_session_salt_key_name_for_pinning SALT_KEY_NAME > "$STATE/srk-name.hex"
-            [ -s "$STATE/srk-name.hex" ] || { echo "could not learn the storage root key's Name" >&2; exit 1; }
+            [[ -s "$STATE/srk-name.hex" ]] || { echo "could not learn the storage root key's Name" >&2; exit 1; }
             "$BIN"/hkdfguard provision --service-name "$SERVICE"
             base64 -w0 < "$STATE/dek.bin" | "$BIN"/hkdfguard wrap \
                 --key-file-path "$STATE/wrapped.key" --service-name "$SERVICE" --dek-stdin --force
@@ -258,10 +258,10 @@ if [ "$MODE" = "reboot" ]; then
             ;;
         verify)
             section "reboot verify <- $STATE"
-            [ -f "$STATE/wrapped.key" ] || { echo "no captured state in $STATE; run 'reboot capture' first" >&2; exit 1; }
+            [[ -f "$STATE/wrapped.key" ]] || { echo "no captured state in $STATE; run 'reboot capture' first" >&2; exit 1; }
             before=$(cat "$STATE/srk-name.hex")
             after=$(learn print_session_salt_key_name_for_pinning SALT_KEY_NAME)
-            if [ "$before" != "$after" ]; then
+            if [[ "$before" != "$after" ]]; then
                 echo "FAIL: the storage root key's Name changed across the reboot ($before -> $after): no key file made before it can load" >&2
                 exit 1
             fi
@@ -277,7 +277,7 @@ if [ "$MODE" = "reboot" ]; then
     esac
 fi
 
-[ "$MODE" = "full" ] || { echo "usage: $0 [full | reboot capture|verify|clean]" >&2; exit 2; }
+[[ "$MODE" = "full" ]] || { echo "usage: $0 [full | reboot capture|verify|clean]" >&2; exit 2; }
 
 # ---------------------------------------------------------------------
 # 2-3. Build + unit tests
@@ -310,13 +310,13 @@ build_c examples/cli_unwrap_check.c "$WORK/cli_unwrap_check"
 
 section "provisioning com.company.orders, then learning Names to pin (storage root key, and its key file)"
 "$BIN"/hkdfguard provision --service-name com.company.orders
-[ -f "$KEY_DIR/com.company.orders.tpmkey" ] || { echo "provision wrote no key file in $KEY_DIR" >&2; exit 1; }
-[ -f "$KEY_DIR/com.company.orders.tpmauth" ] || { echo "provision wrote no authValue file in $KEY_DIR" >&2; exit 1; }
+[[ -f "$KEY_DIR/com.company.orders.tpmkey" ]] || { echo "provision wrote no key file in $KEY_DIR" >&2; exit 1; }
+[[ -f "$KEY_DIR/com.company.orders.tpmauth" ]] || { echo "provision wrote no authValue file in $KEY_DIR" >&2; exit 1; }
 note "key file:       $(stat -c '%n %U:%G %a' "$KEY_DIR/com.company.orders.tpmkey")"
 note "authValue file: $(stat -c '%n %U:%G %a %s bytes' "$KEY_DIR/com.company.orders.tpmauth")"
 SALT_NAME=$(learn print_session_salt_key_name_for_pinning SALT_KEY_NAME)
 SVC_NAME=$(HKDFGUARD_PIN_SERVICE=com.company.orders learn print_service_key_name_for_pinning SERVICE_KEY_NAME)
-[ -n "$SALT_NAME" ] && [ -n "$SVC_NAME" ] || { echo "could not learn the Names to pin" >&2; exit 1; }
+[[ -n "$SALT_NAME" ]] && [[ -n "$SVC_NAME" ]] || { echo "could not learn the Names to pin" >&2; exit 1; }
 note "storage root key Name: $SALT_NAME"
 note "service key Name:      $SVC_NAME (com.company.orders)"
 REQUIRED_SELECTION=$'[selection]\nmode = "require"\nprovider = "tpm2"'
@@ -357,7 +357,7 @@ LD_LIBRARY_PATH="$BIN" "$WORK/cli_unwrap_check" "$WORK/wrapped.key" "$CLI_SERVIC
 # ---------------------------------------------------------------------
 # 8. Optional PKCS#11
 # ---------------------------------------------------------------------
-if [ "$HAVE_SOFTHSM" -eq 1 ]; then
+if [[ "$HAVE_SOFTHSM" -eq 1 ]]; then
     section "cargo test --features pkcs11 -- --ignored (against the SoftHSM2 token in the policy)"
     cargo test --features pkcs11 -- --ignored --test-threads=1
 else

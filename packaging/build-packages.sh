@@ -5,7 +5,8 @@
 # packaging/smoke-test.sh against it. Packages land in
 # dist/packages/<distro>-<arch>/.
 #
-# Each package build runs the default and all-features test suites
+# Each package build runs the test suite twice, with the default
+# features and with every provider,
 # (dh_auto_test / %check) on its own distribution; the hardware-backed
 # matrix (swtpm, SoftHSM2) stays in docker/run-tests.sh.
 #

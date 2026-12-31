@@ -55,7 +55,7 @@ for a in "$@"; do
 done
 MODE="${ARGS[0]:-full}"
 PHASE="${ARGS[1]:-}"
-HOST=$(hostname -s 2>/dev/null || hostname)
+HOST=$(uname -n); HOST=${HOST%%.*} # not `hostname`, which a minimal install may lack
 case "$MODE" in
     full) LOG="$HERE/hardware-tests-$HOST.log" ;;
     reboot) LOG="$HERE/hardware-tests-$HOST-reboot-${PHASE:-none}.log" ;;
@@ -77,16 +77,16 @@ note()    { printf '   %s\n' "$*"; }
 # ---------------------------------------------------------------------
 setup() {
     echo "== hkdfguard hardware tests on $HOST, $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    [ -f "$HERE/MANIFEST" ] && sed 's/^/   bundle: /' "$HERE/MANIFEST"
+    [[ -f "$HERE/MANIFEST" ]] && sed 's/^/   bundle: /' "$HERE/MANIFEST"
 
-    [ "$(id -u)" = 0 ] && echo "[WARN] running as root (--allow-root): ownership and permission tests will skip"
+    [[ "$(id -u)" = 0 ]] && echo "[WARN] running as root (--allow-root): ownership and permission tests will skip"
 
     # Every binary must load here: a missing tpm2-tss library, or a glibc
     # older than the one the bundle was built against, shows up now
     # rather than as every suite failing.
     local missing
     missing=$(for f in "$BIN/hkdfguard" "$TESTS"/tpm2/* "$C"/*; do ldd "$f" 2>&1; done | grep -E 'not found' | sort -u)
-    if [ -n "$missing" ]; then
+    if [[ -n "$missing" ]]; then
         echo "The bundle's binaries cannot load on this host:" >&2
         printf '%s\n' "$missing" | sed 's/^/   /' >&2
         echo "A missing libtss2-*: install tpm2-tools, which pulls in the tpm2-tss runtime libraries." >&2
@@ -96,8 +96,8 @@ setup() {
     fi
 
     TCTI="${HKDFGUARD_TCTI:-}"
-    if [ -z "$TCTI" ]; then
-        if [ -e /dev/tpmrm0 ]; then TCTI="device:/dev/tpmrm0"; elif [ -e /dev/tpm0 ]; then TCTI="device:/dev/tpm0"; fi
+    if [[ -z "$TCTI" ]]; then
+        if [[ -e /dev/tpmrm0 ]]; then TCTI="device:/dev/tpmrm0"; elif [[ -e /dev/tpm0 ]]; then TCTI="device:/dev/tpm0"; fi
     fi
     export TPM2TOOLS_TCTI="$TCTI" # for tpm2-tools only; the library takes its TCTI from policy
     export HKDFGUARD_TEST_TPM_TCTI="$TCTI" # for the integration tests that write a policy of their own
@@ -117,7 +117,7 @@ setup() {
     KEY_DIR="$WORK/tpm-keys"
     ( umask 077; mkdir -p "$KEY_DIR" )
 
-    if [ -n "$SOFTHSM_MODULE" ]; then
+    if [[ -n "$SOFTHSM_MODULE" ]]; then
         export SOFTHSM2_CONF="$WORK/softhsm2.conf"
         mkdir -p "$WORK/tokens"
         printf 'directories.tokendir = %s\nobjectstore.backend = file\n' "$WORK/tokens" > "$SOFTHSM2_CONF"
@@ -132,12 +132,12 @@ require_private_chain() { # require_private_chain <dir> <what to set instead>
     local d=$1 perm owner
     while :; do
         perm=$(stat -Lc '%a' "$d"); owner=$(stat -Lc '%u' "$d")
-        if (( 8#$perm & 8#022 )) || { [ "$owner" != 0 ] && [ "$owner" != "$(id -u)" ]; }; then
+        if (( 8#$perm & 8#022 )) || { [[ "$owner" != 0 ]] && [[ "$owner" != "$(id -u)" ]]; }; then
             echo "$d is $(stat -Lc '%U:%G %a' "$d"): the library refuses policies, secrets and key files under a directory another user could write to." >&2
             echo "Run 'chmod go-w $d', or set $2 to a private directory." >&2
             return 1
         fi
-        [ "$d" != / ] || break
+        [[ "$d" != / ]] || break
         d=$(dirname "$d")
     done
 }
@@ -151,9 +151,9 @@ require_private_chain() { # require_private_chain <dir> <what to set instead>
 # key_files.roots names those folders, every link resolved.
 policy() { # policy <selection...> [extra [tpm] keys] [more tables]
     printf 'security_model = "developer"\n%s\n\n[tpm]\ntcti = "%s"\nkey_dir = "%s"\nallow_unpinned_provisioning = true\n' "$1" "$TCTI" "$KEY_DIR"
-    [ -n "${HKDFGUARD_TPM_OWNER_AUTH_FILE:-}" ] && printf 'owner_auth_file = "%s"\n' "$HKDFGUARD_TPM_OWNER_AUTH_FILE"
+    [[ -n "${HKDFGUARD_TPM_OWNER_AUTH_FILE:-}" ]] && printf 'owner_auth_file = "%s"\n' "$HKDFGUARD_TPM_OWNER_AUTH_FILE"
     printf '%s\n' "${2:-}"
-    if [ -n "$SOFTHSM_MODULE" ]; then
+    if [[ -n "$SOFTHSM_MODULE" ]]; then
         printf '\n[pkcs11]\nmodule = "%s"\npin_file = "%s"\ntoken_label = "hkdfguard-test"\n' "$SOFTHSM_MODULE" "$WORK/pkcs11.pin"
     fi
     printf '\n[key_files]\nroots = ["%s"%s]\n' "$(realpath -m "$WORK")" "${KEY_STATE_ROOT:+, \"$KEY_STATE_ROOT\"}"
@@ -184,7 +184,7 @@ run_suite() { # run_suite <name> <command...>
     ( set -e; "$@" )
     code=$?
     NAMES+=("$name")
-    if [ "$code" -eq 0 ]; then
+    if [[ "$code" -eq 0 ]]; then
         RESULTS+=("passed")
     else
         RESULTS+=("FAILED (exit $code)")
@@ -216,14 +216,14 @@ suite_c_abi() {
     use_base_policy
     section "provisioning com.company.orders, then learning Names to pin (storage root key, and its key file)"
     "$BIN"/hkdfguard provision --service-name com.company.orders
-    [ -f "$KEY_DIR/com.company.orders.tpmkey" ] || { echo "provision wrote no key file in $KEY_DIR" >&2; return 1; }
-    [ -f "$KEY_DIR/com.company.orders.tpmauth" ] || { echo "provision wrote no authValue file in $KEY_DIR" >&2; return 1; }
+    [[ -f "$KEY_DIR/com.company.orders.tpmkey" ]] || { echo "provision wrote no key file in $KEY_DIR" >&2; return 1; }
+    [[ -f "$KEY_DIR/com.company.orders.tpmauth" ]] || { echo "provision wrote no authValue file in $KEY_DIR" >&2; return 1; }
     note "key file:       $(stat -c '%n %U:%G %a' "$KEY_DIR/com.company.orders.tpmkey")"
     note "authValue file: $(stat -c '%n %U:%G %a %s bytes' "$KEY_DIR/com.company.orders.tpmauth")"
     local salt_name svc_name
     salt_name=$(learn print_session_salt_key_name_for_pinning SALT_KEY_NAME)
     svc_name=$(HKDFGUARD_PIN_SERVICE=com.company.orders learn print_service_key_name_for_pinning SERVICE_KEY_NAME)
-    [ -n "$salt_name" ] && [ -n "$svc_name" ] || { echo "could not learn the Names to pin" >&2; return 1; }
+    [[ -n "$salt_name" ]] && [[ -n "$svc_name" ]] || { echo "could not learn the Names to pin" >&2; return 1; }
     note "storage root key Name: $salt_name"
     note "service key Name:      $svc_name (com.company.orders)"
     local required_selection=$'[selection]\nmode = "require"\nprovider = "tpm2"'
@@ -266,7 +266,7 @@ full() {
     run_suite conformance suite_conformance
     run_suite c_abi suite_c_abi
     run_suite cli_to_c suite_cli_to_c
-    if [ -n "$SOFTHSM_MODULE" ]; then
+    if [[ -n "$SOFTHSM_MODULE" ]]; then
         run_suite pkcs11 suite_pkcs11
     else
         skip_suite pkcs11 "SoftHSM2 not installed"
@@ -275,7 +275,7 @@ full() {
     section "Summary: ${MANUFACTURER:-unknown} TPM via $TCTI on $HOST"
     local i
     for i in "${!NAMES[@]}"; do printf '%-28s %s\n' "${NAMES[$i]}" "${RESULTS[$i]}"; done
-    [ "$(id -u)" = 0 ] && echo "(run as root: ownership and permission tests skipped)"
+    [[ "$(id -u)" = 0 ]] && echo "(run as root: ownership and permission tests skipped)"
     return "$FAILED"
 }
 
@@ -293,11 +293,11 @@ reboot_mode() {
     local state_files=(dek.bin wrapped.key srk-name.hex "tpm-keys/$service.tpmkey" "tpm-keys/$service.tpmauth")
 
     remove_state() {
-        [ -d "$state" ] || { note "no saved state in $state"; return 0; }
+        [[ -d "$state" ]] || { note "no saved state in $state"; return 0; }
         local f
         for f in "${state_files[@]}"; do
             f="$state/$f"
-            [ -f "$f" ] && [ ! -L "$f" ] || continue
+            [[ -f "$f" ]] && [[ ! -L "$f" ]] || continue
             chmod u+w "$f" 2>/dev/null || true
             shred --zero "$f" 2>/dev/null || true
             rm -f "$f"
@@ -319,7 +319,7 @@ reboot_mode() {
             chmod 700 "$state"
             ( umask 077; head -c 32 /dev/urandom > "$state/dek.bin" )
             learn print_session_salt_key_name_for_pinning SALT_KEY_NAME > "$state/srk-name.hex"
-            [ -s "$state/srk-name.hex" ] || { echo "could not learn the storage root key's Name" >&2; return 1; }
+            [[ -s "$state/srk-name.hex" ]] || { echo "could not learn the storage root key's Name" >&2; return 1; }
             "$BIN"/hkdfguard provision --service-name "$service" || return 1
             base64 -w0 < "$state/dek.bin" | "$BIN"/hkdfguard wrap \
                 --key-file-path "$state/wrapped.key" --service-name "$service" --dek-stdin --force || return 1
@@ -329,11 +329,11 @@ reboot_mode() {
             ;;
         verify)
             section "reboot verify <- $state"
-            [ -f "$state/wrapped.key" ] || { echo "no captured state in $state; run 'reboot capture' first" >&2; return 1; }
+            [[ -f "$state/wrapped.key" ]] || { echo "no captured state in $state; run 'reboot capture' first" >&2; return 1; }
             local before after
             before=$(cat "$state/srk-name.hex")
             after=$(learn print_session_salt_key_name_for_pinning SALT_KEY_NAME)
-            if [ "$before" != "$after" ]; then
+            if [[ "$before" != "$after" ]]; then
                 echo "FAIL: the storage root key's Name changed across the reboot ($before -> $after): no key file made before it can load" >&2
                 return 1
             fi
@@ -351,17 +351,17 @@ reboot_mode() {
 
 main() {
     setup || return 1
-    if [ "$MODE" = reboot ]; then reboot_mode; else full; fi
+    if [[ "$MODE" = reboot ]]; then reboot_mode; else full; fi
 }
 
 # Before the log is opened, so a refused run leaves an earlier log alone.
-if [ "$(id -u)" = 0 ] && [ "$ALLOW_ROOT" -ne 1 ]; then
+if [[ "$(id -u)" = 0 ]] && [[ "$ALLOW_ROOT" -ne 1 ]]; then
     echo "Running as root: the tests that prove other users' and owner-only files are refused would skip," >&2
     echo "so this run could not qualify anything. Run as an ordinary user in the 'tss' group" >&2
     echo "(sudo usermod -aG tss <user>, then log in again), or pass --allow-root to run anyway." >&2
     exit 1
 fi
-if [ ! -f "$HERE/MANIFEST" ] || [ ! -x "$BIN/hkdfguard" ]; then
+if [[ ! -f "$HERE/MANIFEST" ]] || [[ ! -x "$BIN/hkdfguard" ]]; then
     echo "$HERE is not an extracted bundle: there are no test binaries to run." >&2
     echo "Build one with scripts/hardware-tests/make-bundle.sh, then run run-hardware-tests.sh from" >&2
     echo "the extracted hkdfguard-hardware-tests/ folder, or use scripts/native-tpm-test.sh to build and test from source." >&2
@@ -373,7 +373,7 @@ status=${PIPESTATUS[0]}
 # Every skip line, from the whole log (the tests print SKIP: or skipping:).
 # A TPM skip means the TPM path never ran, whatever the summary says.
 skips=$(grep -E '\[SKIP\]|^SKIP:|skipping' "$LOG" | sort -u)
-if [ -n "$skips" ]; then
+if [[ -n "$skips" ]]; then
     { echo; echo "Skipped checks (any TPM one means the TPM was not qualified):"; printf '%s\n' "$skips" | sed 's/^/  /'; } | tee -a "$LOG"
 fi
 echo "Log written to $LOG"

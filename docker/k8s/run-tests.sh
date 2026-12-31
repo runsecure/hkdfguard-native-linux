@@ -68,7 +68,7 @@ put_policy() {
 # start_job <name> <runAsUser> <fsGroup or -> <defaultMode, decimal> <mode> <mount>
 start_job() {
     local fsgroup="" policy_kind=""
-    [ "$3" != - ] && fsgroup="fsGroup: $3"
+    [[ "$3" != - ]] && fsgroup="fsGroup: $3"
     [[ "$1" = "policy-in-configmap-volume" ]] && policy_kind=configmap
     kubectl apply -f - >/dev/null <<YAML
 apiVersion: batch/v1
@@ -154,8 +154,8 @@ policy-in-configmap-volume|0|-|256|once|-|-|match|refused|(mode 777)
 failures=0
 summary=""
 while IFS='|' read -r name user fsgroup mode run mount dir pin expected reason; do
-    [ -n "$name" ] || continue
-    [ "$mount" = - ] && mount=$DEFAULT_MOUNT
+    [[ -n "$name" ]] || continue
+    [[ "$mount" = - ]] && mount=$DEFAULT_MOUNT
     echo
     echo "================ $name (runAsUser $user, fsGroup $fsgroup, defaultMode $(printf '%o' "$mode"), mount $mount, dir $dir, pin $pin)"
     key=$WORK/$name.key next=$WORK/$name.next.key
@@ -169,7 +169,7 @@ while IFS='|' read -r name user fsgroup mode run mount dir pin expected reason; 
     put_secret "$name" "$key"
     start_job "$name" "$user" "$fsgroup" "$mode" "$run" "$mount"
 
-    if [ "$run" = rotate ]; then
+    if [[ "$run" = rotate ]]; then
         for _ in $(seq 1 120); do
             kubectl -n "$NS" logs "job/$name" 2>/dev/null | grep -q READY_FOR_ROTATION && break
             sleep 1
@@ -182,11 +182,11 @@ while IFS='|' read -r name user fsgroup mode run mount dir pin expected reason; 
     printf '%s\n' "$out" | sed 's/^/   /'
     result=$(printf '%s\n' "$out" | sed -n 's/^RESULT: //p' | tail -n 1)
     v=$(verdict "$out" "$result" "$expected" "$reason")
-    [ "$v" = "as expected" ] || failures=$((failures + 1))
+    [[ "$v" = "as expected" ]] || failures=$((failures + 1))
     summary+=$(printf '\n  %-26s %-45s %s' "$name" "${result:-no result}" "$v")
 done <<<"$SCENARIOS"
 
 echo
 echo "Summary:$summary"
-[ "$failures" -eq 0 ] && echo "Every scenario behaved as expected." || echo "$failures scenario(s) did not behave as expected."
+[[ "$failures" -eq 0 ]] && echo "Every scenario behaved as expected." || echo "$failures scenario(s) did not behave as expected."
 exit "$failures"

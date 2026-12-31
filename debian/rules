@@ -8,6 +8,9 @@ include /usr/share/dpkg/pkg-info.mk
 
 LIBDIR := usr/lib/$(DEB_HOST_MULTIARCH)
 CARGO := cargo --locked --offline
+# Every provider, on top of the default features. Named, not
+# --all-features: that would also turn on `pipeline`, which no package has.
+FEATURES := --features tpm2,pkcs11
 
 # Keep debug info for dh_strip to split into -dbgsym packages; Cargo.toml's
 # release profile strips it, which suits the tarball release.
@@ -21,13 +24,13 @@ override_dh_auto_clean:
 	rm -rf target debian/libhkdfguard1.hkdfguard.sysusers
 
 override_dh_auto_build:
-	$(CARGO) build --release --all-features
+	$(CARGO) build --release -p hkdfguard $(FEATURES)
 	python3 packaging/third-party-licenses.py > target/THIRD-PARTY-LICENSES.txt
 
 override_dh_auto_test:
 ifeq (,$(filter nocheck,$(DEB_BUILD_OPTIONS)))
 	$(CARGO) test
-	$(CARGO) test --all-features
+	$(CARGO) test -p hkdfguard $(FEATURES)
 endif
 
 # The library goes in under its SONAME (see build.rs), not Cargo's name.

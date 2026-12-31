@@ -628,14 +628,12 @@ fn check_pin_state_dir(dir: &Path) -> std::result::Result<(), String> {
              PIN rejection. Remove the ACL (setfacl -b): its owner and one group, mode 2770, are all it should name"
         )));
     }
-    // And whoever can rename or replace the directory itself, from one
-    // above it, can do the same: every directory above must be root's (or
-    // this account's) alone to write, as for everything else policy names.
-    let above = std::fs::canonicalize(dir).ok().and_then(|real| real.parent().map(Path::to_path_buf));
-    if let Some(above) = above {
-        crate::secure_file::check_dir_chain(&above, crate::secure_file::Owner::RootOrCurrentUser).map_err(|e| fail(e.to_string()))?;
-    }
-    Ok(())
+    // And whoever can rename or replace the directory itself, or make its
+    // path lead elsewhere, can do the same: every directory above it, and
+    // every one holding a link on the way to it, must be root's (or this
+    // account's) alone to write, as for everything else policy names. One
+    // that can't be checked is refused.
+    crate::secure_file::check_location(dir, crate::secure_file::Owner::RootOrCurrentUser).map_err(|e| fail(e.to_string()))
 }
 
 fn shared_latch_text(identity: FileIdentity, reason: &str) -> String {
@@ -764,17 +762,34 @@ impl SharedLoginLock {
         let fail = |why: String| format!("PKCS#11 login lock {}: {why}", path.display());
         // Read-only is all `flock` needs, so an account that shares the
         // directory but not this file's owner can still take the lock.
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_CREAT | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC)
-            .mode(0o644)
-            .open(&path)
-            .map_err(|e| fail(format!("could not be opened ({e})")))?;
+        let open = |flags: libc::c_int| {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(flags | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC)
+                .mode(0o644)
+                .open(&path)
+        };
+        // The file as it is, or else a new one -- and then whether this call
+        // made it is known for certain.
+        let opened = match open(0) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => match open(libc::O_CREAT | libc::O_EXCL) {
+                Ok(file) => Ok((file, true)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => open(0).map(|file| (file, false)),
+                Err(e) => Err(e),
+            },
+            other => other.map(|file| (file, false)),
+        };
+        let (file, created) = opened.map_err(|e| fail(format!("could not be opened ({e})")))?;
         let meta = file.metadata().map_err(|e| fail(e.to_string()))?;
         if !meta.file_type().is_file() {
             return Err(fail("is not a regular file".into()));
         }
-        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o644)); // ours if we just made it; else already set
+        // Past this process's umask, on the file just made only: one that
+        // was already there keeps whatever mode its owner chose for it.
+        if created {
+            file.set_permissions(std::fs::Permissions::from_mode(0o644))
+                .map_err(|e| fail(format!("could not be made readable to the accounts that share it ({e})")))?;
+        }
         let deadline = std::time::Instant::now() + wait;
         loop {
             // SAFETY: `file` is an open descriptor for the life of this call.
@@ -1023,7 +1038,17 @@ fn open_session() -> Backend<OpenSession> {
             }
             Some(lock)
         }
-        _ => None,
+        // A PIN this process has seen accepted takes no lock, but the token
+        // may have changed it since: the record is read again before every
+        // login, not only a first one, since the wait at the gate may have
+        // been long enough for another process to be refused.
+        Some(dir) => {
+            if let Some(reason) = read_shared_latch(dir, pin_identity) {
+                return shared_login_disabled(dir, reason);
+            }
+            None
+        }
+        None => None,
     };
 
     // The token reports the user PIN's state. Read it before spending an
@@ -1565,6 +1590,9 @@ fn require_user_session(session: &Session, open: &OpenSession) -> Result<()> {
 /// - `CKA_COPYABLE` false keeps `C_CopyObject` from making a copy with
 ///   different attributes.
 ///
+/// How the token generated the key is checked too, in
+/// [`check_generation_mechanism`].
+///
 /// `generate_key` sets the last two in its template, so a token that
 /// generated the key accepted them; the check costs no compatibility.
 fn required_protections() -> Vec<Attribute> {
@@ -1636,7 +1664,40 @@ fn check_protections(session: &Session, handle: ObjectHandle) -> Result<()> {
             failing.join(", ")
         )));
     }
-    Ok(())
+    check_generation_mechanism(session, handle)
+}
+
+// Refuses a key the token didn't generate from its own random numbers.
+//
+// `CKA_LOCAL` says the token generated the key, not what from: a
+// `C_GenerateKey` with a password-based mechanism (`CKM_PKCS5_PBKD2`, the
+// PKCS#12 ones) also makes a key that is local, always-sensitive and
+// never-extractable, and whoever chose the password and salt can compute
+// its value anywhere. `CKA_KEY_GEN_MECHANISM`, which only the token sets,
+// names the mechanism, and only `generate_key`'s own is accepted.
+//
+// Asked for by itself: cryptoki fails the whole query when a mechanism is
+// one it has no name for, or the "unavailable" value an imported key has.
+// Every other answer is a refusal, except a failed call.
+fn check_generation_mechanism(session: &Session, handle: ObjectHandle) -> Result<()> {
+    let reported = session.get_attributes(handle, &[AttributeType::KeyGenMechanism]);
+    if let Err(CryptokiError::Pkcs11(rv, _)) = &reported {
+        return Err(Error::Provider(format!("PKCS#11 get_attributes (key generation mechanism) failed: {rv}")));
+    }
+    if generated_at_random(reported.as_deref().unwrap_or_default()) {
+        return Ok(());
+    }
+    Err(Error::Provider(
+        "the secret key carrying this service's label lacks the protections hkdfguard generates its keys with \
+         (KeyGenMechanism): the token does not say it was generated with CKM_GENERIC_SECRET_KEY_GEN, so its value may \
+         come from a password or other data someone chose -- refusing to use it"
+            .into(),
+    ))
+}
+
+// Whether the token's answer names the one mechanism `generate_key` uses.
+fn generated_at_random(reported: &[Attribute]) -> bool {
+    matches!(reported, [Attribute::KeyGenMechanism(m)] if *m == cryptoki::mechanism::MechanismType::GENERIC_SECRET_KEY_GEN)
 }
 
 // Generates a new, non-extractable HMAC key on the token for `service` and
@@ -2029,6 +2090,43 @@ mod tests {
         let file = base.path().join("file");
         std::fs::write(&file, b"").unwrap();
         assert!(check_pin_state_dir(&file).unwrap_err().contains("not a directory"));
+    }
+
+    // Only the directories above where the path finally led were checked:
+    // whoever could write to a folder holding a link on the way could point
+    // it at a directory of their choice.
+    #[test]
+    fn the_pin_state_dir_is_refused_when_a_link_on_the_way_is_in_an_open_folder() {
+        let base = crate::secure_file::private_tempdir();
+        let real = base.path().join("real");
+        let dir = real.join("state");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let links = base.path().join("links");
+        std::fs::create_dir(&links).unwrap();
+        std::os::unix::fs::symlink(&real, links.join("to-real")).unwrap();
+        let through = links.join("to-real").join("state");
+
+        std::fs::set_permissions(&links, std::fs::Permissions::from_mode(0o755)).unwrap();
+        check_pin_state_dir(&through).expect("a link in a folder only this account can write to");
+        std::fs::set_permissions(&links, std::fs::Permissions::from_mode(0o777)).unwrap();
+        check_pin_state_dir(&dir).expect("the directory itself is as safe as before");
+        check_pin_state_dir(&through).expect_err("anyone could point the link elsewhere");
+    }
+
+    #[test]
+    fn the_login_lock_s_mode_is_set_only_when_this_process_makes_it() {
+        let none = std::time::Duration::ZERO;
+        let dir = crate::secure_file::private_tempdir();
+        let path = dir.path().join(SHARED_LOGIN_LOCK_FILE);
+        let mode = || std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
+
+        drop(SharedLoginLock::acquire(dir.path(), none).unwrap());
+        assert_eq!(mode(), 0o644, "made by this call");
+        // Narrowed by its owner: left as it is.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        drop(SharedLoginLock::acquire(dir.path(), none).unwrap());
+        assert_eq!(mode(), 0o640);
     }
 
     #[test]
@@ -2689,6 +2787,38 @@ mod tests {
         assert!(latched_now.is_some(), "the latch on the file as it is now still stands");
     }
 
+    // A process that has seen its PIN accepted takes no login lock, but it
+    // reads the record of rejections before every login all the same: one
+    // written while it waited at the gate stops it.
+    #[test]
+    #[ignore = "requires a configured SoftHSM2 (or other PKCS#11) module + token"]
+    #[serial_test::serial]
+    fn a_confirmed_pin_is_not_tried_once_another_process_has_recorded_its_rejection() {
+        use crate::policy::test_support::TestPolicy;
+        use std::sync::atomic::Ordering;
+        let f = pin_file(b"1234\n", 0o600);
+        let state = crate::secure_file::private_tempdir();
+        let _policy = TestPolicy::write(&format!(
+            "[pkcs11]\npin_file = \"{}\"\npin_state_dir = \"{}\"\n",
+            f.path().display(),
+            state.path().display()
+        ));
+        let identity = FileIdentity::of(f.path());
+        assert!(Pkcs11Provider::new().probe(), "no PKCS#11 session available");
+        assert!(pin_confirmed(f.path(), identity), "the token accepted it");
+        {
+            let (dir, path) = (state.path().to_path_buf(), f.path().to_path_buf());
+            login_seam::set(move || write_shared_latch(&dir, FileIdentity::of(&path), "test: rejected for another process"));
+        }
+        let logins = login_seam::LOGINS.load(Ordering::SeqCst);
+        let provider = Pkcs11Provider::new();
+        login_seam::clear();
+        assert_eq!(login_seam::LOGINS.load(Ordering::SeqCst), logins, "no C_Login");
+        let refused = provider.refused.clone().expect("refused");
+        assert!(refused.contains("for another process"), "{refused}");
+        set_pin_confirmed(None);
+    }
+
     #[test]
     #[ignore = "requires a configured SoftHSM2 (or other PKCS#11) module + token"]
     #[serial_test::serial]
@@ -2993,6 +3123,89 @@ mod tests {
             std::iter::once("Local".to_string()).chain(left_out.iter().map(|t| format!("{t:?}"))).collect();
         assert!(listed.contains(&"Local"), "{msg}");
         assert!(listed.iter().all(|l| allowed.iter().any(|a| a == l)), "refused for {listed:?}; expected only {allowed:?}");
+    }
+
+    #[test]
+    fn only_a_key_from_the_generic_secret_generator_counts_as_random() {
+        use cryptoki::mechanism::MechanismType;
+        let by = |m| [Attribute::KeyGenMechanism(m)];
+        assert!(generated_at_random(&by(MechanismType::GENERIC_SECRET_KEY_GEN)));
+        // (cryptoki has no name for the password-based ones: it fails the
+        // query, which check_generation_mechanism refuses as no answer.)
+        assert!(!generated_at_random(&by(MechanismType::AES_KEY_GEN)));
+        assert!(!generated_at_random(&[]), "a token that doesn't say");
+    }
+
+    #[test]
+    #[ignore = "requires a configured SoftHSM2 (or other PKCS#11) module + token"]
+    #[serial_test::serial]
+    fn the_token_reports_how_a_key_was_generated() {
+        // The real answers the check rests on: hkdfguard's own key passes,
+        // and an imported one -- which the other checks refuse first -- has
+        // no mechanism and is refused by this one alone.
+        let service = "com.hkdfguard.test.genmechanism";
+        let provider = Pkcs11Provider::new();
+        assert!(provider.probe(), "no PKCS#11 session available");
+        with_open(&provider, |open| {
+            destroy_all_for(open, service);
+            let ours = generate_key(open, service).unwrap();
+            check_generation_mechanism(&open.session, ours).unwrap();
+            destroy_all_for(open, service);
+
+            let rw = open.pkcs11.open_rw_session(open.slot).unwrap();
+            let imported = rw
+                .create_object(&[
+                    Attribute::Class(ObjectClass::SECRET_KEY),
+                    Attribute::KeyType(KeyType::GENERIC_SECRET),
+                    Attribute::Value(vec![0x42; KEK_LEN]),
+                    Attribute::Token(false),
+                    Attribute::Private(true),
+                    Attribute::Sign(true),
+                ])
+                .unwrap();
+            let err = check_generation_mechanism(&rw, imported).unwrap_err().to_string();
+            assert!(err.contains("KeyGenMechanism") && err.contains("refusing"), "{err}");
+        });
+    }
+
+    #[test]
+    #[ignore = "requires a configured SoftHSM2 (or other PKCS#11) module + token"]
+    #[serial_test::serial]
+    fn a_key_wrong_only_in_how_it_was_generated_is_refused() {
+        // SoftHSM2 has no password-based generator to make the key this
+        // guards against. An AES key stands in: the token generated it, with
+        // every protection `check_protections` lists, but not with the one
+        // mechanism accepted. (`find_key` would never offer it, being of
+        // another type, so the check is called directly.)
+        let service = "com.hkdfguard.test.othermechanism";
+        let provider = Pkcs11Provider::new();
+        assert!(provider.probe(), "no PKCS#11 session available");
+        with_open(&provider, |open| {
+            destroy_all_for(open, service);
+            let rw = open.pkcs11.open_rw_session(open.slot).unwrap();
+            let mut template = vec![
+                Attribute::ValueLen((KEK_LEN as u64).into()),
+                Attribute::Token(true),
+                Attribute::Private(true),
+                Attribute::Sensitive(true),
+                Attribute::Extractable(false),
+                Attribute::Sign(true),
+                Attribute::Derive(false),
+                Attribute::Modifiable(false),
+                Attribute::Copyable(false),
+                Attribute::Label(key_label(service).into_bytes()),
+                Attribute::Id(key_id(service)),
+            ];
+            template.extend(forbidden_uses());
+            let key = rw.generate_key(&Mechanism::AesKeyGen, &template).unwrap();
+            let refused = check_protections(&rw, key);
+            destroy_all_for(open, service);
+
+            // The message naming the mechanism is given only once every
+            // attribute has passed; a wrong attribute is listed by name.
+            let err = refused.expect_err("a key from another generator must be refused").to_string();
+            assert!(err.contains("(KeyGenMechanism)"), "refused for another reason: {err}");
+        });
     }
 
     #[test]

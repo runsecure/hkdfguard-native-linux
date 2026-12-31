@@ -22,7 +22,11 @@ fn hardening_takes_effect_and_the_library_still_works_afterwards() {
     // newer caller relies on is never silently ignored.
     let unknown = !harden_flags::ALL;
     assert_eq!(hkdfguard_harden_process_with_flags(unknown), status::INVALID_ARGUMENT);
-    assert_eq!(hkdfguard_harden_process_with_flags(0x8000_0000), status::INVALID_ARGUMENT);
+    // Each unknown bit, alone and beside a known one.
+    for bit in (0..u32::BITS).map(|n| 1u32 << n).filter(|bit| bit & unknown != 0) {
+        assert_eq!(hkdfguard_harden_process_with_flags(bit), status::INVALID_ARGUMENT, "{bit:#x}");
+        assert_eq!(hkdfguard_harden_process_with_flags(bit | harden_flags::ALL), status::INVALID_ARGUMENT, "{bit:#x}");
+    }
 
     assert_eq!(hkdfguard_harden_process(), status::OK);
     assert_eq!(hkdfguard_harden_process(), status::OK, "must be idempotent");
