@@ -56,10 +56,17 @@ Needs a nightly toolchain and `cargo fuzz` (`cargo +nightly install
 cargo-fuzz`). The library refuses files under any directory that others
 can write to, sticky `/tmp` included, so the harnesses need a private
 directory whose every ancestor is owned by root or you and writable by
-nobody else (as the tests do: see `src/test_tmp.rs`):
+nobody else (as the tests do: see `src/test_tmp.rs`). It must also be
+beneath a built-in key file root (`/etc/hkdfguard/keys` or
+`/var/lib/hkdfguard/keys`): the harnesses' policy sets no
+`key_files.roots`, and anywhere else their genuine key files are refused
+with `FILE_OUTSIDE_ROOTS` (-40). Making it takes root, once; fuzzing
+doesn't:
 
 ```sh
-export HKDFGUARD_FUZZ_DIR=$HOME/.cache/hkdfguard-fuzz   # 0700, private chain
+export HKDFGUARD_FUZZ_DIR=/var/lib/hkdfguard/keys/fuzz
+sudo mkdir -p /var/lib/hkdfguard/keys
+sudo install -d -o "$(id -u)" -g "$(id -g)" -m 0700 "$HKDFGUARD_FUZZ_DIR"
 export RUSTFLAGS="--cfg hkdfguard_test_paths"
 cargo +nightly fuzz run unwrap_dek -- -max_total_time=900 -timeout=10
 cargo +nightly fuzz run wrap_round_trip -- -max_total_time=900 -timeout=10
@@ -114,7 +121,7 @@ once, under AddressSanitizer -- a regression suite of a minute or two,
 not a campaign:
 
 ```sh
-export HKDFGUARD_FUZZ_DIR=$HOME/.cache/hkdfguard-fuzz
+export HKDFGUARD_FUZZ_DIR=/var/lib/hkdfguard/keys/fuzz   # made as under "Running"
 fuzz/replay-seeds.sh                 # every target with seeds
 fuzz/replay-seeds.sh string_bounds   # or the ones named
 ```

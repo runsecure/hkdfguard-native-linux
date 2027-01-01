@@ -5,7 +5,9 @@
 //! reads `HKDFGUARD_POLICY_FILE` and accepts a policy owned by this user.
 //! `HKDFGUARD_FUZZ_DIR` names a `0700` directory whose every ancestor is
 //! owned by root or this user and writable by nobody else (the library
-//! refuses files under anything else; see `src/test_tmp.rs`).
+//! refuses files under anything else; see `src/test_tmp.rs`), and which is
+//! beneath a built-in key file root, `/etc/hkdfguard/keys` or
+//! `/var/lib/hkdfguard/keys`: [`FUZZ_POLICY`] names no `key_files.roots`.
 #![allow(dead_code)]
 
 use arbitrary::Arbitrary;

@@ -7,7 +7,8 @@
 #
 # Needs what fuzzing needs (README.md): a nightly toolchain
 # (HKDFGUARD_FUZZ_TOOLCHAIN, default "nightly"), cargo-fuzz,
-# and HKDFGUARD_FUZZ_DIR naming a private directory.
+# and HKDFGUARD_FUZZ_DIR naming a private directory beneath a built-in key
+# file root.
 #
 # Usage: fuzz/replay-seeds.sh [target...]     (default: every target with seeds)
 set -euo pipefail
