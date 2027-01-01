@@ -17,7 +17,8 @@
 #
 # Needs what fuzzing needs (README.md): a nightly toolchain
 # (HKDFGUARD_FUZZ_TOOLCHAIN, default "nightly"), cargo-fuzz, and
-# HKDFGUARD_FUZZ_DIR naming a private directory.
+# HKDFGUARD_FUZZ_DIR naming a private directory beneath a built-in key
+# file root.
 #
 # Usage: fuzz/campaign.sh <target> <seconds>
 set -euo pipefail
@@ -48,7 +49,11 @@ corpus=fuzz/corpus/$target
 mkdir -p "$corpus"
 inputs=("$corpus") # the first directory is the one libFuzzer adds to
 [[ -d "fuzz/seeds/$target" ]] && inputs+=("fuzz/seeds/$target")
-options=("-max_total_time=$seconds" -timeout=20 -print_final_stats=1)
+# No leak checks: LeakSanitizer attaches to the process as a debugger would,
+# and the ephemeral provider makes the process non-dumpable, which refuses
+# it. libFuzzer checks only now and then, and the check that fails ends the
+# campaign with a "fatal error" that is no finding.
+options=("-max_total_time=$seconds" -timeout=20 -print_final_stats=1 -detect_leaks=0)
 case $target in
     policy)   options+=(-dict=fuzz/policy.dict) ;;
     cli_args) options+=(-dict=fuzz/cli.dict) ;;
