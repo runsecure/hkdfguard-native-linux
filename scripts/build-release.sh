@@ -17,10 +17,10 @@ cd "$(dirname "$0")/.."
 cargo build --release --locked
 
 # The SONAME is a Linux (ELF) name; elsewhere Cargo's output is all there is.
-[ "$(uname -s)" = Linux ] || exit 0
+[[ "$(uname -s)" = Linux ]] || exit 0
 
 src=target/release/libhkdfguard.so
-if [ ! -f "$src" ]; then
+if [[ ! -f "$src" ]]; then
     echo "error: expected build output missing: $src" >&2
     exit 1
 fi

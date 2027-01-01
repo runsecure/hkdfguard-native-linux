@@ -89,8 +89,10 @@ jobs:
           - decrypt_wrapped
           - wrapped_threads
           - envelope
+          - sealed_secret
           - delivery_key_file
           - delivery_state_file
+          - rewrap_dek
     steps:
       # Scheduled: develop. Manual: the commit the run was started on, so
       # what runs is what the cache scope belongs to (see the top).
@@ -132,10 +134,12 @@ jobs:
           TARGET: ${{ matrix.target }}
           SECONDS_PER_TARGET: ${{ inputs.seconds || '900' }}
         run: |
-          # The library refuses files under any directory others can write
-          # to; the runner's home is its own, under root's /home.
-          export HKDFGUARD_FUZZ_DIR="$HOME/.cache/hkdfguard-fuzz"
-          mkdir -p "$HKDFGUARD_FUZZ_DIR" && chmod 0700 "$HKDFGUARD_FUZZ_DIR"
+          # Beneath a built-in key file root, as the harnesses' policy names
+          # none (key_files.roots): a folder of the runner's own, under
+          # root's, as the library refuses files others could replace.
+          export HKDFGUARD_FUZZ_DIR=/var/lib/hkdfguard/keys/fuzz
+          sudo mkdir -p /var/lib/hkdfguard/keys
+          sudo install -d -o "$(id -u)" -g "$(id -g)" -m 0700 "$HKDFGUARD_FUZZ_DIR"
           # The alert is filed against what was fuzzed, not against the
           # branch this workflow file was read from.
           {

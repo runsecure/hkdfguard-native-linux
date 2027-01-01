@@ -20,7 +20,7 @@ set -euo pipefail
 
 section() { printf '\n\033[1;36m== %s ==\033[0m\n' "$1"; }
 
-[ $# -eq 2 ] || { echo "usage: $0 <package-dir> <examples-dir>" >&2; exit 2; }
+[[ $# -eq 2 ]] || { echo "usage: $0 <package-dir> <examples-dir>" >&2; exit 2; }
 pkgs=$1
 examples=$2
 # Root's own private directory, not /tmp, for the build and scratch files.
@@ -32,7 +32,7 @@ work=$(mktemp -d /root/hkdfguard-smoke.XXXXXX)
 # has no findutils, and a failed $(find) would silently install nothing.
 rpms=()
 for f in "$pkgs"/*.rpm; do
-    case "$f" in *-debuginfo-*|*-debugsource-*) ;; *) if [ -f "$f" ]; then rpms+=("$f"); fi ;; esac
+    case "$f" in *-debuginfo-*|*-debugsource-*) ;; *) if [[ -f "$f" ]]; then rpms+=("$f"); fi ;; esac
 done
 
 section "installing packages"
@@ -41,7 +41,7 @@ if command -v apt-get >/dev/null; then
     apt-get update
     apt-get install -y --no-install-recommends gcc libc6-dev pkgconf \
         "$pkgs"/hkdfguard_*.deb "$pkgs"/libhkdfguard1_*.deb "$pkgs"/libhkdfguard-dev_*.deb
-elif [ "${#rpms[@]}" -eq 0 ]; then
+elif [[ "${#rpms[@]}" -eq 0 ]]; then
     echo "no .rpm packages in $pkgs" >&2
     exit 1
 elif command -v dnf >/dev/null; then
@@ -59,26 +59,26 @@ else
 fi
 
 section "installed layout"
-[ "$(stat -c '%U:%G %a' /etc/hkdfguard)" = "root:root 755" ] \
+[[ "$(stat -c '%U:%G %a' /etc/hkdfguard)" = "root:root 755" ]] \
     || { echo "/etc/hkdfguard must be root:root 0755" >&2; exit 1; }
-[ ! -e /etc/hkdfguard/policy.toml ] || { echo "packages must not install a policy" >&2; exit 1; }
+[[ ! -e /etc/hkdfguard/policy.toml ]] || { echo "packages must not install a policy" >&2; exit 1; }
 # The security model's groups, created on install (packaging/hkdfguard.sysusers).
 for group in hkdfguard hkdfguard-deployers; do
     getent group "$group" >/dev/null || { echo "the packages must create group $group" >&2; exit 1; }
 done
-[ -f /usr/lib/sysusers.d/hkdfguard.conf ] || { echo "/usr/lib/sysusers.d/hkdfguard.conf must be installed" >&2; exit 1; }
+[[ -f /usr/lib/sysusers.d/hkdfguard.conf ]] || { echo "/usr/lib/sysusers.d/hkdfguard.conf must be installed" >&2; exit 1; }
 # The TPM key directory, group-owned by hkdfguard so its members can use TPM keys.
-[ "$(stat -c '%U:%G %a' /var/lib/hkdfguard/tpm)" = "root:hkdfguard 750" ] \
+[[ "$(stat -c '%U:%G %a' /var/lib/hkdfguard/tpm)" = "root:hkdfguard 750" ]] \
     || { echo "/var/lib/hkdfguard/tpm must be root:hkdfguard 0750, is $(stat -c '%U:%G %a' /var/lib/hkdfguard/tpm 2>&1)" >&2; exit 1; }
 # The delivery directory and its replay state directory, for envelope
 # delivery: the deployers' group reads the delivery keys root writes, and
 # writes the replay state.
-[ "$(stat -c '%U:%G %a' /var/lib/hkdfguard/delivery)" = "root:hkdfguard-deployers 750" ] \
+[[ "$(stat -c '%U:%G %a' /var/lib/hkdfguard/delivery)" = "root:hkdfguard-deployers 750" ]] \
     || { echo "/var/lib/hkdfguard/delivery must be root:hkdfguard-deployers 0750, is $(stat -c '%U:%G %a' /var/lib/hkdfguard/delivery 2>&1)" >&2; exit 1; }
-[ "$(stat -c '%U:%G %a' /var/lib/hkdfguard/delivery/state)" = "root:hkdfguard-deployers 2770" ] \
+[[ "$(stat -c '%U:%G %a' /var/lib/hkdfguard/delivery/state)" = "root:hkdfguard-deployers 2770" ]] \
     || { echo "/var/lib/hkdfguard/delivery/state must be root:hkdfguard-deployers 2770, is $(stat -c '%U:%G %a' /var/lib/hkdfguard/delivery/state 2>&1)" >&2; exit 1; }
 for dir in /etc/hkdfguard/keys /var/lib/hkdfguard/keys; do
-    [ "$(stat -c '%U:%G %a' "$dir")" = "root:root 755" ] \
+    [[ "$(stat -c '%U:%G %a' "$dir")" = "root:root 755" ]] \
         || { echo "$dir (a default key file root) must be root:root 0755, is $(stat -c '%U:%G %a' "$dir" 2>&1)" >&2; exit 1; }
 done
 
@@ -101,7 +101,7 @@ chgrp hkdfguard /var/lib/hkdfguard/tpm
 chmod 0750 /var/lib/hkdfguard/tpm
 echo "kept root:hkdfguard-deployers 0710 across the reinstall."
 example_policy=/usr/share/hkdfguard/policy.toml.example
-[ "$(stat -c '%U:%G %a' "$example_policy")" = "root:root 644" ] \
+[[ "$(stat -c '%U:%G %a' "$example_policy")" = "root:root 644" ]] \
     || { echo "$example_policy must be installed, root:root 0644" >&2; exit 1; }
 libdir=$(pkg-config --variable=libdir hkdfguard)
 ls -l "$libdir"/libhkdfguard*
@@ -153,7 +153,7 @@ cc -o "$work/wrap_unwrap" "$examples/wrap_unwrap.c" $(pkg-config --cflags --libs
 # Compared as real paths: EL's linker cache reports /lib64, a symlink to
 # /usr/lib64.
 resolved=$(ldd "$work/wrap_unwrap" | awk '$1 == "libhkdfguard.so.1" { print $3 }')
-if [ -z "$resolved" ] || [ "$(readlink -f "$resolved")" != "$(readlink -f "$libdir/libhkdfguard.so.1")" ]; then
+if [[ -z "$resolved" ]] || [[ "$(readlink -f "$resolved")" != "$(readlink -f "$libdir/libhkdfguard.so.1")" ]]; then
     echo "libhkdfguard.so.1 resolves to '${resolved:-nothing}', not the installed $libdir/libhkdfguard.so.1" >&2
     exit 1
 fi
@@ -204,7 +204,7 @@ base64 -w0 < "$keys/dek.bin" | hkdfguard wrap -kf "$keys/wrapped.key" -sn com.co
 if base64 -w0 < "$keys/dek.bin" | hkdfguard wrap -kf "$work/outside.key" -sn com.company.cli --dek-stdin 2>/dev/null; then
     echo "wrap wrote a key file outside key_files.roots" >&2; exit 1
 fi
-[ ! -e "$work/outside.key" ] || { echo "a refused wrap left $work/outside.key" >&2; exit 1; }
+[[ ! -e "$work/outside.key" ]] || { echo "a refused wrap left $work/outside.key" >&2; exit 1; }
 cp "$keys/wrapped.key" "$work/outside.key"
 if out=$("$work/cli_unwrap_check" "$work/outside.key" com.company.cli "$keys/dek.bin" 2>&1); then
     echo "the library read a key file outside key_files.roots" >&2; exit 1

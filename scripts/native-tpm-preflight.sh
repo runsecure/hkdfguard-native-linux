@@ -20,7 +20,7 @@ FAILED=0
 echo "== hkdfguard native TPM preflight =="
 
 # ---- OS ----
-if [ "$(uname -s)" != "Linux" ]; then
+if [[ "$(uname -s)" != "Linux" ]]; then
     fail "this must run on Linux ($(uname -s) detected); the tpm2 feature does not build elsewhere"
     exit 1
 fi
@@ -28,21 +28,21 @@ ok "Linux $(uname -r)"
 
 # ---- TPM device ----
 TCTI="${HKDFGUARD_TCTI:-}"
-if [ -z "$TCTI" ]; then
-    if [ -e /dev/tpmrm0 ]; then
+if [[ -z "$TCTI" ]]; then
+    if [[ -e /dev/tpmrm0 ]]; then
         TCTI="device:/dev/tpmrm0"
-    elif [ -e /dev/tpm0 ]; then
+    elif [[ -e /dev/tpm0 ]]; then
         TCTI="device:/dev/tpm0"
         warn "/dev/tpmrm0 (kernel resource manager) not present; falling back to /dev/tpm0, which cannot be shared with other TPM users"
     fi
 fi
-if [ -z "$TCTI" ]; then
+if [[ -z "$TCTI" ]]; then
     fail "no TPM device found (/dev/tpmrm0 or /dev/tpm0). Enable the TPM/fTPM in firmware, and check 'dmesg | grep -i tpm'"
 else
     ok "TCTI: $TCTI"
     dev="${TCTI#device:}"
-    if [ "$dev" != "$TCTI" ] && [ -e "$dev" ]; then
-        if [ -r "$dev" ] && [ -w "$dev" ]; then
+    if [[ "$dev" != "$TCTI" ]] && [[ -e "$dev" ]]; then
+        if [[ -r "$dev" ]] && [[ -w "$dev" ]]; then
             ok "$dev is readable and writable by $(id -un)"
         else
             fail "$dev is not accessible by $(id -un) (owner $(stat -c '%U:%G %a' "$dev")). Add this user to the 'tss' group (then log in again), or run as root"
@@ -77,7 +77,7 @@ fi
 
 # ---- identify the TPM ----
 MANUFACTURER=""
-if [ -n "$TCTI" ] && command -v tpm2_getcap >/dev/null 2>&1 && [ "$FAILED" -eq 0 ]; then
+if [[ -n "$TCTI" ]] && command -v tpm2_getcap >/dev/null 2>&1 && [[ "$FAILED" -eq 0 ]]; then
     if props=$(tpm2_getcap -T "$TCTI" properties-fixed 2>/dev/null); then
         # Output is YAML; TPM2_PT_MANUFACTURER's `value:` is the 4-char vendor id.
         MANUFACTURER=$(printf '%s\n' "$props" | awk '/TPM2_PT_MANUFACTURER/{f=1} f && /value:/{gsub(/"/,"",$2); print $2; exit}')
@@ -127,14 +127,14 @@ fi
 # ---- optional: PKCS#11 ----
 # Tested on output, not pipeline status: under pipefail an early-exiting
 # consumer would make `find` look like it failed even on a hit.
-if [ -n "$(find /usr/lib /usr/lib64 /usr/local/lib -iname 'libsofthsm2.so' 2>/dev/null | head -n1 || true)" ]; then
+if [[ -n "$(find /usr/lib /usr/lib64 /usr/local/lib -iname 'libsofthsm2.so' 2>/dev/null | head -n1 || true)" ]]; then
     ok "SoftHSM2 present: native-tpm-test.sh will also run the pkcs11 suite"
 else
     warn "SoftHSM2 not present: the pkcs11 suite will be skipped (optional; install 'softhsm2' to include it)"
 fi
 
 echo
-if [ "$FAILED" -ne 0 ]; then
+if [[ "$FAILED" -ne 0 ]]; then
     echo "Preflight FAILED: fix the items above, then run scripts/native-tpm-test.sh" >&2
     exit 1
 fi

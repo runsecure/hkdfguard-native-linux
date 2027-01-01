@@ -4,14 +4,15 @@
 The library and CLI link their Rust dependencies statically, so shipping
 them means shipping those crates' copyright and license texts too. This
 walks Cargo's resolved dependency graph from this crate, for every
-architecture the packages are built for and with every feature enabled
-(what the packages build), along normal dependencies only. Covering all
+architecture the packages are built for and with the features the packages
+are built with, along normal dependencies only. Covering all
 of those architectures, not just the host's, keeps the output identical
 across them, which Debian's Multi-Arch: same packages require. Build
 scripts' dependencies, dev-dependencies and proc-macro crates run at
 compile time and are left out: none of their code is in the binaries.
 
 Usage: third-party-licenses.py > OUTPUT_FILE   (the notices, on standard output)
+       third-party-licenses.py --pipeline > OUTPUT_FILE   (the notices of hkdfguard-pipeline's crates)
        third-party-licenses.py --licenses     (the distinct license expressions, one per line)
 
 Needs only the dependency sources already fetched (`cargo fetch`); runs
@@ -29,12 +30,15 @@ LICENSE_FILE = re.compile(r"^(LICEN[CS]E|COPYING|NOTICE|UNLICENSE|COPYRIGHT)([-.
 
 # Keep in step with the architectures in debian/control and the RPM spec.
 PACKAGED_TARGETS = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+# Keep in step with the features in debian/rules and the RPM spec.
+LIBRARY = ["--features", "tpm2,pkcs11"]
+PIPELINE = ["--manifest-path", "pipeline/Cargo.toml"]
 
 
-def linked_packages():
+def linked_packages(selection):
     platforms = [arg for target in PACKAGED_TARGETS for arg in ("--filter-platform", target)]
     meta = json.loads(subprocess.run(
-        ["cargo", "metadata", "--format-version", "1", "--locked", "--offline", "--all-features", *platforms],
+        ["cargo", "metadata", "--format-version", "1", "--locked", "--offline", *selection, *platforms],
         check=True, capture_output=True, text=True).stdout)
     packages = {p["id"]: p for p in meta["packages"]}
     nodes = {n["id"]: n for n in meta["resolve"]["nodes"]}
@@ -53,7 +57,8 @@ def linked_packages():
                 continue
             seen.add(dep["pkg"])
             stack.append(dep["pkg"])
-    return sorted((packages[i] for i in seen), key=lambda p: (p["name"], p["version"]))
+    # This repository's own crates (hkdfguard, in the pipeline tool) are not third-party.
+    return sorted((packages[i] for i in seen if packages[i]["source"]), key=lambda p: (p["name"], p["version"]))
 
 
 def license_texts(pkg):
@@ -68,9 +73,10 @@ def license_texts(pkg):
 
 
 def main():
-    if sys.argv[1:] not in ([], ["--licenses"]):
+    if sys.argv[1:] not in ([], ["--licenses"], ["--pipeline"]):
         sys.exit(__doc__)
-    pkgs = linked_packages()
+    pipeline = sys.argv[1:] == ["--pipeline"]
+    pkgs = linked_packages(PIPELINE if pipeline else LIBRARY)
     if sys.argv[1:] == ["--licenses"]:
         for expr in sorted({p["license"] or "(see crate)" for p in pkgs}):
             print(expr)
@@ -82,7 +88,8 @@ def main():
     out.reconfigure(encoding="utf-8")
     out.write("Third-party software compiled into HKDFGuard\n"
               "============================================\n\n"
-              "The HKDFGuard library and the hkdfguard command statically link the\n"
+              + ("The hkdfguard-pipeline command statically links the\n" if pipeline else
+                 "The HKDFGuard library and the hkdfguard command statically link the\n") +
               "Rust crates below. Each is distributed under the license(s) shown,\n"
               "followed by the license and notice files from that crate's sources.\n")
     for pkg in pkgs:

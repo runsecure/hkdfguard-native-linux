@@ -105,14 +105,16 @@ pub(crate) fn chacha_kdf_input() -> [u8; CHACHA_KDF_INPUT_LEN] {
 }
 
 /// Derives `K_chacha` from `dek`, finalizing the HMAC straight into `out`
-/// (a session's protected staging region). The HMAC's pad state is on the
-/// stack, as in `provider::software_prf`.
+/// (a session's protected staging region). `hmac` pads the DEK into a block
+/// on the stack, which is zeroed before this returns.
 pub(crate) fn derive_chacha_key(dek: &[u8; 32], out: &mut [u8; 32]) {
     use hmac::digest::FixedOutput;
     use hmac::{Hmac, KeyInit, Mac};
-    let mut mac = <Hmac<sha2::Sha256> as KeyInit>::new_from_slice(dek).expect("HMAC accepts any key length");
-    mac.update(&chacha_kdf_input());
-    mac.finalize_into(out.into());
+    crate::stack_scrub::run(|| {
+        let mut mac = <Hmac<sha2::Sha256> as KeyInit>::new_from_slice(dek).expect("HMAC accepts any key length");
+        mac.update(&chacha_kdf_input());
+        mac.finalize_into(out.into());
+    });
 }
 
 /// A fresh 96-bit nonce from the OS CSPRNG.
@@ -246,12 +248,12 @@ pub(crate) mod nonce_seam {
 
 #[cfg(test)]
 pub(crate) mod vectors {
-    //! The spec's known-answer vectors, loaded from the JSON file.
+    //! The spec's known-answer vectors, from the JSON file.
 
     pub(crate) fn json() -> serde_json_lite::Value {
-        let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/docs/specs/aead-sessions-v1-vectors.json"))
-            .expect("docs/specs/aead-sessions-v1-vectors.json");
-        serde_json_lite::parse(&text)
+        // Compiled in, so the tests also run where the source tree isn't
+        // (scripts/hardware-tests/make-bundle.sh).
+        serde_json_lite::parse(include_str!("../../docs/specs/aead-sessions-v1-vectors.json"))
     }
 
     pub(crate) fn unhex(s: &str) -> Vec<u8> {
@@ -554,7 +556,7 @@ mod tests {
 
     #[test]
     fn the_header_constants_are_these() {
-        let header = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/include/hkdfguard.h")).unwrap();
+        let header = include_str!("../../include/hkdfguard.h");
         for (name, value) in [
             ("HKDFGUARD_AEAD_AES_256_GCM", "1"),
             ("HKDFGUARD_AEAD_CHACHA20_POLY1305", "2"),

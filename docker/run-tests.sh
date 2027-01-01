@@ -34,7 +34,7 @@ cleanup() {
     docker rm -f "$CONTAINER" "$CONTAINER-ro" >/dev/null 2>&1 || true
     docker volume rm -f "$RO_VOLUME" >/dev/null 2>&1 || true
     docker rmi -f "$TAG" >/dev/null 2>&1 || true
-    if [ -n "$NEW_BASE_IMAGE" ]; then
+    if [[ -n "$NEW_BASE_IMAGE" ]]; then
         local id
         id=$(docker image inspect --format '{{.Id}}' "$NEW_BASE_IMAGE" 2>/dev/null) \
             && docker rmi -f "$id" >/dev/null 2>&1 || true

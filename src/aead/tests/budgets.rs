@@ -1,7 +1,7 @@
 //! The encryption-budget registry's size (security review F5;
 //! docs/specs/aead-sessions-v1.md §8): an entry is made at a key's first
-//! encryption and dropped with its last session unless it has counted
-//! enough to be kept.
+//! encryption and removed with its last session unless it has counted
+//! enough to be kept, its count carried on to the key's next session.
 
 use super::wrapped::{dec, enc, release};
 use super::*;
@@ -58,25 +58,28 @@ fn sessions_that_encrypt_once_leave_no_budget_entries_once_released() {
 
 #[test]
 #[serial]
-fn a_count_at_the_keep_threshold_carries_on_after_release_and_one_below_does_not() {
+fn a_count_carries_on_after_release_at_the_keep_threshold_and_below_it() {
     let e = env("");
     keys::seam::set(Some((100, 6)));
     keys::seam::set_keep_at(Some(4));
     let service = e.service("aead.budget.keep");
 
-    // Three, released: under the threshold, so the entry goes.
+    // Three, released: under the threshold, so the entry goes, but its
+    // count doesn't.
     let below = e.wrapped(&service, &dek(1));
     for _ in 0..3 {
         enc(&service, &below, AES, b"", b"v").unwrap();
     }
     assert_eq!(release(&service, &below), status::OK);
     assert_eq!(registry_len(), 0);
-    for _ in 0..6 {
-        enc(&service, &below, AES, b"", b"v").unwrap(); // a fresh count: all six
+    for _ in 0..3 {
+        enc(&service, &below, AES, b"", b"v").unwrap(); // 4..6
     }
     assert_eq!(enc(&service, &below, AES, b"", b"v"), Err(status::ENCRYPTION_LIMIT_REACHED));
     assert_eq!(release(&service, &below), status::OK);
-    assert_eq!(registry_len(), 1, "six counted: kept");
+    assert_eq!(registry_len(), 0, "three of its own since it was reopened: not kept");
+    assert_eq!(enc(&service, &below, AES, b"", b"v"), Err(status::ENCRYPTION_LIMIT_REACHED));
+    assert_eq!(release(&service, &below), status::OK);
 
     // Four, released: at the threshold, kept, and the count carries on.
     let at = e.wrapped(&service, &dek(2));
@@ -84,7 +87,7 @@ fn a_count_at_the_keep_threshold_carries_on_after_release_and_one_below_does_not
         enc(&service, &at, AES, b"", b"v").unwrap();
     }
     assert_eq!(release(&service, &at), status::OK);
-    assert_eq!(registry_len(), 2);
+    assert_eq!(registry_len(), 1);
     enc(&service, &at, AES, b"", b"v").unwrap(); // 5
     enc(&service, &at, AES, b"", b"v").unwrap(); // 6
     assert_eq!(enc(&service, &at, AES, b"", b"v"), Err(status::ENCRYPTION_LIMIT_REACHED));

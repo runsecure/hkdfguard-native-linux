@@ -20,8 +20,15 @@ use ml_dsa::MlDsa87;
 use ml_kem::{Decapsulate, KeyExport, MlKem1024};
 
 fn load(name: &str) -> Value {
-    let path = format!("{}/tests/data/acvp/{name}.json", env!("CARGO_MANIFEST_DIR"));
-    serde_json_lite::parse(&std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}")))
+    // Compiled in, so the tests also run where the source tree isn't.
+    serde_json_lite::parse(match name {
+        "ML-DSA-keyGen-FIPS204" => include_str!("../../tests/data/acvp/ML-DSA-keyGen-FIPS204.json"),
+        "ML-DSA-sigGen-FIPS204" => include_str!("../../tests/data/acvp/ML-DSA-sigGen-FIPS204.json"),
+        "ML-DSA-sigVer-FIPS204" => include_str!("../../tests/data/acvp/ML-DSA-sigVer-FIPS204.json"),
+        "ML-KEM-encapDecap-FIPS203" => include_str!("../../tests/data/acvp/ML-KEM-encapDecap-FIPS203.json"),
+        "ML-KEM-keyGen-FIPS203" => include_str!("../../tests/data/acvp/ML-KEM-keyGen-FIPS203.json"),
+        _ => panic!("no ACVP file {name}"),
+    })
 }
 
 fn bytes(test: &Value, field: &str) -> Vec<u8> {

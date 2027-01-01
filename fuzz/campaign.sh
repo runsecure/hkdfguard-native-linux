@@ -17,7 +17,8 @@
 #
 # Needs what fuzzing needs (README.md): a nightly toolchain
 # (HKDFGUARD_FUZZ_TOOLCHAIN, default "nightly"), cargo-fuzz, and
-# HKDFGUARD_FUZZ_DIR naming a private directory.
+# HKDFGUARD_FUZZ_DIR naming a private directory beneath a built-in key
+# file root.
 #
 # Usage: fuzz/campaign.sh <target> <seconds>
 set -euo pipefail
@@ -48,12 +49,18 @@ corpus=fuzz/corpus/$target
 mkdir -p "$corpus"
 inputs=("$corpus") # the first directory is the one libFuzzer adds to
 [[ -d "fuzz/seeds/$target" ]] && inputs+=("fuzz/seeds/$target")
-options=("-max_total_time=$seconds" -timeout=20 -print_final_stats=1)
+# No leak checks: LeakSanitizer attaches to the process as a debugger would,
+# and the ephemeral provider makes the process non-dumpable, which refuses
+# it. libFuzzer checks only now and then, and the check that fails ends the
+# campaign with a "fatal error" that is no finding.
+options=("-max_total_time=$seconds" -timeout=20 -print_final_stats=1 -detect_leaks=0)
 case $target in
     policy)   options+=(-dict=fuzz/policy.dict) ;;
     cli_args) options+=(-dict=fuzz/cli.dict) ;;
-    # An envelope is up to 9047 bytes: over libFuzzer's default -max_len.
-    envelope) options+=(-max_len=9100) ;;
+    # An envelope is up to 9047 bytes, and a sealed secret 9338: over
+    # libFuzzer's default -max_len.
+    envelope)      options+=(-max_len=9100) ;;
+    sealed_secret) options+=(-max_len=9400) ;;
 esac
 # Findings from an earlier run are not this run's.
 rm -rf "fuzz/artifacts/$target" "fuzz/campaign-$target.sarif"

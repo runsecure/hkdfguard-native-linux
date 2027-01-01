@@ -38,11 +38,23 @@ and it can drive several targets over SSH.
 
    - Install `tpm2-tools`. The probe needs it, and it pulls in the tpm2-tss
      libraries the bundle links against. Install SoftHSM2 too (`softhsm2`;
-     `softhsm` on RHEL and Fedora) if the PKCS#11 suite should run.
+     `softhsm` on RHEL, Fedora and openSUSE) if the PKCS#11 suite should run.
+   - On openSUSE Leap 16, `tpm2.0-tools` alone is not enough.
+     `tpm2-0-tss` holds the udev rules that let the `tss` group open
+     `/dev/tpmrm0`, and `libtss2-tcti-device0` is what talks to a TPM device.
+     A minimal install also lacks `tar`, which unpacks the bundle:
+     `sudo zypper install tpm2.0-tools tpm2-0-tss libtss2-tcti-device0 softhsm tar`.
    - Use an ordinary user in the `tss` group: `sudo usermod -aG tss <user>`,
      then log in again. Don't use root, because the tests that prove another
      user's file is refused skip as root. The runner refuses root unless
      given `--allow-root`.
+   - Hyper-V guests, if you have none yet: from an elevated PowerShell,
+     `scripts\hardware-tests\New-HyperVTestVms.ps1` downloads and verifies
+     installer ISOs for Ubuntu 24.04, AlmaLinux 9 and openSUSE Leap 16, and
+     uses RHEL 9 and 10 ISOs you download from Red Hat into `~\Downloads`. It
+     then creates one Generation 2 VM
+     per ISO with 2048 MB of RAM, Secure Boot and a vTPM. Install each OS from
+     its console.
    - Hyper-V guests: on the host, from an elevated PowerShell, run
      `scripts\hardware-tests\Enable-HyperVTpm.ps1 -VMName <vm>,<vm>`. It
      enables a vTPM on each Generation 2 VM, takes a `pre-hkdfguard`

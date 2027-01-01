@@ -166,9 +166,10 @@ host settings -- no swap or encrypted swap, `kernel.yama.ptrace_scope` of
 `HKDFGUARD_HARDEN_REQUIRE_PROTECTED_SIGNATURE`, makes the call fail unless no
 other process of the same user can debug or inject code into this one. It
 exists for macOS, where that depends on the host executable's code signature
-and is otherwise only a logged warning. On Linux `PR_SET_DUMPABLE` already
-guarantees it, so the flag is accepted and changes nothing -- a
-cross-platform caller can pass it everywhere. Unknown flag bits return
+and is otherwise only a logged warning. On Linux `PR_SET_DUMPABLE` stops
+anyone attaching from then on, and the flag also makes the call fail if a
+process is tracing this one already, or if that can't be determined because
+`/proc` isn't mounted. A cross-platform caller can pass it everywhere. Unknown flag bits return
 `HKDFGUARD_ERR_INVALID_ARGUMENT` before anything is changed.
 
 The `hkdfguard` command always calls it, and refuses to run if it fails.
@@ -314,13 +315,15 @@ the library's own threads run its code, so `libhkdfguard.so` is linked with
 may encrypt at most 2^31 values per process (event 1011 at 2^28, then
 `HKDFGUARD_ERR_ENCRYPTION_LIMIT_REACHED` and event 2010). The count is per
 key and algorithm, and shared by every session with that DEK. It starts at
-the key's first encryption, so decryption never uses it. Once it reaches
-2^16, it is kept for the life of the process, across idle evictions and
-releases. Below that it ends with the key's last session, so that a process
-using one key per object doesn't accumulate a count for every key it has
-seen. Each time that happens, fewer than 2^16 encryptions go uncounted.
-Losing 2^31 that way would take more than 2^15 sessions for one key, each
-ended just under 2^16. The count is not kept across processes or hosts:
+the key's first encryption, so decryption never uses it, and it lasts for
+the life of the process, across idle evictions and releases: releasing a
+session after each operation doesn't reset it. So that a process using one
+key per object doesn't accumulate a count for every key it has seen, a count
+below 2^16 moves, when the key's last session ends, into a fixed table of
+4096 slots that the key's next session starts from. Keys that share a slot
+share what it holds, so a key can be charged for another's encryptions but
+never escapes its own; that can refuse a little-used key only after about
+2^43 encryptions in one process. The count is not kept across processes or hosts:
 rotate the DEK well before the total gets near the limit.
 
 ### Encrypt and decrypt with a wrapped key
@@ -537,7 +540,8 @@ HKDFGuard can't place or wipe. These are all of them:
 | TPM | libtss2 ESAPI (tpm2-tss) | the authValue stored with the key's object handle, and the session keys and HMACs it computes from it for the authorization session | until the per-call ESAPI context is closed, then until the allocator reuses the memory | Not by HKDFGuard: ESAPI owns that memory and frees it with the context |
 | PKCS#11 | cryptoki | the `C_Sign` output in a heap `Vec` | until it is copied into staging, within the call | Yes: wrapped in a zeroizing buffer as it is returned, and wiped as it drops |
 | PKCS#11 | the PKCS#11 module | whatever the module keeps of the `C_Sign` output | the module's choice | Unknown: the module is opaque |
-| External secret, ephemeral | RustCrypto `hmac` | the HMAC pad blocks derived from the KEK, on the stack | the PRF call | No: `hmac` 0.13 has no zeroize support (the SHA-256 states keyed with them are wiped by `sha2`) |
+| External secret, ephemeral | RustCrypto `hmac` | the HMAC pad blocks derived from the KEK, on the stack | the PRF call | Yes, here: `hmac` 0.13 has no zeroize support, but the stack beneath the call is zeroed as it returns (`src/stack_scrub.rs`) |
+| All | RustCrypto `hmac` | the HMAC pad blocks derived from the DEK (deriving the ChaCha subkey) and from the process's commitment keys, and the DEK as their message, on the stack | the derivation | Yes, here: `hmac` 0.13 has no zeroize support, but the stack beneath the call is zeroed as it returns (`src/stack_scrub.rs`) |
 | All | RustCrypto `aes-gcm`, `chacha20poly1305` | the per-call cipher's expanded key, on the stack | the call | Yes: their `zeroize` feature wipes it on drop |
 
 **Envelope delivery.** `hkdfguard wrap --dek-envelope-*` (see "Delivering a
@@ -750,8 +754,9 @@ same IDs, meanings and severities (1004, 1006 and 1007 aside), so one set of ale
 | 1013 | info | A delivery key was created (`hkdfguard delivery-key create`; not written when the service already had one): `delivery_key_id`, `provider`, `kek_fingerprint`. See "Delivering a DEK in an envelope". |
 | 1014 | warning | A delivery key was rotated or a previous one retired: `action=rotated` or `retired`, `delivery_key_id` (the new current key, or the one retired) and, for a rotation, `previous_delivery_key_id`. |
 | 1015 | info | A DEK was wrapped from an envelope, written once the key file is written and the envelope recorded: `delivery=envelope`, `envelope_id`, `signer` (the signer's fingerprint), `delivery_key_id`, `created_at`, `expires_at`, then `provider`, `kek_fingerprint` and `payload_sha256` as 1002 has them. An envelope delivery writes this and not 1002. |
-| 2012 | warning or error | An envelope was refused: `reason` (the reason code's name) and every public field that parsed: `envelope_service`, `envelope_id`, `signer`, `delivery_key_id`, `created_at`, `expires_at`. Error for `ENVELOPE_SIGNER_UNTRUSTED`, `ENVELOPE_SIGNATURE_INVALID`, `ENVELOPE_REPLAYED` and `ENVELOPE_AUTH_FAILED`; warning for the other reasons. It carries the signer's fingerprint even when that signer is not pinned, so an attempt by an unknown signer is visible. Until the signature has verified, these fields are whatever the sender wrote. |
-| 2013 | warning | `hkdfguard wrap` refused a plaintext DEK because the policy's `require_signed_delivery` covers the service (`SIGNED_DELIVERY_REQUIRED`). The DEK was not read. |
+| 1017 | info | A secret was wrapped from a sealed secret (`hkdfguard protect --secret-envelope-*`): 1015's fields, and `secret`. Written instead of 1002. |
+| 2012 | warning or error | An envelope or sealed secret was refused: `reason` (the reason code's name) and every public field that parsed: `envelope_service`, `envelope_id`, `signer`, `delivery_key_id`, `created_at`, `expires_at`. Error for `ENVELOPE_SIGNER_UNTRUSTED`, `ENVELOPE_SIGNATURE_INVALID`, `ENVELOPE_REPLAYED` and `ENVELOPE_AUTH_FAILED`; warning for the other reasons. It carries the signer's fingerprint even when that signer is not pinned, so an attempt by an unknown signer is visible. Until the signature has verified, these fields are whatever the sender wrote. For a sealed secret (`op=protect_envelope`), also `secret`, the name asked for, and `envelope_secret`, the name it was sealed under. |
+| 2013 | warning | `hkdfguard wrap` refused a plaintext DEK because the policy's `require_signed_delivery` covers the service (`SIGNED_DELIVERY_REQUIRED`), or `hkdfguard protect` a plaintext secret because `require_signed_secrets` does (`op=protect_plaintext_refused`, with `secret`). It was not read. |
 | 1016 | info; warning on a move | A DEK was re-wrapped under its service's current KEK (`hkdfguard_rewrap_dek`, or `hkdfguard rewrap`): `old_payload_sha256`, `payload_sha256`, `old_kek_fingerprint`, `kek_fingerprint`, `old_provider`, `provider`, `dek_created_at` (unchanged), and `key_file` when the CLI re-wrapped one. Logged as a warning when `old_provider` and `provider` differ: a payload moved between providers, which only `selection.allow_unwrap_from_lower_provider` allows. Check that each was meant to move. |
 | 2014 | warning | A DEK refused, or an open session ended, by a `[payloads]` age limit (docs/configuration.md "DEK age limits"): `result` (`PAYLOAD_EXPIRED` or `KEY_ROTATION_REQUIRED`), `dek_created_at`, `limit=max` or `limit=encrypt`, `future=true` for a payload dated ahead, and the key file or `payload_sha256`. Once per payload and limit per process. |
 
@@ -769,7 +774,9 @@ recorded as 1015, with `delivery=envelope`, so the audit trail shows which
 way each key file's DEK arrived. Records for generated DEKs
 (`hkdfguard_generate_and_wrap_dek`) carry no `delivery` field. The
 delivery records use `op=wrap_envelope`, `delivery_key_create`,
-`delivery_key_rotate`, `delivery_key_retire` and `wrap_plaintext_refused`.
+`delivery_key_rotate`, `delivery_key_retire` and `wrap_plaintext_refused`,
+and those of sealed secrets `op=protect_envelope` and
+`protect_plaintext_refused`.
 A delivery command that fails for a reason that is not an envelope's (a
 caller who is not root, the policy, the provider, a delivery key or replay
 state file that can't be trusted) is recorded with the existing failure
@@ -1307,14 +1314,15 @@ Builds packages on amd64/x86_64 and arm64/aarch64 for:
 
 Packages land in `dist/packages/<distro>-<arch>/`. Each build runs on its
 own distribution, built against that distribution's glibc and tpm2-tss.
-It runs the default and all-features test suites, then installs into a
+It runs the test suite with the default features and with every provider
+(the features the packages are built with), then installs into a
 clean container of that distribution, where
 [`packaging/smoke-test.sh`](packaging/smoke-test.sh) exercises it. The base
 images are pinned by digest in one table in `build-packages.sh`. CI does
 the same in the `packages` job of
 [`.github/workflows/build.yml`](.github/workflows/build.yml), one job per
-distribution and architecture, each on a native runner; tagged releases
-publish what it builds (see "Releases and verifying downloads").
+distribution and architecture, each on a native runner; releases publish
+what it builds (see "Releases and verifying downloads").
 
 Every target ships tpm2-tss 4.x. Debian 12, RHEL 9 and SLES 15 / Leap 15.6
 ship tpm2-tss 3.x and Amazon Linux 2 older still, so none of them is a
@@ -1322,7 +1330,7 @@ target.
 
 One `debian/` directory serves both Debian-family targets. Built on
 Ubuntu, `packaging/build-deb.sh` adds the customary backport changelog
-entry, so the Ubuntu packages are versioned `0.9.4-1~ubuntu24.04.1` for
+entry, so the Ubuntu packages are versioned `0.9.5-1~ubuntu24.04.1` for
 release `noble`. One spec serves all three RPM targets. On SUSE it follows
 SUSE's naming policy and runs `ldconfig` from scriptlets:
 
@@ -1376,7 +1384,7 @@ push to `main` and `develop` and on every pull request:
 | `test` | `docker/run-tests.sh` -- the full matrix against swtpm and SoftHSM2 -- on amd64 and arm64 |
 | `packages` | `packaging/build-packages.sh` for each distribution and architecture: build, both test suites, lintian, clean-container smoke test |
 | `binaries` | `docker/build-dist.sh` for each architecture |
-| `overlay` | `packaging/build-overlay.sh` for each architecture: both container overlay targets, each tested in a consumer image (see "Container overlay image") |
+| `overlay` | `packaging/build-overlay.sh` for each architecture: both container overlay targets, each tested in a consumer image, where the Go binding must load the library too (see "Container overlay image") |
 
 Each architecture runs on its own native runner (`ubuntu-24.04`,
 `ubuntu-24.04-arm`), not under QEMU. Every third-party action is pinned
@@ -1385,13 +1393,12 @@ proposes updates to those pins weekly.
 
 ## Releases and verifying downloads
 
-Pushing a tag `v<version>` runs
-[`.github/workflows/release.yml`](.github/workflows/release.yml): the
-whole build workflow above, then a `publish` job that
+A release is cut from `main` by
+[`.github/workflows/release.yml`](.github/workflows/release.yml), started
+by hand, never by pushing a tag: the workflow creates the tag itself. Each
+release carries:
 
-1. fails unless the tag names the version in `Cargo.toml`,
-   `debian/changelog` and the RPM spec (`packaging/check-version.sh`);
-2. assembles the release assets
+1. the release assets
    ([`packaging/release-assets.sh`](packaging/release-assets.sh)):
    - `hkdfguard-<version>-<distro>-<arch>.tar.gz` -- one target's `.deb`
      or `.rpm` packages;
@@ -1399,73 +1406,214 @@ whole build workflow above, then a `publish` job that
      (`lib/libhkdfguard.so.1`, with the `libhkdfguard.so` link for
      `-lhkdfguard`, and the static `lib/libhkdfguard.a`), CLI (`bin/`),
      header (`include/`), `LICENSE` and `THIRD-PARTY-LICENSES.txt`;
+   - `hkdfguard-pipeline-<version>-linux-<arch>.tar.gz` -- the pipeline tool
+     (`bin/hkdfguard-pipeline`), for build machines, never for hosts
+     ([ADR-0006](docs/adr/0006-pipeline-sealing-package.md));
    - `SHA256SUMS`;
-3. signs a [SLSA build provenance](https://slsa.dev/spec/v1.0/provenance)
+2. a [SLSA build provenance](https://slsa.dev/spec/v1.0/provenance)
    attestation for every asset, **and for every package and binary inside
-   the tarballs**, with a short-lived Sigstore certificate issued to this
-   repository's release workflow (the public-good Sigstore instance; the
-   signature is recorded in its public transparency log, Rekor);
-4. opens a **draft** GitHub release with the assets and the attestation's
-   Sigstore bundle (`hkdfguard-<version>.sigstore.json`). A maintainer
-   reviews and publishes it.
+   the tarballs**, signed with a short-lived Sigstore certificate issued to
+   this repository's release workflow (the public-good Sigstore instance;
+   the signature is recorded in its public transparency log, Rekor), and
+   its Sigstore bundle, `hkdfguard-<version>.sigstore.json`;
+3. `release-manifest.json` (attested too): the version, the commit, the
+   run that built it, and every asset's SHA-256;
+4. `release-record.json`: the signed tag, the release branch, who approved
+   the run, and the digest each overlay image was pushed as.
 
-The `publish` job runs in a GitHub environment named `release`. Before
-the first release, create it under Settings -> Environments with required
-reviewers and a deployment rule allowing only `v*` tags, and protect `v*`
-tags with a tag ruleset so only maintainers can create them.
+From 0.9.5 the RPMs inside are also signed with the project's package
+signing key ([`packaging/repo/hkdfguard-signing-key.asc`](packaging/repo/hkdfguard-signing-key.asc)),
+before anything is attested, so the attested RPM is the signed one.
 
-Release tags must be **signed** by a key in
-[`.github/release-signers`](.github/release-signers) on `main` (git's
-`allowed_signers` format), and their commit must be on `main`. The
-workflow's first job, `trusted-tag`, reads the signers file from `main`,
-not from the tag's commit, and refuses a tag that is unsigned, lightweight,
-or signed by any other key; nothing is built, signed or published for it.
-To sign with an SSH key, once:
+### Cutting a release
+
+1. Open a pull request to `main` that bumps the version everywhere
+   `packaging/check-version.sh` looks (`Cargo.toml`, `pipeline/Cargo.toml`
+   and its `hkdfguard` dependency, a new top entry in `debian/changelog`,
+   and the RPM spec's `Version` and `%changelog`). Those changelog entries
+   are the release notes. Merge it once CI passes.
+2. Start the release from `main`, on GitHub (Actions > release > Run
+   workflow) or with:
+
+   ```sh
+   gh workflow run release.yml --ref main -f version=0.9.5
+   ```
+
+3. Approve the `release` environment when asked. Check the version and the
+   commit first: nothing after this can be undone.
+
+Never create a `v<version>` tag or a `release/<version>` branch by hand;
+the workflow creates both. The version is `MAJOR.MINOR.PATCH` (the Debian
+and RPM changelogs have no place for a semver pre-release suffix). The run
+refuses a version other than the one the repository is at, and one that
+already has a tag or an overlay image. Then:
+
+| Job | What it does |
+|---|---|
+| `version` | The checks above. |
+| `build` | The whole build workflow above (`build.yml`, the same one CI runs). No environment, no OIDC token, no secrets. |
+| `sign-rpms` | In the `package-signing` environment, the only job that can read the package signing key: signs the RPMs ([`packaging/sign-rpms.sh`](packaging/sign-rpms.sh)) and runs nothing else. |
+| `candidate` | Checks every build artifact against its digest, and that each signed RPM differs from the built one only by its signature ([`packaging/check-signed-rpms.sh`](packaging/check-signed-rpms.sh)); assembles the assets; writes the manifest ([`packaging/release_manifest.py`](packaging/release_manifest.py)); attests the assets, the manifest, the files inside the tarballs and the library each overlay image will hold, and verifies each attestation. Runs nothing that was built. |
+| `overlay-image` | Builds both overlay images, both architectures, into OCI archives. Image build logic runs here, so it holds no environment, no OIDC token and no secrets, and pushes nothing. |
+| `publish` | In the `release` environment, after approval: checks the candidate again, against its digest, the manifest and its attestations; creates the signed tag and the `release/<version>` branch in one push ([`scripts/release-tag.sh`](scripts/release-tag.sh)); pushes each image exactly as built (`skopeo copy --preserve-digests`), never over an existing tag; attests and cosign-signs each image. |
+| `github-release` | Writes `release-record.json` from what the jobs reported and publishes the GitHub Release. |
+| `verify-published` | Checks the GitHub Release and ghcr.io serve exactly what was built, signed and attested. |
+| `package-repositories` | Starts [`package-repos.yml`](.github/workflows/package-repos.yml), which rebuilds the apt, dnf and zypper repositories (see "Package repositories"). |
+
+Jobs hand artifacts on by id, never by name, and each download is checked
+against a SHA-256 digest the uploading job computed, so no job can replace
+another's output under the same name.
+
+The tag is signed with [gitsign](https://github.com/sigstore/gitsign): a
+Sigstore certificate issued to the release workflow's own run, so no
+signing key is stored. GitHub may show it as "Unverified", because it
+doesn't check Sigstore signatures. Check it with:
 
 ```sh
-git config gpg.format ssh
-git config user.signingkey ~/.ssh/id_ed25519.pub
-git config gpg.ssh.allowedSignersFile .github/release-signers  # so git tag -v checks it locally
+gitsign verify-tag v0.9.5 \
+    --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+    --certificate-identity https://github.com/runsecure/hkdfguard-native-linux/.github/workflows/release.yml@refs/heads/main
 ```
 
-then tag with `git tag -s v<version> -m v<version>`. Add or remove a
-release signer only in a reviewed commit to `main`.
+The `release/<version>` branch marks what was released, and is a place to
+prepare a fix for it. Releases are only ever cut from `main`, so bring the
+fix there to publish it.
+
+#### If a release fails
+
+Use **Re-run failed jobs** on the same run. That keeps what was already
+built and approved. Don't start a new run for the same version once its tag
+exists; it is refused.
+
+| Failed in | What exists | What to do |
+|---|---|---|
+| version, build, sign-rpms, candidate, overlay-image | Nothing public | Re-run the failed jobs, or fix `main` and start a new run. |
+| publish, before the tag | Nothing public | The same. If GitHub refuses the tag because `main`'s workflows changed after the run started, start a new run. |
+| publish, after the tag | The tag, the branch, perhaps one image; the run's summary lists each | Re-run the failed jobs and approve again. A tag, branch or image already there is checked and kept, never replaced. |
+| github-release | The tag and both images | Re-run the failed jobs. A draft left by a failed attempt is deleted first; a published release is never touched. |
+| verify-published | Everything | Investigate: what is served differs from what was built. Nothing is undone automatically. |
+| package-repositories | Everything but the repositories | Start `package-repos.yml` from `main` by hand. |
+
+A run's failed jobs can be re-run for 30 days. If a tagged version can't be
+completed, leave its tag and release a new version.
+
+### One-time setup
+
+These are GitHub settings, not code. Until they are in place the release
+workflow fails closed (the release app sign-in, the tag push or an
+environment refuses it):
+
+1. **`release` environment** (Settings > Environments): deployment branches
+   limited to **`main`** (no tags), you as a **required reviewer**, and
+   administrators not allowed to bypass.
+2. **`package-signing` environment**: deployment branches limited to
+   `main`, with the secret `PACKAGE_SIGNING_KEY` (see `package-repos.yml`
+   for making the key). Required reviewers are optional: this job publishes
+   nothing, and `publish` waits for approval anyway.
+3. **Main ruleset** (Settings > Rules > Rulesets) for `main`: require a
+   pull request and the build workflow's status checks, block force pushes
+   and deletion, with an empty bypass list. The environments and the
+   release app trust the workflow *file name* on `main`, not its contents;
+   that is safe only because `main` takes only reviewed pull requests.
+4. **Release app.** In the organization's settings (Developer settings >
+   GitHub Apps), register an app installable only on this account, with no
+   webhook and one repository permission: Contents, read and write.
+   Install it on this repository only. Under Credentials > Workload
+   federation, add a policy for this repository, workflow file
+   `.github/workflows/release.yml`, branch `main`, event
+   `workflow_dispatch`, and the extra claim `environment` = `release`. Set
+   the repository variable `RELEASE_APP_CLIENT_ID` to its client ID. Don't
+   create a private key. (The same app as `hkdfguard-dotnet`'s may be
+   reused, with a second federation policy.)
+5. **Tag rulesets.** Two, for `v*` tags: one that restricts creations,
+   with the release app alone on its bypass list; one that restricts
+   updates and deletions and blocks force pushes, with an empty bypass
+   list. (A bypass covers a whole ruleset, so with one ruleset the app
+   could also move or delete a tag.)
+6. **Release branch ruleset** for `release/**`: block force pushes and
+   deletion, with an empty bypass list.
+7. **Immutable releases**: Settings > General > Releases > **Enable
+   release immutability**.
+8. **Package repositories**: the environments, secrets and variables
+   listed at the top of `package-repos.yml`.
+
+**With a sole maintainer**, GitHub doesn't let you approve your own pull
+requests. Leave the main ruleset's required approvals at 0 and **Prevent
+self-review** off on the environments. That still stops a mistake, a stray
+tag, an unmerged workflow edit and a replaced artifact, but not someone who
+takes over the maintainer's account: protect it with a passkey or hardware
+key. When a second maintainer joins, require one approval and code owner
+review ([`.github/CODEOWNERS`](.github/CODEOWNERS)) on `main`, add them as
+a reviewer on `release`, and turn on **Prevent self-review**.
+
+### Verifying a download
 
 To verify a download -- a release tarball, or a `.deb`, `.rpm` or binary
 taken out of one -- with the [GitHub CLI](https://cli.github.com/):
 
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS
-gh attestation verify hkdfguard_0.9.4-1_amd64.deb \
+gh attestation verify hkdfguard_0.9.5-1_amd64.deb \
     --repo runsecure/hkdfguard-native-linux \
     --signer-workflow runsecure/hkdfguard-native-linux/.github/workflows/release.yml \
-    --source-ref refs/tags/v0.9.4
+    --source-ref refs/heads/main
 ```
 
 Without network access to GitHub, pass the bundle from the release:
-`--bundle hkdfguard-<version>.sigstore.json`. A successful verification
-proves the file was built by this repository's release workflow, from the
-commit and tag the attestation names; it says nothing about whether that
-code is correct.
+`--bundle hkdfguard-<version>.sigstore.json`. `--signer-workflow` and
+`--source-ref` pin the attestation to the release workflow run from
+`main` (`--repo` alone would accept one from any workflow, on any branch).
+Add `--source-digest <commit>`, the commit `v<version>` points at, to pin
+it to that version's commit. A successful verification proves the file was
+built by this repository's release workflow from the commit the
+attestation names; it says nothing about whether that code is correct.
+
+Releases up to 0.9.4 were made from their pushed tag: for those, use
+`--source-ref refs/tags/v<version>`, and the certificate identity
+`.../release.yml@refs/tags/v<version>` below.
 
 Or with cosign (2.4+), which needs no GitHub account, naming the exact
-workflow and tag:
+workflow and branch:
 
 ```sh
 cosign verify-blob-attestation --new-bundle-format \
-    --bundle hkdfguard-0.9.4.sigstore.json \
+    --bundle hkdfguard-0.9.5.sigstore.json \
     --type https://slsa.dev/provenance/v1 \
     --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-    --certificate-identity https://github.com/runsecure/hkdfguard-native-linux/.github/workflows/release.yml@refs/tags/v0.9.4 \
-    hkdfguard_0.9.4-1_amd64.deb
+    --certificate-identity https://github.com/runsecure/hkdfguard-native-linux/.github/workflows/release.yml@refs/heads/main \
+    hkdfguard_0.9.5-1_amd64.deb
 ```
 
 [docs/installation.md](docs/installation.md#download-and-verify) has a
 Dockerfile that verifies a release this way before installing it.
 
-The attestations prove provenance; they do not make the packages
-installable from a signed apt, dnf or zypper repository. Those check GPG
-signatures on repository metadata, which these releases do not provide.
+The attestations prove provenance. For installing with apt, dnf or zypper,
+see "Package repositories" below.
+
+## Package repositories
+
+After each release, [`.github/workflows/package-repos.yml`](.github/workflows/package-repos.yml)
+rebuilds signed apt (Debian 13, Ubuntu 24.04), dnf (EL10, Amazon Linux 2023)
+and zypper (SLES 16) repositories from the published releases' package
+tarballs ([`packaging/build-repos.sh`](packaging/build-repos.sh)), and
+deploys them as one static site to Cloudflare Pages. The site's front page
+has the install commands for each distribution.
+
+Nothing is rebuilt for the repositories: each tarball is checked against the
+release workflow's attestation, and the packages in it are published byte
+for byte; only the repository indexes are made, and signed, there. The
+indexes and the RPMs are signed with the package signing key
+([`packaging/repo/hkdfguard-signing-key.asc`](packaging/repo/hkdfguard-signing-key.asc)),
+which the RPMs carry from the release itself. After each deployment the
+workflow installs from the live site on every target and architecture
+([`packaging/repo-install-test.sh`](packaging/repo-install-test.sh)), with
+signature checking on.
+
+It runs in three environments: `package-repos` (signs the indexes; holds
+the key), `package-deploy` (runs wrangler; holds only the Cloudflare Pages
+token and the already-signed site, so the key and the token never meet),
+and the install tests, which hold neither. Its setup is at the top of the
+workflow file.
 
 ## Container overlay image
 
@@ -1499,7 +1647,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         libtss2-esys-3.0.2-0t64 libtss2-mu-4.0.1-0t64 libtss2-tctildr0t64 \
     && rm -rf /var/lib/apt/lists/*
-COPY --from=ghcr.io/runsecure/hkdfguard-overlay:0.9.4 / /
+COPY --from=ghcr.io/runsecure/hkdfguard-overlay:0.9.5 / /
 ```
 
 - **Debian-family images only**, with glibc 2.39 or newer: Ubuntu 24.04+
@@ -1514,6 +1662,12 @@ COPY --from=ghcr.io/runsecure/hkdfguard-overlay:0.9.4 / /
 - **dpkg doesn't know about these files.** `apt` won't upgrade them, and
   installing the `libhkdfguard1` package later in the same image conflicts
   with them; update by changing the overlay tag.
+- **The language bindings read the version from the library itself.** Each
+  refuses a library older than it supports. From 0.9.5 on the library states
+  its version in an ELF note
+  ([`src/version_note.rs`](src/version_note.rs)), so a binding that reads the
+  note loads this copy like a package's. Earlier libraries have no note, and
+  a binding refuses one that no package installed.
 - **To use SoftHSM2 with the `hkdfguard-overlay-dev` image**, install `softhsm2`, initialize
   a token labelled `hkdfguard`
   (`softhsm2-util --init-token --free --label hkdfguard ...`), and write
@@ -1523,28 +1677,31 @@ COPY --from=ghcr.io/runsecure/hkdfguard-overlay:0.9.4 / /
   the token directory (`/var/lib/softhsm/tokens`) on a volume so its keys
   outlive the container.
 
-The release workflow's `overlay` job builds both architectures from the
-packages the build workflow tested, pushes them, attests each image with
-Sigstore, and signs each with cosign (keyless, as the release workflow;
-the job fails unless the signature then verifies). To verify one:
+The release workflow's `overlay-image` job builds both architectures from
+the packages the build workflow tested, into OCI archives, without pushing
+them. Only after the release is approved does the `publish` job push each
+archive exactly as built (its digest unchanged), never over an existing
+tag, then attest each image with Sigstore and sign it with cosign (keyless,
+as the release workflow; the job fails unless the signature then verifies).
+To verify one (for 0.9.4 and earlier, use the tag's identity, as above):
 
 ```sh
-gh attestation verify oci://ghcr.io/runsecure/hkdfguard-overlay:0.9.4 \
+gh attestation verify oci://ghcr.io/runsecure/hkdfguard-overlay:0.9.5 \
     --repo runsecure/hkdfguard-native-linux \
     --signer-workflow runsecure/hkdfguard-native-linux/.github/workflows/release.yml \
-    --source-ref refs/tags/v0.9.4
+    --source-ref refs/heads/main
 # or the cosign signature, with cosign 3.0+:
-cosign verify ghcr.io/runsecure/hkdfguard-overlay:0.9.4 \
+cosign verify ghcr.io/runsecure/hkdfguard-overlay:0.9.5 \
     --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-    --certificate-identity https://github.com/runsecure/hkdfguard-native-linux/.github/workflows/release.yml@refs/tags/v0.9.4
+    --certificate-identity https://github.com/runsecure/hkdfguard-native-linux/.github/workflows/release.yml@refs/heads/main
 ```
 
 In a build, verify the image's digest and copy from that digest, not the
 tag; see [docs/installation.md](docs/installation.md).
 
-Before building the images, the same job attests the library file each
-one holds and puts that bundle beside it, failing the release unless the
-bundle verifies the file. The deployed library, in your image or after
+Before the images are built, the `candidate` job attests the library file
+each one holds, and that bundle is put beside it, failing the release unless
+the bundle verifies the file. The deployed library, in your image or after
 copying it out, then verifies against its own bundle:
 
 ```sh
@@ -1552,11 +1709,11 @@ lib=/usr/lib/x86_64-linux-gnu/libhkdfguard.so.1
 gh attestation verify "$lib" --bundle "$lib.sigstore.json" \
     --repo runsecure/hkdfguard-native-linux \
     --signer-workflow runsecure/hkdfguard-native-linux/.github/workflows/release.yml \
-    --source-ref refs/tags/v0.9.4
+    --source-ref refs/heads/main
 # or, with cosign 2.4+:
 cosign verify-blob-attestation --new-bundle-format --bundle "$lib.sigstore.json" \
     --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-    --certificate-identity-regexp '^https://github\.com/runsecure/hkdfguard-native-linux/\.github/workflows/release\.yml@refs/tags/v' \
+    --certificate-identity https://github.com/runsecure/hkdfguard-native-linux/.github/workflows/release.yml@refs/heads/main \
     --type slsaprovenance1 "$lib"
 ```
 
@@ -1566,6 +1723,9 @@ To build and test locally, from `dist/packages/ubuntu24.04-<arch>/`
 ```sh
 packaging/build-overlay.sh    # hkdfguard-overlay:local and hkdfguard-overlay-dev:local for this architecture
 ```
+
+Set `GO_BINDING` to a checkout of `hkdfguard-go` to test, as CI does, that the
+Go binding loads the library from each consumer image.
 
 ## External-secret file requirements
 
@@ -1880,7 +2040,7 @@ its reason code and one audit record, and nothing is written:
 | 3 | The service has a delivery key, and the envelope was sealed to its current or previous one | `DELIVERY_KEY_NOT_FOUND`, `ENVELOPE_WRONG_DELIVERY_KEY` |
 | 4 | The SHA-256 of the signer's public key is pinned for this service, in the policy as it reads now | `ENVELOPE_SIGNER_UNTRUSTED` |
 | 5 | The ML-DSA-87 signature verifies | `ENVELOPE_SIGNATURE_INVALID` |
-| 6 | It is not from the future (beyond `clock_skew_seconds`), has not expired, and its lifetime is at most `max_envelope_lifetime_seconds` | `ENVELOPE_EXPIRED` |
+| 6 | It is not from the future (beyond `clock_skew_seconds`), has not passed the sender's `expires_at`, and was created less than `max_envelope_lifetime_seconds` ago | `ENVELOPE_EXPIRED` |
 | 7 | It has not been accepted before, and is not older than the newest envelope accepted for the service | `ENVELOPE_REPLAYED` |
 | 8 | Only now: unwrap the delivery key's seed under the service's KEK, decapsulate, derive the envelope key, decrypt the DEK | `ENVELOPE_AUTH_FAILED`, or the unwrap's own code |
 | 9 | Wrap the DEK under the service's KEK, with the existing wrap code | the wrap's own code |
@@ -1942,6 +2102,40 @@ with no pinned signer, or sets `true` with no pinned signer at all, is
 invalid, and every call then fails (`POLICY_INVALID`), since nothing could
 be delivered.
 
+**Sealed secrets.** A password or other secret of 1 to 256 bytes can be
+delivered the same way. `hkdfguard-pipeline seal-secret`, the pipeline
+package's command, seals one secret to every host it is given, each file on
+its own: there is no bundle, and no order between different secrets.
+`hkdfguard protect` opens it on the host:
+
+```sh
+# In the pipeline. Needs no agent, policy or provider. Writes
+# release/hosts/<host>/ssl.certificate.sealed for each host in hosts.toml.
+printf '%s' "$CERT_PASSWORD" | hkdfguard-pipeline seal-secret \
+    --service-name com.company.orders --secret-name ssl.certificate \
+    --hosts hosts.toml --expires-in 15m --out release \
+    --value-stdin --sign-key signer.key
+
+# On each host, as root or a deployer.
+hkdfguard protect -sn com.company.orders -sid ssl.certificate \
+    --secret-envelope-file ssl.certificate.sealed \
+    -kf /var/lib/hkdfguard/keys/app/cert.pass -g app
+```
+
+It uses the service's delivery key and pinned signers, and the checks
+above, with one more after step 2: it must have been sealed under the name
+given as `--secret-name` (`ENVELOPE_WRONG_SECRET`). The result is what
+`protect` makes from a plaintext secret, and the application reads it with
+the same calls. Audit event 1017 records it. Replay is tracked per secret
+name. `require_signed_secrets`, in the policy's `[delivery]` table, makes
+`protect` refuse a plaintext secret for the services it names, as
+`require_signed_delivery` does for DEKs. Larger data, such as a private
+key, is encrypted under the DEK instead (`hkdfguard-pipeline encrypt`).
+[docs/usage.md](docs/usage.md#delivering-a-sealed-secret) has a worked
+example and the limits;
+[docs/specs/secret-delivery-v1.md](docs/specs/secret-delivery-v1.md) the
+format.
+
 **Limits.** What envelope delivery does not do:
 
 - **`require_signed_delivery` does not bind applications.** It is a rule of
@@ -1985,10 +2179,11 @@ name in parentheses.
 | -132 | `ENVELOPE_WRONG_DELIVERY_KEY` | Sealed to a key that is not this service's current or previous one |
 | -133 | `ENVELOPE_SIGNER_UNTRUSTED` | The signer is not pinned for this service |
 | -134 | `ENVELOPE_SIGNATURE_INVALID` | The signature does not verify |
-| -135 | `ENVELOPE_EXPIRED` | Expired, not yet valid, or a lifetime longer than the policy allows |
+| -135 | `ENVELOPE_EXPIRED` | Past the sender's expiry, not yet valid, or older than the policy allows |
 | -136 | `ENVELOPE_REPLAYED` | Already accepted, or older than one already accepted |
-| -137 | `ENVELOPE_AUTH_FAILED` | The DEK failed AES-GCM authentication after decapsulation |
-| -138 | `SIGNED_DELIVERY_REQUIRED` | A plaintext DEK was refused by `require_signed_delivery` |
+| -137 | `ENVELOPE_AUTH_FAILED` | The DEK or secret failed AES-GCM authentication after decapsulation |
+| -138 | `SIGNED_DELIVERY_REQUIRED` | A plaintext DEK was refused by `require_signed_delivery`, or a plaintext secret by `require_signed_secrets` |
+| -139 | `ENVELOPE_WRONG_SECRET` | A sealed secret was sealed under another secret name |
 
 **Build.** The code is behind a Cargo feature, `delivery`, which is on by
 default and in every package. It brings in RustCrypto `ml-kem` 0.3.8 and
@@ -2060,8 +2255,8 @@ event 1004, naming the fingerprint. Running `provision` afterwards creates
 a new, different KEK.
 
 Once the KEK is retired, `retire` also removes the service's envelope
-delivery files (`<service>.dk`, `<service>.dk-prev` and
-`state/<service>.state` in the delivery directory): the delivery keys were
+delivery files (`<service>.dk`, `<service>.dk-prev`,
+`state/<service>.state` and `state/<service>@<secret name>.state` in the delivery directory): the delivery keys were
 sealed under that KEK and can never be opened again. A file that can't be
 removed is reported in the log, and does not undo the retirement. The
 state file is removed only under the service's delivery lock, which
@@ -2235,11 +2430,12 @@ require_pinned_keys = true          # only services in pinned_keys have a key on
 
 [delivery]                          # envelope delivery; see "Delivering a DEK in an envelope". Every key is optional
 key_dir = "/var/lib/hkdfguard/delivery"   # absolute path; delivery keys and replay state. Never created by the library
-max_envelope_lifetime_seconds = 3600      # 60..86400: the longest expires_at - created_at accepted; one setting for the host
+max_envelope_lifetime_seconds = 3600      # 60..86400: the age from which a delivery is refused, whatever its own expiry
 clock_skew_seconds = 300                  # 0..3600: how far in the future an envelope's created_at may be
 require_signed_delivery = ["com.company.orders"]   # true | false | a list of services: `wrap` refuses a plaintext DEK
                                     # for them. Default: nobody. Each service named must have a pinned signer,
                                     # and `true` needs at least one pinned signer, or the policy is invalid
+require_signed_secrets = false      # the same, for `protect` and plaintext secrets
 
 [delivery.pinned_signers]           # per service: 1 to 16 SHA-256 fingerprints (64 hex characters each) of the
 "com.company.orders" = ["<64 hex>"] # ML-DSA-87 keys that may sign its envelopes; a service with none accepts no envelope.
@@ -2427,10 +2623,12 @@ on) rather than its default.
   reference into the one self-wiping buffer that holds them, because a
   value returned by value is copied, and the bytes it was copied from stay
   in a dead stack frame nothing wipes
-  (`tests/security_review_2026_12.rs` scans the stack for them). What stays
-  out of reach is stack residue inside the RustCrypto crates themselves:
-  the HMAC pad blocks `hmac` 0.13 derives from a software-held KEK (it has
-  no zeroize support) and compression-function temporaries.
+  (`tests/security_review_2026_12.rs` scans the stack for them). `hmac`
+  0.13, which has no zeroize support, leaves the block it pads a key into
+  on the stack; the stack beneath each call keyed with a software-held KEK
+  or a DEK is zeroed as the call returns (`src/stack_scrub.rs`). What stays
+  out of reach is what the other RustCrypto crates leave of their
+  temporaries on the stack.
 - **On any `hkdfguard_unwrap_dek` failure, the caller's entire declared
   output buffer is zeroed** before returning -- no partial or stale key
   material is ever left behind.
@@ -2484,6 +2682,7 @@ src/
   delivery/                 Envelope delivery (feature `delivery`, default; docs/specs/dek-delivery-v1.md)
     mod.rs                  What the CLI calls: delivery keys, wrap from an envelope, sealing, signer keys
     format.rs               The envelope format and its parser
+    sealed_secret.rs        The sealed secret format and its parser (docs/specs/secret-delivery-v1.md)
     seal.rs                 ML-KEM-1024, the envelope key, AES-256-GCM, ML-DSA-87 signing and verification
     files.rs                The delivery key file and the replay state file
     host.rs                 The delivery directory, the delivery-key lifecycle, the host's check order
@@ -2533,8 +2732,9 @@ build.rs                     Sets the shared library's SONAME (libhkdfguard.so.1
 debian/                      Debian packaging (dpkg-buildpackage)
 .github/
   workflows/build.yml        CI: lint, cargo deny, test matrix, packages, binaries
-  workflows/release.yml      v* tags: build, attest (Sigstore), draft release, signed overlay images
-  release-signers            SSH keys release.yml accepts on a v* tag (read from main)
+  workflows/release.yml      From main, by hand: build, sign RPMs, attest, approve, signed tag, images, release
+  workflows/package-repos.yml  Signed apt/dnf/zypper repositories on Cloudflare Pages
+  CODEOWNERS                 Who reviews the release, build and packaging files
   dependabot.yml             Weekly updates to the pinned action SHAs
 packaging/
   build-packages.sh          Builds and smoke-tests the .deb and .rpm packages
@@ -2542,6 +2742,11 @@ packaging/
   build-deb.sh, build-rpm.sh In-container package builds
   smoke-test.sh              Installs packages into a clean container and uses them
   release-assets.sh          Release tarballs, SHA256SUMS and attestation subjects from CI artifacts
+  release_manifest.py        Artifact digests, release-manifest.json and release-record.json
+  image-digest.sh            An image's digest in a registry or an OCI archive
+  sign-rpms.sh, check-signed-rpms.sh   Signs the RPMs; checks only a signature was added
+  build-repos.sh             The apt, dnf and zypper repositories, as one static site
+  repo-install-test.sh       Installs from the live repositories in a clean container
   build-overlay.sh           Builds the scratch overlay images and tests them in consumer images
   overlay/Dockerfile         FROM scratch overlay: the library and CLI from the packages
   overlay/policy.dev.toml    The dev overlay image's policy: SoftHSM2, else ephemeral

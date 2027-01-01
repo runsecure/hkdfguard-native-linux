@@ -26,7 +26,7 @@ BUNDLE=
 RUN_ARGS=
 KEEP=0
 TARGETS=()
-while [ $# -gt 0 ]; do
+while [[ $# -gt 0 ]]; do
     case "$1" in
         --bundle) BUNDLE=${2:?--bundle needs a file}; shift 2 ;;
         --args) RUN_ARGS=${2?--args needs a value}; shift 2 ;;
@@ -35,7 +35,7 @@ while [ $# -gt 0 ]; do
         *) TARGETS+=("$1"); shift ;;
     esac
 done
-[ "${#TARGETS[@]}" -gt 0 ] || { echo "usage: $0 [--bundle FILE] [--args \"...\"] [--keep] user@host ..." >&2; exit 2; }
+[[ "${#TARGETS[@]}" -gt 0 ]] || { echo "usage: $0 [--bundle FILE] [--args \"...\"] [--keep] user@host ..." >&2; exit 2; }
 case "$RUN_ARGS" in reboot*) KEEP=1 ;; esac
 
 # --args is split into words on purpose ("reboot capture"), and those words
@@ -52,11 +52,11 @@ for t in "${TARGETS[@]}"; do
     host=${t#*@}
     [[ "$host" =~ ^[A-Za-z0-9][A-Za-z0-9._:-]*$ ]] || { echo "target \"$t\": the host part is not a plain host name" >&2; exit 2; }
 done
-if [ -z "$BUNDLE" ]; then
+if [[ -z "$BUNDLE" ]]; then
     BUNDLE=$(ls -1t build-hardware-tests/hkdfguard-hardware-tests-*.tar.gz 2>/dev/null | head -n1)
-    [ -n "$BUNDLE" ] || { echo "no bundle in build-hardware-tests/: run scripts/hardware-tests/make-bundle.sh first" >&2; exit 1; }
+    [[ -n "$BUNDLE" ]] || { echo "no bundle in build-hardware-tests/: run scripts/hardware-tests/make-bundle.sh first" >&2; exit 1; }
 fi
-[ -f "$BUNDLE" ] || { echo "no such bundle: $BUNDLE" >&2; exit 1; }
+[[ -f "$BUNDLE" ]] || { echo "no such bundle: $BUNDLE" >&2; exit 1; }
 echo "bundle: $BUNDLE"
 
 REMOTE_DIR=hkdfguard-hardware-tests # the tarball's top-level directory, in the remote home
@@ -93,8 +93,8 @@ for t in "${TARGETS[@]}"; do
             || echo "(could not fetch $name from $t)"
     done < <(ssh "$t" "cd $REMOTE_DIR 2>/dev/null && ls -1 hardware-tests-*.log tpm-capabilities-*.txt 2>/dev/null")
     [[ "$fetched" -gt 0 ]] || echo "(no logs on $t to fetch)"
-    [ "$KEEP" = 1 ] || ssh "$t" "rm -rf $REMOTE_DIR" || true
-    if [ "$code" -eq 0 ]; then RESULTS+=("$t: passed"); else RESULTS+=("$t: FAILED (exit $code)"); FAILED=1; fi
+    [[ "$KEEP" = 1 ]] || ssh "$t" "rm -rf $REMOTE_DIR" || true
+    if [[ "$code" -eq 0 ]]; then RESULTS+=("$t: passed"); else RESULTS+=("$t: FAILED (exit $code)"); FAILED=1; fi
 done
 
 echo

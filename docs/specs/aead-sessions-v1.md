@@ -1,6 +1,6 @@
 # Specification: native encrypt and decrypt with implicit key-file sessions, version 1
 
-**Status:** Draft for implementation · **Date:** 2026-12-14, revised 2026-12-14 (caller identity, unloading, Windows details), amended 2026-12-16 (wrapped-key sessions, §16; DEK age and re-wrapping, §17), amended 2026-12-18 (December 2026 security review: budget entries, §8, §16.9; age limits on a failing refresh, §17.4; CLI `rewrap`, §17.6; event 1016, §17.7; tests, §11.2, §17.8)
+**Status:** Draft for implementation · **Date:** 2026-12-14, revised 2026-12-14 (caller identity, unloading, Windows details), amended 2026-12-16 (wrapped-key sessions, §16; DEK age and re-wrapping, §17), amended 2026-12-18 (December 2026 security review: budget entries, §8, §16.9; age limits on a failing refresh, §17.4; CLI `rewrap`, §17.6; event 1016, §17.7; tests, §11.2, §17.8), amended 2026-12-29 (a removed budget entry's count is carried, §8, §11.2, §16.9)
 **Decision records:** [ADR-0003](../adr/0003-native-aead-sessions.md); [ADR-0005](../adr/0005-wrapped-key-sessions.md) for wrapped-key sessions, DEK age and re-wrapping (§16, §17)
 **Applies to:** hkdfguard-native-linux (reference), hkdfguard-native-mac, hkdfguard-native-windows
 **Canonical copy:** `hkdfguard-native-linux/docs/specs/aead-sessions-v1.md`. The Mac and Windows
@@ -402,7 +402,7 @@ and is not stored in protected memory.
 |---|---|---|
 | Linux | `(euid, egid, supplementary groups)`, the groups sorted, from `geteuid`, `getegid`, `getgroups` | Per-thread credential changes made with raw system calls (`setfsuid`, a per-thread `setresuid`) are not supported with encrypt and decrypt; the README says so. |
 | macOS | `(euid, egid)` | The keychain's access control follows the process's code identity, not the uid; the agent confirms that nothing else applies. |
-| Windows | The thread's effective token (the impersonation token if there is one, else the process token): its logon session (`TOKEN_STATISTICS.AuthenticationId`), user SID, integrity level, and whether it is restricted (`IsTokenRestricted`) or an AppContainer token (`TokenIsAppContainer`) | So a service impersonating its clients holds one session per client. Two tokens that differ only in ways this tuple can't see share a session; the agent confirms that each element above changes for the token variants the README names (elevated and filtered admin tokens, restricted tokens, AppContainers, other users). |
+| Windows | The thread's effective token (the impersonation token if there is one, else the process token): its logon session (`TOKEN_STATISTICS.AuthenticationId`), user SID, integrity level, whether it is restricted (`IsTokenRestricted`) or an AppContainer token (`TokenIsAppContainer`), whether it can act as its user (a primary token, or an impersonation token at `SecurityImpersonation` or above), and a SHA-256 digest of its access-relevant state: whether its user SID is deny-only, its groups with their attributes (enabled, deny-only), its restricting SIDs and whether they apply to writes only, its enabled privileges, its AppContainer SID, capabilities and whether it is a less-privileged AppContainer, its process trust level, its user and device claims, and its device groups | So a service impersonating its clients holds one session per client, not one per token object: two tokens of one client with the same groups, restrictions and privileges share it. Two restricted tokens with different restricting SIDs, a write-restricted and a fully restricted token, a token with a group disabled or its user SID deny-only, and an identification-level token are each their own identity, so none can reach a session another opened, and each runs every check itself. The agent confirms that each element above changes for the token variants the README names (elevated and filtered admin tokens, restricted tokens, AppContainers, identification-level tokens, other users). |
 
 A call whose identity can't be read (Windows: `OpenThreadToken` fails with anything but
 `ERROR_NO_TOKEN`) returns `INTERNAL_ERROR` and opens nothing.
@@ -767,7 +767,8 @@ Known ones to start from:
 |---|---|---|
 | Linux, TPM2 | `TPM2_HMAC` response (`K_wrap`) in tss-esapi / tpm2-tss buffers | Session parameter encryption keeps it off the bus; process memory is the library's. Record whether those types zeroize. |
 | Linux, PKCS#11 | `C_Sign` output (`K_wrap`) in the cryptoki result `Vec` and the module's own buffers | Copy into staging and wipe the `Vec` immediately. The module is opaque. |
-| Linux, external-secret / ephemeral | HMAC inner and outer pad state on the stack | Already documented in `provider::software_prf`. |
+| Linux, every provider | HMAC pad blocks derived from the DEK (step 4's `K_chacha`) and the DEK as a commitment's message, on the stack | The HMAC library has no zeroize support. The stack beneath the call MUST be zeroed as it returns. |
+| Linux, external-secret / ephemeral | HMAC pad blocks derived from the KEK, on the stack | As above: the stack beneath the call MUST be zeroed as it returns (`provider::software_prf`). |
 | macOS | ECDH / ML-KEM shared secret and the HKDF-derived wrapping key as CryptoKit `SymmetricKey`; `AES.GCM.open`'s returned `Data` | `SymmetricKey` can't be zeroed or placed. Copy the DEK out of the `Data` into staging and `secureZero` the `Data` at once (mind copy-on-write). |
 | Windows, TPM (Platform Crypto Provider) | Version 2: the `NCryptSignHash` HMAC result (`K_wrap`). Version 1: the ECDH shared secret from `NCryptSecretAgreement` / `NCryptDeriveKey`. Both pass through the PCP KSP's and TBS's command and response buffers in this process before reaching the caller's buffer. | Opaque to HKDFGuard. Record what the agent can establish about their lifetime and wiping. |
 | Windows, Software KSP | The same values, computed in the key isolation service (LSA, `lsass.exe`) and returned over local RPC: the KSP's copy in `lsass`, and the RPC runtime's marshalling buffers in this process | Opaque to HKDFGuard. `lsass` is outside this process; record it as such. |
@@ -822,19 +823,37 @@ neither the process nor the normal (VTL0) kernel can read it.
 - **When an entry exists.** An entry is created at a session's first encryption with
   that key and algorithm, not when the session opens, so a session that only decrypts
   creates none. When a session ends (release, idle eviction, a key-file change, an age
-  limit), each of its entries is removed if no other live session holds it and its count
-  is below **2^16**. The decision is made under the registry lock, so no other session
-  can be taking the same entry at that moment. An entry that has reached 2^16 is kept for
-  the life of the process, and its count survives every later session of that key.
-- **What can go uncounted.** A count is dropped only below 2^16. To leave 2^31
-  encryptions of one key uncounted, a process would have to open and end sessions for it
-  more than 2^15 times, each just under the threshold; the limit of 2^31 keeps a further
-  factor of two below the SP 800-38D bound for that case. Without this rule a process
-  using one wrapped key per object would grow the registry by two entries per object for
-  its whole life.
-- The count is incremented atomically before encrypting. If it exceeds the limit, the
-  increment is undone and `ENCRYPTION_LIMIT_REACHED` is returned (event 2010, once per
-  key per process). The increment that reaches exactly 2^28 writes event 1011.
+  limit), each of its entries is removed if no other live session holds it and the entry
+  itself has counted fewer than **2^16** encryptions. The decision is made under the
+  registry lock, so no other session can be taking the same entry at that moment. An entry
+  that has counted 2^16 is kept for the life of the process.
+- **A removed entry's count is carried, not dropped.** The registry has a fixed table of
+  **4096** slots, each a 64-bit count and two flags (warning reported, limit reported), all
+  zero when the process starts. A key's slot is the first 12 bits of its registry index:
+  the first two bytes read as a big-endian number, shifted right by 4.
+  - A new entry's *base* is its slot's count, and its flags are the slot's.
+  - An entry's *total* is its base plus its *own* encryptions. The total is what the
+    warning and the limit are compared with; the own count alone decides whether the entry
+    is kept. (Deciding on the total would keep every later key of a slot past 2^16.)
+  - Removing an entry adds its own count to its slot, saturating, and sets the slot's
+    flags that the entry has set. The slot count never goes down, and nothing is added for
+    an entry that is kept.
+
+  So opening and ending a session for each operation still reaches the warning and the
+  limit, and a process using one wrapped key per object does not grow the registry by two
+  entries per object for its whole life.
+- **Keys that share a slot.** Two keys with the same 12 bits share what is carried, so a
+  key can be charged for another's encryptions, never the reverse: no key's encryptions go
+  uncounted while the process lives. The budget key is random, so which keys share a
+  slot can't be chosen or predicted. A key that has encrypted little is refused only
+  once its slot has carried nearly 2^31, which takes about 2^43 encryptions in one process
+  spread over keys whose entries were removed. Restarting the process clears the table.
+- The count is incremented atomically before encrypting. If the total exceeds the limit,
+  the increment is undone and `ENCRYPTION_LIMIT_REACHED` is returned. The first refusal of
+  an entry whose limit flag is clear sets the flag and writes event 2010. The first
+  encryption whose total is 2^28 or more, of an entry whose warning flag is clear, sets
+  the flag and writes event 1011. The flags carried in the slot keep a key that is opened
+  for each operation from writing either event every time.
 - Not counted across processes or hosts. The docs say so, and say that rotating the DEK is
   the remedy.
 - Wrapped-key sessions share this registry with key-file sessions (§16.9).
@@ -893,7 +912,7 @@ the C function a call came through (`hkdfguard_encrypt`, `hkdfguard_decrypt`), o
 | 1011 | warning | A key reached its encryption warning threshold (2^28) | `service`, `key_file`, `algorithm`, `count`, `limit` |
 | 1012 | warning | Session key memory could not be locked and policy allowed it; once per process | `service`, `key_file`, `reason` (errno / GetLastError, symbolic) |
 | 2009 | error | Session suspended | `service`, `key_file`, `reason=refresh_failures\|expired`, `failures`, `last_result` (code name, or `TIMEOUT` for an attempt that outlived its deadline, or `IDENTITY_CHANGED` for a Linux/macOS attempt whose process credentials no longer match the session's, §5.4) |
-| 2010 | error | A key reached its encryption limit; once per key per process | `service`, `key_file`, `algorithm`, `limit` |
+| 2010 | error | A key reached its encryption limit; once per key per process (§8) | `service`, `key_file`, `algorithm`, `limit` |
 | 2011 | warning | Decrypt authentication failures, rate-limited | `service`, `key_file`, `algorithm`, `failures` (count since the last 2011 for this session). Written for the first failure in a session, then at most once per 60 s per session. |
 
 `algorithm` is written as `aesgcm256` or `chachapoly`.
@@ -983,7 +1002,11 @@ Load `docs/specs/aead-sessions-v1-vectors.json`. Its DEK is `00 01 … 1f`.
     refresh for the impersonated session runs as it: removing that account's KEK access
     (test policy override) suspends its session but not the process token's.
   - Windows: an identification-level impersonation token makes the open fail with
-    `KEK_ACCESS_DENIED` and caches nothing.
+    `KEK_ACCESS_DENIED` and caches nothing - also when an impersonation-level token of the
+    same user and logon session already has a session for the triple (warm cache).
+  - Windows: with a session open for a token restricted by one list of SIDs, a token
+    restricted by another list (one the key file denies) opens its own session, which is
+    refused, and never uses the first.
   - Windows: every refresh worker has reverted to the process token when it returns to
     the pool (check the thread token in a pool callback queued afterwards).
 - **Unloading (§5.10).**
@@ -1009,8 +1032,12 @@ Load `docs/specs/aead-sessions-v1-vectors.json`. Its DEK is `00 01 … 1f`.
   - the 9th returns `ENCRYPTION_LIMIT_REACHED` and writes 2010 once;
   - decrypt still works;
   - a second path spelling of the same key file shares the count;
-  - an idle eviction and reopen does not reset a count at or above the keep threshold
-    (2^16, lowered through a seam), and does reset one below it;
+  - an idle eviction and reopen does not reset a count, whether it is at or above the keep
+    threshold (2^16, lowered through a seam) or below it;
+  - one key, a session opened and released for each encryption: 1011 is written once, the
+    limit is reached at the same encryption as in one session, and 2010 is written once;
+  - an entry whose own count is below the keep threshold is removed even when its total is
+    above it; two keys in one slot share the carried count, two in different slots don't;
   - the two algorithms have separate counts;
   - opening, decrypting and releasing a few thousand distinct wrapped keys leaves the
     registry empty; so does encrypting once with each and releasing it;
@@ -1677,7 +1704,7 @@ reveal are their access control.
 
 §8 applies unchanged. The registry counts per DEK and algorithm, so every session holding
 one DEK, of either kind, shares one count. A count survives idle eviction, release and
-reopening while another session holds it, and always once it has reached 2^16 (§8). At the limit, `ENCRYPTION_LIMIT_REACHED`: the remedy for a wrapped key is a
+reopening (§8). At the limit, `ENCRYPTION_LIMIT_REACHED`: the remedy for a wrapped key is a
 new payload from `hkdfguard_generate_and_wrap_dek`. The docs say so.
 
 ### 16.10 Audit
@@ -2060,8 +2087,17 @@ unknown flags and other commands' flags refused.
 6. **Replace the file atomically,** under the directory and ownership rules `wrap`
    applies to a key file it writes: create a temporary file in the same directory with
    `O_CREAT | O_EXCL | O_NOFOLLOW`, write the payload, `fsync` it, give it the original
-   file's owner and group, `rename` it over the original, and `fsync` the directory. A
-   failure at any step removes the temporary file and leaves the original untouched.
+   file's owner and group, put it in the original's place, and `fsync` the directory.
+   First check that the path still names the file read in step 3, with the same bytes. If
+   it doesn't, exit 1 without replacing it: a new key file (a `wrap --force`, say) landed
+   meanwhile, and the re-wrapped old DEK must not overwrite it. Then exchange the two
+   names (`renameat2` with `RENAME_EXCHANGE`) and make the same check on the file that
+   came out. If it is another one, exchange them back, again checking what comes out, and
+   exit 1; otherwise remove it. While the names are exchanged, the signals that remove
+   the temporary file are held back. If the newer file can't be put back, keep both files
+   and name them in the error. Only where the filesystem or kernel can't exchange names
+   (`EINVAL`, `ENOSYS`), `rename` the new file over the original instead.
+   A failure at any other step removes the temporary file and leaves the original untouched.
    **Mode:** the original's permission bits restricted to owner read and write and group
    read (`old & 0o640`), with owner read always set. So `0400` stays `0400` and `0440`
    stays `0440`; bits for others and group write are dropped, never added.
@@ -2076,8 +2112,7 @@ given twice, or not 64 hex characters), with `error: ` messages naming the
 `HKDFGUARD_ERR_*` code as §15.6 does. `hkdfguard_rewrap_dek` itself is unchanged: called
 through the C ABI it still re-wraps under the same KEK, and still writes 1016 itself,
 since the library can't know what the caller does with the payload. Open key-file sessions see the new bytes at their next refresh (§5.4), end, and reopen to
-the same DEK; the encryption budget, counted per DEK, carries on once it has reached
-2^16 (§8).
+the same DEK; the encryption budget, counted per DEK, carries on (§8).
 
 `decrypt` (§15) is unchanged and still takes key files only (§16.14).
 
@@ -2144,8 +2179,7 @@ Each platform adds these; they are part of its definition of done.
   - Mode: 0400, 0440, 0600 and 0640 are kept; 0644 becomes 0640; a 0660 file is refused
     as `FILE_UNTRUSTED` by the read, and left untouched. A
   process with an open session on the file keeps encrypting across the re-wrap, reopening
-  at its next refresh, and a budget count at or above the keep threshold (§8, lowered
-through the seam) continues.
+  at its next refresh, and its budget count continues (§8).
 - **Age limits,** with the clock seam:
   - `encrypt_max_age_seconds`: encrypt (both kinds) succeeds at the limit and returns
     `KEY_ROTATION_REQUIRED` one second after, while decrypt still works.

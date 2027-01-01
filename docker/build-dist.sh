@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Builds HKDFGuard (release profile, all features) for both linux/amd64 and
+# Builds HKDFGuard (release profile, every provider) and
+# the pipeline tool, hkdfguard-pipeline, for both linux/amd64 and
 # linux/arm64, each inside its own container built from the same
 # docker/Dockerfile docker/run-tests.sh uses, gating each on cargo test.
-# Copies the resulting shared/static libraries, CLI binary, and public C
-# header out of each container into dist/linux-<arch> on the host.
+# Copies the resulting shared/static libraries, both binaries, and the
+# public C header out of each container into dist/linux-<arch> on the host.
 #
 # Building the non-native platform runs under QEMU emulation (via Docker's
 # buildx), which is noticeably slower than the host's native architecture

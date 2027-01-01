@@ -9,7 +9,7 @@ set -euo pipefail
 
 section() { printf '\n\033[1;36m== %s ==\033[0m\n' "$1"; }
 
-[ "$(id -u)" -eq 0 ] || { echo "build-deb.sh starts as root and drops to builder itself" >&2; exit 1; }
+[[ "$(id -u)" -eq 0 ]] || { echo "build-deb.sh starts as root and drops to builder itself" >&2; exit 1; }
 as_builder() { setpriv --reuid=builder --regid=builder --init-groups env HOME=/home/builder USER=builder LOGNAME=builder "$@"; }
 
 section "version consistency"
@@ -17,13 +17,13 @@ packaging/check-version.sh
 
 # debian/changelog names one release (Debian's). Building for another --
 # Ubuntu 24.04 -- adds the usual backport entry, in this container's copy
-# only: version 0.9.4-1~ubuntu24.04.1, distribution noble. The `~` sorts it
+# only: version 0.9.5-1~ubuntu24.04.1, distribution noble. The `~` sorts it
 # below the unmodified version, and lintian checks the distribution against
 # the release it runs on.
 # shellcheck disable=SC1091
 . /etc/os-release
 changelog_dist=$(sed -n '1s/^[^ ]* ([^)]*) \([^;]*\);.*/\1/p' debian/changelog)
-if [ "${VERSION_CODENAME:?}" != "$changelog_dist" ]; then
+if [[ "${VERSION_CODENAME:?}" != "$changelog_dist" ]]; then
     section "changelog entry for $PRETTY_NAME"
     version=$(sed -n '1s/^[^ ]* (\([^)]*\)).*/\1/p' debian/changelog)
     # The newest entry's maintainer, dated one second after it: lintian

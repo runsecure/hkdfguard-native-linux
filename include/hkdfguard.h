@@ -86,7 +86,7 @@ extern "C" {
 #define HKDFGUARD_ERR_PROVIDER_UNAVAILABLE (-3) /* no KEK provider could be reached at all */
 #define HKDFGUARD_ERR_PROVIDER_ERROR (-4)       /* a provider was reachable but failed to create, load, or use the KEK */
 #define HKDFGUARD_ERR_CRYPTO_ERROR (-5)         /* a cryptographic operation failed for a reason other than authentication: RNG or encryption */
-#define HKDFGUARD_ERR_INTERNAL_ERROR (-6)       /* an unexpected internal failure (a caught panic) */
+#define HKDFGUARD_ERR_INTERNAL_ERROR (-6)       /* an unexpected internal failure (a caught panic), or a wrap while the host's clock reads before 2026-01-01: nothing is wrapped; set the clock */
 /* -7 is reserved and never returned. A `service` string that isn't valid
  * UTF-8 is one more way for it to be invalid, reported as
  * HKDFGUARD_ERR_INVALID_SERVICE_NAME below. */
@@ -150,7 +150,9 @@ extern "C" {
 /* ---- Envelope delivery (-128..-143), common to all platforms ----
  * Reason codes of the `hkdfguard` command-line tool's signed, ML-KEM-
  * encrypted DEK delivery (`wrap --dek-envelope-*`, `delivery-key`,
- * `seal-dek`; docs/specs/dek-delivery-v1.md). NO FUNCTION IN THIS HEADER
+ * `seal-dek`; docs/specs/dek-delivery-v1.md) and of its delivery of
+ * sealed secrets (`protect --secret-envelope-*`;
+ * docs/specs/secret-delivery-v1.md). NO FUNCTION IN THIS HEADER
  * RETURNS ANY OF THEM: envelope delivery is a feature of the tool, not of
  * the C ABI. They are defined here so that the tool's messages and the
  * audit records (the `reason` of event 2012) use one name and one number
@@ -162,11 +164,12 @@ extern "C" {
 #define HKDFGUARD_ERR_ENVELOPE_WRONG_DELIVERY_KEY (-132) /* CLI reason code: no function returns it. Sealed to a key that is not this service's current or previous one */
 #define HKDFGUARD_ERR_ENVELOPE_SIGNER_UNTRUSTED (-133)   /* CLI reason code: no function returns it. The signer is not pinned for this service */
 #define HKDFGUARD_ERR_ENVELOPE_SIGNATURE_INVALID (-134)  /* CLI reason code: no function returns it. The signature does not verify */
-#define HKDFGUARD_ERR_ENVELOPE_EXPIRED (-135)            /* CLI reason code: no function returns it. Expired, not yet valid, or a lifetime longer than the policy allows */
+#define HKDFGUARD_ERR_ENVELOPE_EXPIRED (-135)            /* CLI reason code: no function returns it. Past the sender's expiry, not yet valid, or older than the policy allows */
 #define HKDFGUARD_ERR_ENVELOPE_REPLAYED (-136)           /* CLI reason code: no function returns it. Already accepted, or older than one already accepted */
-#define HKDFGUARD_ERR_ENVELOPE_AUTH_FAILED (-137)        /* CLI reason code: no function returns it. The DEK failed AES-GCM authentication after decapsulation */
-#define HKDFGUARD_ERR_SIGNED_DELIVERY_REQUIRED (-138)    /* CLI reason code: no function returns it. A plaintext DEK was refused by the policy's require_signed_delivery */
-/* -139..-143 reserved. */
+#define HKDFGUARD_ERR_ENVELOPE_AUTH_FAILED (-137)        /* CLI reason code: no function returns it. The DEK or secret failed AES-GCM authentication after decapsulation */
+#define HKDFGUARD_ERR_SIGNED_DELIVERY_REQUIRED (-138)    /* CLI reason code: no function returns it. A plaintext DEK or secret was refused by the policy's require_signed_delivery or require_signed_secrets */
+#define HKDFGUARD_ERR_ENVELOPE_WRONG_SECRET (-139)       /* CLI reason code: no function returns it. Sealed under another secret name */
+/* -140..-143 reserved. */
 
 /*
  * Opt-in hardening of the *calling process* against memory disclosure:
@@ -221,7 +224,8 @@ int hkdfguard_harden_process(void);
  *       Linux: PR_SET_DUMPABLE prevents attaching from then on,
  *         whatever the binary. With the flag, the call also fails -- before
  *         changing anything -- if a process is tracing this one already
- *         (TracerPid in /proc/self/status: a debugger, strace). A
+ *         (TracerPid in /proc/self/status: a debugger, strace), or if
+ *         that can't be determined (no /proc). A
  *         descriptor on /proc/<pid>/mem opened earlier can't be detected.
  */
 #define HKDFGUARD_HARDEN_REQUIRE_PROTECTED_SIGNATURE 0x1u
@@ -943,8 +947,8 @@ int hkdfguard_open_secret_file(
  * (HKDFGUARD_ERR_PAYLOAD_EXPIRED, then HKDFGUARD_ERR_KEY_ROTATION_REQUIRED;
  * see above); the key's encryption
  * budget (HKDFGUARD_ERR_ENCRYPTION_LIMIT_REACHED). The budget is 2^31
- * encryptions per key and algorithm per process, kept across idle
- * evictions; rotate the DEK to reset it. An RNG or cipher failure is
+ * encryptions per key and algorithm per process, and ending the key's
+ * sessions doesn't reset it. Rotate the DEK to start a new one. An RNG or cipher failure is
  * HKDFGUARD_ERR_CRYPTO_ERROR.
  */
 int hkdfguard_encrypt(

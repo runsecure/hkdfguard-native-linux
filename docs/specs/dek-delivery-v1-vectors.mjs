@@ -286,7 +286,7 @@ invalid("sealed-for-another-service", "ENVELOPE_WRONG_SERVICE", resigned({ servi
 // Correctly signed, and wrong in time (the host's now, T and S are in `host`).
 invalid("expired", "ENVELOPE_EXPIRED", resigned({ createdAt: NOW - 1800, expiresAt: NOW }));
 invalid("not-yet-valid", "ENVELOPE_EXPIRED", resigned({ createdAt: NOW + 301, expiresAt: NOW + 900 }));
-invalid("lifetime-longer-than-the-policy-allows", "ENVELOPE_EXPIRED", resigned({ createdAt: NOW - 10, expiresAt: NOW - 10 + 3601 }));
+invalid("past-the-hosts-maximum-though-not-expired", "ENVELOPE_EXPIRED", resigned({ createdAt: NOW - 3600, expiresAt: NOW + 600 }));
 
 // Correctly signed over damaged ciphertext: only decryption can tell.
 // ML-KEM rejects implicitly, so the damaged KEM ciphertext yields another

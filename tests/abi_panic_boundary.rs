@@ -27,15 +27,17 @@ mod test_tmp;
 const SERVICE: &str = "com.hkdfguard.panicboundary";
 const MARKER: &str = "host logger panicked (test)";
 
-/// A host logger that panics on every record while armed.
+/// A host logger that panics on every record of the library's while armed.
+/// Only the library's: `serial_test` logs too, from the thread of a test
+/// still waiting its turn, and a panic there fails that test.
 struct PanickingLogger(AtomicBool);
 
 impl log::Log for PanickingLogger {
     fn enabled(&self, _: &log::Metadata) -> bool {
         true
     }
-    fn log(&self, _: &log::Record) {
-        if self.0.load(Ordering::SeqCst) {
+    fn log(&self, record: &log::Record) {
+        if self.0.load(Ordering::SeqCst) && record.target().starts_with("hkdfguard") {
             panic!("{MARKER}");
         }
     }

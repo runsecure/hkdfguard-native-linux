@@ -15,6 +15,7 @@ that cfg.
 | Target | What it drives | What it checks beyond "no crash" |
 |---|---|---|
 | `unwrap_dek` | `hkdfguard_unwrap_dek` on arbitrary bytes and on bit-flipped, truncated and extended copies of a genuine payload; every shape of service string (valid, other case, unknown, arbitrary bytes, NULL) and of output buffer (any capacity, negative included; NULL `out`; NULL `out_len`) | only the genuine payload ever unwraps, and only to its DEK; every failure zeroes the caller's buffer; `BUFFER_TOO_SMALL` reports 32; no caught panic (`INTERNAL_ERROR`) |
+| `rewrap_dek` | `hkdfguard_rewrap_dek` on the genuine payload, on edited copies and on arbitrary bytes; every shape of service string and output buffer; a NULL payload, a length below 1, and an `out` that overlaps the payload | only the genuine payload is ever re-wrapped, under its own service, and the new one is different and unwraps to the same DEK; a refused argument, service or capacity leaves `out` untouched, an overlapping one included; every later failure zeroes it; `BUFFER_TOO_SMALL` asks for `HKDFGUARD_WRAPPED_MAX_LEN` |
 | `wrap_round_trip` | `hkdfguard_wrap_dek` (any DEK length), `hkdfguard_generate_and_wrap_dek`, `hkdfguard_kek_exists`, `hkdfguard_kek_fingerprint`, `hkdfguard_security_model`, `hkdfguard_key_file_principal_trusted` | whatever wrap produces unwraps to the same DEK, under either spelling of the service, and parses; `BUFFER_TOO_SMALL` leaves the buffer untouched and asks for more than the capacity; a non-32-byte DEK is `INVALID_ARGUMENT`; the fingerprint matches the one payloads carry; `kek_exists` answers for exactly the created KEK; the calling uid and root are trusted under the developer model |
 | `open_file` | `hkdfguard_open_file` on arbitrary file contents under every file mode, and on arbitrary paths | `key_file::check`, the payload parser and `open_file` agree on what a key file is; a refused file's length never comes back through `BUFFER_TOO_SMALL`; a file writable by group or others is refused; `open_file`'s refusal code is `check`'s |
 | `unwrap_secret` | `hkdfguard_unwrap_secret` on arbitrary bytes, on a genuine DEK payload, and on bit-flipped, truncated and extended copies of a genuine secret payload; every shape of service string, of secret name (the genuine one, another, its uppercase spelling, arbitrary bytes, unterminated past 64 bytes, NULL) and of output buffer | only the genuine payload unwraps, only under its own service and exact name, and only to its secret; an invalid name is `INVALID_ARGUMENT`; every failure zeroes the caller's buffer; `BUFFER_TOO_SMALL` reports 256 and only below it; a DEK payload never unwraps as a secret, and no secret payload (corrupted or not) as a DEK |
@@ -23,6 +24,7 @@ that cfg.
 | `policy` | `Policy::from_toml_str` on arbitrary text, and now and then the same text installed as the policy file and read through `hkdfguard_security_model` | whatever the parser refuses fails closed (`POLICY_INVALID`) through the file; whatever it accepts works |
 | `tpm_key_file` | the TPM key file decoder on arbitrary text, on what the encoder writes for arbitrary areas, and on mutated encodings; the `.tpmauth` content rule. No TPM needed: the format module is pure Rust | decode and encode agree (whatever decodes re-encodes and decodes the same; the encoder's output decodes to exactly its input whenever both areas are non-empty); an oversized structure is refused, never a panic; an authValue is accepted exactly when it is 32 bytes ending in a non-zero byte |
 | `envelope` | the delivery envelope parser on arbitrary bytes, then steps 1 to 7 of `wrap` from an envelope (structure, service, delivery key, pinned signer, signature, time, replay) on a fixed host: the service, delivery key, signer and clock of the spec's vectors, whose envelopes are the seeds. No secret and no provider: those steps use neither | an accepted envelope is exactly `8919 + n` bytes and is its fields and nothing else; what the parser refuses is `ENVELOPE_MALFORMED` and nothing else is; every refusal is a reason steps 1 to 7 can give; an envelope already in the replay state is `ENVELOPE_REPLAYED`, and replay state never changes an earlier refusal |
+| `sealed_secret` | the sealed secret parser on arbitrary bytes, then steps 1 to 7 of `protect` from a sealed secret, on the `envelope` target's fixed host. The seeds are the vectors of docs/specs/secret-delivery-v1.md. No secret and no provider | an accepted one is exactly `9146 + n + m` bytes and is its fields and nothing else, and never also a DEK's envelope; what the parser refuses is `ENVELOPE_MALFORMED` and nothing else is; nothing passes under another service or secret name; one already in the replay state is `ENVELOPE_REPLAYED`, and replay state never changes an earlier refusal |
 | `delivery_key_file` | the delivery key file parser (`<service>.dk`) on arbitrary bytes, and on a well-formed header in front of arbitrary contents | an accepted file is exactly `1584 + wrapped_len` bytes and re-encodes to itself; a length the header does not declare is refused |
 | `delivery_state_file` | the replay state file parser, and the replay rule over an arbitrary state and an arbitrary sequence of envelopes. Deployers write this file | an accepted file is `15 + 16 * count` bytes and re-encodes to itself; an envelope is accepted at most once, never when older than the latest accepted, always when newer, and within one second until 255 are remembered |
 | `path_walk` | `secure_file::resolve_trusted` -- the walk behind `hkdfguard_open_file` and the policy, PIN, TPM and external-secret files -- on random trees of directories (every mode from `0700` to `1777`), files and relative or absolute symlinks, and random paths through them, `.`, `..` and empty segments included | the kernel (`canonicalize`) and the walker agree on where a path leads, and on when it leads nowhere; a reference walk in the harness records every directory a lookup happens in, symlinks' own included, and the walker refuses exactly when one of them is writable by group or others |
@@ -54,10 +56,17 @@ Needs a nightly toolchain and `cargo fuzz` (`cargo +nightly install
 cargo-fuzz`). The library refuses files under any directory that others
 can write to, sticky `/tmp` included, so the harnesses need a private
 directory whose every ancestor is owned by root or you and writable by
-nobody else (as the tests do: see `src/test_tmp.rs`):
+nobody else (as the tests do: see `src/test_tmp.rs`). It must also be
+beneath a built-in key file root (`/etc/hkdfguard/keys` or
+`/var/lib/hkdfguard/keys`): the harnesses' policy sets no
+`key_files.roots`, and anywhere else their genuine key files are refused
+with `FILE_OUTSIDE_ROOTS` (-40). Making it takes root, once; fuzzing
+doesn't:
 
 ```sh
-export HKDFGUARD_FUZZ_DIR=$HOME/.cache/hkdfguard-fuzz   # 0700, private chain
+export HKDFGUARD_FUZZ_DIR=/var/lib/hkdfguard/keys/fuzz
+sudo mkdir -p /var/lib/hkdfguard/keys
+sudo install -d -o "$(id -u)" -g "$(id -g)" -m 0700 "$HKDFGUARD_FUZZ_DIR"
 export RUSTFLAGS="--cfg hkdfguard_test_paths"
 cargo +nightly fuzz run unwrap_dek -- -max_total_time=900 -timeout=10
 cargo +nightly fuzz run wrap_round_trip -- -max_total_time=900 -timeout=10
@@ -75,6 +84,7 @@ cargo +nightly fuzz run decrypt -- -max_total_time=900 -timeout=10
 cargo +nightly fuzz run encrypt_round_trip -- -max_total_time=900 -timeout=10
 cargo +nightly fuzz run aead_threads -- -max_total_time=900 -timeout=20
 cargo +nightly fuzz run envelope fuzz/corpus/envelope fuzz/seeds/envelope -- -max_total_time=900 -timeout=20 -max_len=9100
+cargo +nightly fuzz run sealed_secret fuzz/corpus/sealed_secret fuzz/seeds/sealed_secret -- -max_total_time=900 -timeout=20 -max_len=9400
 cargo +nightly fuzz run delivery_key_file -- -max_total_time=900 -timeout=10
 cargo +nightly fuzz run delivery_state_file -- -max_total_time=900 -timeout=10
 ```
@@ -111,7 +121,7 @@ once, under AddressSanitizer -- a regression suite of a minute or two,
 not a campaign:
 
 ```sh
-export HKDFGUARD_FUZZ_DIR=$HOME/.cache/hkdfguard-fuzz
+export HKDFGUARD_FUZZ_DIR=/var/lib/hkdfguard/keys/fuzz   # made as under "Running"
 fuzz/replay-seeds.sh                 # every target with seeds
 fuzz/replay-seeds.sh string_bounds   # or the ones named
 ```

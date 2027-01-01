@@ -21,8 +21,8 @@ import re
 import sys
 
 # Lines that say what went wrong: the harness's panic hook (common.rs), a
-# sanitizer's verdict, libFuzzer's own.
-REASON = re.compile(r"^(PANIC \(aborting|SUMMARY: |==\d+== ?ERROR: |.*ERROR: libFuzzer: )")
+# sanitizer's verdict, libFuzzer's own, LeakSanitizer failing to run.
+REASON = re.compile(r"^(PANIC \(aborting|SUMMARY: |==\d+== ?ERROR: |.*ERROR: libFuzzer: |==\d+== ?LeakSanitizer has encountered a fatal error)")
 LOG_TAIL_LINES = 60
 # A finding's input is at most libFuzzer's -max_len (4096 bytes by default).
 MAX_INPUT_BYTES = 64 * 1024

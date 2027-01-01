@@ -15,7 +15,7 @@ set -euo pipefail
 
 section() { printf '\n\033[1;36m== %s ==\033[0m\n' "$1"; }
 
-[ "$(id -u)" -eq 0 ] || { echo "entrypoint-test.sh starts as root and drops to ci itself" >&2; exit 1; }
+[[ "$(id -u)" -eq 0 ]] || { echo "entrypoint-test.sh starts as root and drops to ci itself" >&2; exit 1; }
 # Runs a command as `ci`, keeping this script's environment. setpriv
 # changes uid, so all capabilities are dropped too.
 as_ci() { setpriv --reuid=ci --regid=ci --init-groups env HOME=/home/ci USER=ci LOGNAME=ci "$@"; }
@@ -81,7 +81,7 @@ echo "swtpm is up and started (TCTI=$SWTPM_TCTI)."
 
 section "initializing a SoftHSM2 token"
 SOFTHSM_MODULE=$(find /usr/lib -iname "libsofthsm2.so" 2>/dev/null | head -n1)
-if [ -z "$SOFTHSM_MODULE" ]; then
+if [[ -z "$SOFTHSM_MODULE" ]]; then
     echo "libsofthsm2.so not found" >&2
     exit 1
 fi
@@ -126,6 +126,16 @@ section "cargo test --features tpm2 (test build: unit tests, plus the CLI and in
 test_cargo build --features tpm2 --lib
 test_cargo test --features tpm2
 
+# What a call leaves in its dead stack frames depends on the optimiser: a
+# key an unoptimised build's later frames happen to cover can survive in an
+# optimised one, which is what ships. So the unit tests and the review's,
+# which scan the stack for keys, run optimised too. Only the optimisation
+# level changes: a release build refuses --cfg hkdfguard_test_paths.
+section "cargo test, optimised (unit tests, and the scans of the stack for keys)"
+as_ci env RUSTFLAGS="--cfg hkdfguard_test_paths" CARGO_TARGET_DIR=target/test-optimised \
+    CARGO_PROFILE_DEV_OPT_LEVEL=3 CARGO_PROFILE_TEST_OPT_LEVEL=3 \
+    cargo test --features tpm2 --lib --test security_review_2026_12
+
 # ADR-0003 decision 9 (spec §5.1, §11.2 "Caller identity"): the one test
 # that must run as root, to change credentials for real. Built as ci like
 # every other test, then run as root, in a root-owned directory (a ci-owned
@@ -136,7 +146,7 @@ section "caller identity: a session opened as root is never another identity's, 
 test_cargo test --features tpm2 --test aead_identity --no-run
 IDENTITY_TEST=$(find "$TEST_BIN/deps" -maxdepth 1 -type f -executable -name 'aead_identity-*' -printf '%T@ %p\n' \
     | sort -n | tail -n 1 | cut -d' ' -f2)
-[ -n "$IDENTITY_TEST" ] || { echo "the aead_identity test binary was not built" >&2; exit 1; }
+[[ -n "$IDENTITY_TEST" ]] || { echo "the aead_identity test binary was not built" >&2; exit 1; }
 IDENTITY_TMP=$(mktemp -d /hkdfguard-identity.XXXXXX)
 HKDFGUARD_TEST_TMPDIR="$IDENTITY_TMP" HKDFGUARD_REQUIRE_ROOT_TESTS=1 \
     HKDFGUARD_TEST_DROP_UID="$(id -u ci)" HKDFGUARD_TEST_DROP_GID="$(id -g ci)" \
@@ -275,7 +285,7 @@ if printf '%s' "$(base64 -w0 < "$DEK_FILE")" | as_ci target/release/hkdfguard wr
 fi
 grep -q 'provision --service-name com.hkdfguard.dockertest.unprovisioned' /tmp/unprov.err \
     || { echo "FAIL: wrap's error did not point at the provision command:" >&2; cat /tmp/unprov.err >&2; exit 1; }
-[ ! -e "$UNPROVISIONED_OUT" ] || { echo "FAIL: a failed wrap wrote an output file" >&2; exit 1; }
+[[ ! -e "$UNPROVISIONED_OUT" ]] || { echo "FAIL: a failed wrap wrote an output file" >&2; exit 1; }
 echo "--dek correctly rejected; unprovisioned wrap correctly refused; stdin and --dek-file both round-tripped."
 
 # A key file under /tmp -- even in a private mktemp -d directory there --
@@ -286,7 +296,7 @@ if printf '%s' "$(base64 -w0 < "$DEK_FILE")" | as_ci target/release/hkdfguard wr
     echo "FAIL: wrap wrote a key file under /tmp" >&2; exit 1
 fi
 grep -q 'sticky, like /tmp' "$KEYS/tmp.err" && grep -q 'the library would refuse to read a key file' "$KEYS/tmp.err"     || { echo "FAIL: unexpected refusal for a key file under /tmp:" >&2; cat "$KEYS/tmp.err" >&2; exit 1; }
-[ ! -e "$TMP_KEYS/wrapped.key" ] || { echo "FAIL: a refused wrap wrote a key file under /tmp" >&2; exit 1; }
+[[ ! -e "$TMP_KEYS/wrapped.key" ]] || { echo "FAIL: a refused wrap wrote a key file under /tmp" >&2; exit 1; }
 as_ci cp "$WRAPPED_FILE" "$TMP_KEYS/wrapped.key"
 if as_ci env LD_LIBRARY_PATH=target/release /tmp/cli_unwrap_check "$TMP_KEYS/wrapped.key" "$CLISO_SERVICE" "$DEK_FILE" 2>"$KEYS/tmp.err"; then
     echo "FAIL: hkdfguard_open_file accepted a key file under /tmp" >&2; exit 1
@@ -304,7 +314,7 @@ if printf '%s' "$(base64 -w0 < "$DEK_FILE")" | as_ci target/release/hkdfguard wr
 fi
 grep -q 'not under a folder the policy allows key files in' "$KEYS/outside.err" \
     || { echo "FAIL: unexpected refusal for a key file outside key_files.roots:" >&2; cat "$KEYS/outside.err" >&2; exit 1; }
-[ ! -e "$OUTSIDE_KEYS/wrapped.key" ] || { echo "FAIL: a refused wrap wrote a key file outside key_files.roots" >&2; exit 1; }
+[[ ! -e "$OUTSIDE_KEYS/wrapped.key" ]] || { echo "FAIL: a refused wrap wrote a key file outside key_files.roots" >&2; exit 1; }
 as_ci cp "$WRAPPED_FILE" "$OUTSIDE_KEYS/wrapped.key"
 if as_ci env LD_LIBRARY_PATH=target/release /tmp/cli_unwrap_check "$OUTSIDE_KEYS/wrapped.key" "$CLISO_SERVICE" "$DEK_FILE" 2>"$KEYS/outside.err"; then
     echo "FAIL: hkdfguard_open_file accepted a key file outside key_files.roots" >&2; exit 1
@@ -323,7 +333,7 @@ if as_ci target/release/hkdfguard wrap --key-file-path "$KEYS/tmpdek.key" --serv
 fi
 grep -q -- "--dek-file $TMP_DEK/dek.b64: folder /tmp is writable by group or others (mode 1777) (sticky, like /tmp" "$KEYS/tmp.err" \
     || { echo "FAIL: unexpected refusal for a --dek-file under /tmp:" >&2; cat "$KEYS/tmp.err" >&2; exit 1; }
-[ ! -e "$KEYS/tmpdek.key" ] || { echo "FAIL: a refused wrap wrote a key file" >&2; exit 1; }
+[[ ! -e "$KEYS/tmpdek.key" ]] || { echo "FAIL: a refused wrap wrote a key file" >&2; exit 1; }
 rm -rf "$TMP_DEK"
 echo "a --dek-file under /tmp: wrap refuses to read it."
 
@@ -520,9 +530,9 @@ fingerprint_in() { sed -n 's/^fingerprint: \([0-9a-f]\{64\}\) .*/\1/p' <<<"$1"; 
 
 OUT=$(as_ci $CLI provision -sn $RETIRE_SERVICE 2>&1) || { echo "FAIL: provision on PKCS#11: $OUT" >&2; exit 1; }
 FP=$(fingerprint_in "$OUT")
-[ ${#FP} -eq 64 ] || { echo "FAIL: provision printed no fingerprint: $OUT" >&2; exit 1; }
+[[ ${#FP} -eq 64 ]] || { echo "FAIL: provision printed no fingerprint: $OUT" >&2; exit 1; }
 OUT=$(as_ci $CLI provision -sn $RETIRE_SERVICE 2>&1)
-[ "$(fingerprint_in "$OUT")" = "$FP" ] || { echo "FAIL: a second provision reported another fingerprint: $OUT" >&2; exit 1; }
+[[ "$(fingerprint_in "$OUT")" = "$FP" ]] || { echo "FAIL: a second provision reported another fingerprint: $OUT" >&2; exit 1; }
 printf '%s' "$(base64 -w0 < "$RETIRE_DIR/dek")" \
     | as_ci $CLI wrap -kf "$RETIRE_DIR/wrapped.key" -sn $RETIRE_SERVICE --dek-stdin >/dev/null
 as_ci env LD_LIBRARY_PATH=target/release /tmp/cli_unwrap_check "$RETIRE_DIR/wrapped.key" $RETIRE_SERVICE "$RETIRE_DIR/dek"
@@ -540,13 +550,13 @@ if OUT=$(printf '%s' "$(base64 -w0 < "$RETIRE_DIR/dek")" \
 fi
 grep -q "the service's KEK is $FP, not $WRONG; nothing was written" <<<"$OUT" \
     || { echo "FAIL: unexpected wrap mismatch message: $OUT" >&2; exit 1; }
-[ ! -e "$RETIRE_DIR/refused.key" ] || { echo "FAIL: a key file was written despite the mismatch" >&2; exit 1; }
+[[ ! -e "$RETIRE_DIR/refused.key" ]] || { echo "FAIL: a key file was written despite the mismatch" >&2; exit 1; }
 BEFORE=$(sha256sum < "$RETIRE_DIR/pinned.key")
 if printf '%s' "$(base64 -w0 < "$RETIRE_DIR/dek")" \
         | as_ci $CLI wrap -kf "$RETIRE_DIR/pinned.key" -sn $RETIRE_SERVICE --dek-stdin -fp "$WRONG" --force >/dev/null 2>&1; then
     echo "FAIL: wrap --force --fingerprint with the wrong fingerprint succeeded" >&2; exit 1
 fi
-[ "$(sha256sum < "$RETIRE_DIR/pinned.key")" = "$BEFORE" ] \
+[[ "$(sha256sum < "$RETIRE_DIR/pinned.key")" = "$BEFORE" ]] \
     || { echo "FAIL: --force replaced the key file despite the fingerprint mismatch" >&2; exit 1; }
 echo "wrap --fingerprint: right one written and confirmed; wrong one wrote nothing, and --force left the old file intact."
 
@@ -571,7 +581,7 @@ grep -q 'nothing to retire' <<<"$OUT" || { echo "FAIL: unexpected second-retire 
 
 OUT=$(as_ci $CLI provision -sn $RETIRE_SERVICE 2>&1) || { echo "FAIL: provision after retire: $OUT" >&2; exit 1; }
 FP2=$(fingerprint_in "$OUT")
-[ ${#FP2} -eq 64 ] && [ "$FP2" != "$FP" ] || { echo "FAIL: provision after retire did not make a new KEK: $OUT" >&2; exit 1; }
+[[ ${#FP2} -eq 64 ]] && [[ "$FP2" != "$FP" ]] || { echo "FAIL: provision after retire did not make a new KEK: $OUT" >&2; exit 1; }
 as_ci $CLI retire -sn $RETIRE_SERVICE -fp "$FP2" >/dev/null
 echo "PKCS#11: wrong fingerprint refused, nothing deleted; right one deleted the KEK; its DEKs no longer unwrap; re-provision makes a new KEK."
 
@@ -589,17 +599,17 @@ TOML
 OUT=$(as_ci $CLI provision -sn $RETIRE_SERVICE 2>&1) || { echo "FAIL: provision on TPM2: $OUT" >&2; exit 1; }
 FP=$(fingerprint_in "$OUT")
 KEY_FILE=/var/lib/hkdfguard/tpm/$RETIRE_SERVICE.tpmkey
-[ -f "$KEY_FILE" ] || { echo "FAIL: provision on TPM2 wrote no key file at $KEY_FILE" >&2; exit 1; }
-[ -f "${KEY_FILE%.tpmkey}.tpmauth" ] || { echo "FAIL: provision on TPM2 wrote no authValue file beside $KEY_FILE" >&2; exit 1; }
+[[ -f "$KEY_FILE" ]] || { echo "FAIL: provision on TPM2 wrote no key file at $KEY_FILE" >&2; exit 1; }
+[[ -f "${KEY_FILE%.tpmkey}.tpmauth" ]] || { echo "FAIL: provision on TPM2 wrote no authValue file beside $KEY_FILE" >&2; exit 1; }
 if as_ci $CLI retire -sn $RETIRE_SERVICE -fp "$WRONG" >/dev/null 2>&1; then
     echo "FAIL: TPM2 retire with the wrong fingerprint succeeded" >&2; exit 1
 fi
-[ -f "$KEY_FILE" ] || { echo "FAIL: TPM2 retire with the wrong fingerprint deleted the key file" >&2; exit 1; }
+[[ -f "$KEY_FILE" ]] || { echo "FAIL: TPM2 retire with the wrong fingerprint deleted the key file" >&2; exit 1; }
 OUT=$(as_ci $CLI retire -sn $RETIRE_SERVICE -fp "$FP" 2>&1) || { echo "FAIL: TPM2 retire: $OUT" >&2; exit 1; }
 grep -q "retired KEK for service \"$RETIRE_SERVICE\" (fingerprint $FP, provider TPM2)" <<<"$OUT" \
     || { echo "FAIL: unexpected TPM2 retire output: $OUT" >&2; exit 1; }
-[ ! -e "$KEY_FILE" ] || { echo "FAIL: TPM2 retire left the key file behind" >&2; exit 1; }
-[ ! -e "${KEY_FILE%.tpmkey}.tpmauth" ] || { echo "FAIL: TPM2 retire left the authValue file behind" >&2; exit 1; }
+[[ ! -e "$KEY_FILE" ]] || { echo "FAIL: TPM2 retire left the key file behind" >&2; exit 1; }
+[[ ! -e "${KEY_FILE%.tpmkey}.tpmauth" ]] || { echo "FAIL: TPM2 retire left the authValue file behind" >&2; exit 1; }
 echo "TPM2: wrong fingerprint refused, nothing deleted; right one deleted the key file."
 rm -rf "$RETIRE_DIR"
 
@@ -694,7 +704,7 @@ RO_MOUNT=/run/hkdfguard-ro-secrets
 RO_SERVICE=com.hkdfguard.dockertest.romount
 grep -q " $RO_MOUNT " /proc/self/mountinfo \
     || { echo "FAIL: nothing is mounted at $RO_MOUNT; run this image through docker/run-tests.sh, which mounts it" >&2; exit 1; }
-[ "$(stat -c %a "$RO_MOUNT")" = 1777 ] && [ ! -w "$RO_MOUNT" ] && ! touch "$RO_MOUNT/probe" 2>/dev/null \
+[[ "$(stat -c %a "$RO_MOUNT")" = 1777 ]] && [[ ! -w "$RO_MOUNT" ]] && ! touch "$RO_MOUNT/probe" 2>/dev/null \
     || { echo "FAIL: $RO_MOUNT should be a read-only 1777 mount: $(stat -c '%a %U:%G' "$RO_MOUNT")" >&2; exit 1; }
 RW_MOUNT=$(mktemp -d /run/hkdfguard-rw-secrets.XXXXXX)
 chmod 1777 "$RW_MOUNT"; install -d -m 0755 "$RW_MOUNT/hkdfguard"

@@ -7,7 +7,7 @@ Description: DEK wrapping under a per-service KEK held by a TPM2, PKCS#11 token 
 Version: @VERSION@
 URL: https://github.com/runsecure/hkdfguard-native-linux
 # The tss2 libraries and system libraries the static archive needs: the
-# output of `cargo rustc --release --all-features --lib --crate-type
+# output of `cargo rustc --release --features tpm2,pkcs11 --lib --crate-type
 # staticlib -- --print native-static-libs`. Re-check it when dependencies
 # change. The shared library records its own dependencies.
 Requires.private: tss2-esys tss2-tctildr tss2-mu tss2-sys

@@ -1,112 +1,297 @@
-# Release: for a v* tag, runs the whole build workflow, assembles its
-# artifacts into release assets (packaging/release-assets.sh), attests
-# their build provenance with Sigstore, and opens a draft GitHub release
-# holding them. Publishing the draft is a maintainer's decision. The
-# `overlay` job pushes the FROM-scratch overlay images
-# (packaging/overlay/Dockerfile) to ghcr.io, attests them and signs them
-# with cosign; unlike the release, those are live as soon as the job runs. Each overlay also carries
-# a Sigstore bundle attesting its library file, beside the library.
+# Release: builds and tests everything (build.yml, the same workflow CI runs),
+# assembles the release tarballs, attests their build provenance with
+# Sigstore, builds the FROM-scratch overlay images, and then, behind one
+# approval, creates the version's signed tag and its release/<version>
+# branch, pushes the images to ghcr.io (attested, and signed with cosign) and
+# publishes the GitHub Release.
+#
+# Started by hand, from main, never by pushing a tag. Merge a pull request
+# that bumps the version (Cargo.toml, pipeline/Cargo.toml, a new
+# debian/changelog entry, the RPM spec's Version and %changelog:
+# packaging/check-version.sh), then:
+#
+#   gh workflow run release.yml --ref main -f version=0.9.5
+#
+# A pushed tag would run the tagged commit's own copy of this file, so
+# whoever pushed it would control every check here. Instead, the `release`
+# environment accepts only runs from main, and GitHub applies that before a
+# job in it starts: only the copy merged into main can tag or publish. See
+# README.md, "Releases", for every setting this depends on.
+#
+# Nine jobs. The one marked * waits for approval:
+#
+#   version    requires main, the version the repository is prepared for,
+#              and one with no tag and no overlay image yet.
+#   build      build.yml: every package, binary and test. Holds no
+#              environment, id-token or secrets.
+#   sign-rpms  in the `package-signing` environment: signs the RPMs with the
+#              package signing key (packaging/sign-rpms.sh), and runs
+#              nothing else while it holds the key.
+#   candidate  checks the build's artifacts, and that the signed RPMs differ
+#              from the built ones only by their signatures
+#              (packaging/check-signed-rpms.sh); assembles the release assets
+#              (packaging/release-assets.sh), writes release-manifest.json,
+#              and attests the assets, the manifest, the files inside the
+#              tarballs and the library each overlay image will hold. Runs no
+#              code that was built.
+#   overlay-image
+#              builds both overlay images, for both architectures, into OCI
+#              archives. Holds no environment, id-token or secrets, because
+#              image build logic runs here; nothing is pushed.
+#   publish *  in the `release` environment: checks the candidate against
+#              its digest, the manifest and its attestations; creates the
+#              signed tag and the release branch (scripts/release-tag.sh);
+#              then pushes the images exactly as built, attests and signs
+#              them.
+#   github-release
+#              writes release-record.json from what the jobs reported and
+#              publishes the GitHub Release. Last, because an immutable
+#              release can't be added to.
+#   verify-published
+#              checks that what GitHub and ghcr.io serve is what was built.
+#   package-repositories
+#              starts package-repos.yml, which rebuilds the apt, dnf and
+#              zypper repositories on Cloudflare Pages from the published
+#              releases. A release published with this run's token raises
+#              no `release` event for it, so it is started here.
+#
+# If a job fails, use "Re-run failed jobs" on the same run, never a new run
+# once the tag exists: a re-run keeps what is already built and skips what is
+# already published, after checking it. See README.md, "If a release fails".
+#
+# Artifacts pass between jobs by id, never by name, and each is checked
+# against a SHA-256 digest (packaging/release_manifest.py digest) that the
+# job uploading it computed and passed on as a job output: any job in the
+# run holds a token that can delete an artifact and upload another under the
+# same name, and test code runs in some of them.
 #
 # Attestations are signed through the public-good Sigstore instance (this
 # repository is public) and recorded in its transparency log. Verify a
 # download with:
 #   gh attestation verify <file> --repo runsecure/hkdfguard-native-linux \
 #     --signer-workflow runsecure/hkdfguard-native-linux/.github/workflows/release.yml \
-#     --source-ref refs/tags/v<version>
+#     --source-ref refs/heads/main
 # (--repo alone accepts an attestation from any workflow on any branch.)
-#
-# Three rules are enforced here rather than left to repository settings: a
-# tag is released only if it is an annotated tag signed by a key in main's
-# .github/release-signers and its commit is on main (the `trusted-tag`
-# job), and an overlay image tag that already exists is never pushed over. The publish
-# and overlay jobs also run in the `release` environment: give it required
-# reviewers and restrict it to v* tags in the repository settings, and
-# protect v* tags so only maintainers can push them.
 name: release
 
 on:
-  push:
-    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "The version to release, without the v: 0.9.5"
+        required: true
+        type: string
 
+# Least privilege by default; each job asks for exactly what it needs.
 permissions:
   contents: read
 
+# One release at a time, whatever its version.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
-  # A v* tag on a commit that never reached main -- an unreviewed branch,
-  # a fork's commit pushed as a tag -- is not a release, and neither is one
-  # not signed by a trusted release key: nothing below may sign or publish
-  # either.
-  trusted-tag:
-    name: the tag is signed by a release signer and its commit is on main
+  version:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: read # ask ghcr.io whether the version's images exist
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0   # every branch, so origin/main is here to compare with
-          persist-credentials: false
-
-      # Signed by a key main lists. The tag is fetched again as itself:
-      # checkout can leave it as a plain ref without its signature. The
-      # allowed signers come from main, so a tag can't bring its own.
-      - name: Refuse a tag not signed by a key in main's .github/release-signers
+      # Says early what the environment's deployment rule enforces.
+      - name: Require main
+        env:
+          REF: ${{ github.ref }}
         run: |
-          git fetch --force origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
-          [ "$(git cat-file -t "refs/tags/$GITHUB_REF_NAME")" = tag ] \
-            || { echo "::error::$GITHUB_REF_NAME is not an annotated, signed tag"; exit 1; }
-          # The tag fetched now must be the one this run was started for: a
-          # tag moved since the push would otherwise vouch for another commit.
-          [ "$(git rev-parse "refs/tags/$GITHUB_REF_NAME^{commit}")" = "$(git rev-parse "$GITHUB_SHA^{commit}")" ] \
-            || { echo "::error::$GITHUB_REF_NAME no longer points at $GITHUB_SHA"; exit 1; }
-          git show refs/remotes/origin/main:.github/release-signers > "$RUNNER_TEMP/release-signers" \
-            || { echo "::error::main has no .github/release-signers"; exit 1; }
-          git -c gpg.format=ssh -c gpg.ssh.allowedSignersFile="$RUNNER_TEMP/release-signers" \
-            verify-tag "$GITHUB_REF_NAME" \
-            || { echo "::error::$GITHUB_REF_NAME is not signed by a key in main's .github/release-signers"; exit 1; }
-
-      - name: Refuse a tag whose commit is not on main
-        run: |
-          git rev-parse --verify --quiet refs/remotes/origin/main >/dev/null \
-            || { echo "origin/main was not fetched; cannot check the tag against it" >&2; exit 1; }
-          # ^{commit}: an annotated tag's own object is not a commit.
-          if ! git merge-base --is-ancestor "$GITHUB_SHA^{commit}" refs/remotes/origin/main; then
-            echo "$GITHUB_REF_NAME ($GITHUB_SHA) is not on main: refusing to release it" >&2
+          if [[ "$REF" != "refs/heads/main" ]]; then
+            echo "::error::Releases run only from main; this run is on $REF. Run it with --ref main."
             exit 1
           fi
-          echo "$GITHUB_REF_NAME ($GITHUB_SHA) is on main"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Make sure skopeo is installed
+        run: command -v skopeo || { sudo apt-get update && sudo apt-get install -y --no-install-recommends skopeo; }
+
+      # The release pull request, not whoever starts the run, decides the
+      # version: it must be the one every version file is at.
+      - name: Check the release version
+        id: version
+        env:
+          VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+            || { echo "::error::'$VERSION' is not MAJOR.MINOR.PATCH"; exit 1; }
+          packaging/check-version.sh "v$VERSION"
+
+          # matching-refs matches by prefix (v1.2.3 would find v1.2.30), so
+          # the exact ref is looked for in the answer.
+          refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v$VERSION" --jq '.[].ref')
+          if grep -qx "refs/tags/v$VERSION" <<<"$refs"; then
+            echo "::error::v$VERSION already exists. If its release failed part way, re-run that run's failed jobs; otherwise use a new version."
+            exit 1
+          fi
+
+          echo "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/hkdfguard-overlay"
+          for ref in "$image:$VERSION" "$image-dev:$VERSION"; do
+            status=0; packaging/image-digest.sh "$ref" >/dev/null || status=$?
+            case $status in
+              3) echo "$ref: not there yet" ;;
+              0) echo "::error::$ref already exists: a version is never published twice"; exit 1 ;;
+              *) exit 1 ;;
+            esac
+          done
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Releasing $VERSION from $GITHUB_SHA"
 
   build:
-    needs: trusted-tag
+    needs: version
     uses: ./.github/workflows/build.yml
-
-  publish:
-    needs: [trusted-tag, build]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    environment: release
     permissions:
-      contents: write     # create the draft release
-      id-token: write     # OIDC token for the Sigstore signing certificate
-      attestations: write # store the attestation with the repository
+      contents: read
+
+  # Signs the RPMs with the package signing key, the key dnf and zypper
+  # check (package-repos.yml publishes these same files), and does nothing
+  # else: no build, no test code. Only this job is in `package-signing`, so
+  # only it can read the key. What it hands back is checked by the candidate
+  # job (packaging/check-signed-rpms.sh), not trusted.
+  sign-rpms:
+    needs: [version, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    # Restrict the environment to main in the repository settings.
+    environment: package-signing
+    permissions:
+      contents: read
+    outputs:
+      id: ${{ steps.upload.outputs.artifact-id }}
+      digest: ${{ steps.digest.outputs.digest }}
+    env:
+      PACKAGES: ${{ needs.build.outputs.packages }}
+      BINARIES: ${{ needs.build.outputs.binaries }}
+      # The RPM targets of packaging/build-packages.sh; build-repos.sh refuses
+      # an unsigned RPM, so one left out here can't reach a repository.
+      RPM_TARGETS: packages-el10-,packages-al2023-,packages-sles16-
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Tag matches Cargo.toml, debian/changelog and the RPM spec
-        run: packaging/check-version.sh "$GITHUB_REF_NAME"
+      - name: List the RPM packages
+        id: artifacts
+        run: echo "ids=$(python3 -I packaging/release_manifest.py artifact-ids "$PACKAGES" "$BINARIES" "$RPM_TARGETS")" >> "$GITHUB_OUTPUT"
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          artifact-ids: ${{ steps.artifacts.outputs.ids }}
+          path: release/rpms
+
+      - name: Check the downloads
+        run: python3 -I packaging/release_manifest.py check-downloads release/rpms "$PACKAGES" "$BINARIES" "$RPM_TARGETS"
+
+      - name: Install rpm and gnupg
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends rpm gnupg
+
+      - name: Sign the RPMs
+        env:
+          PACKAGE_SIGNING_KEY: ${{ secrets.PACKAGE_SIGNING_KEY }}
+        run: packaging/sign-rpms.sh release/rpms
+
+      - name: Digest the signed RPMs
+        id: digest
+        run: echo "digest=$(python3 -I packaging/release_manifest.py digest release/rpms)" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the signed RPMs
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed-rpms
+          path: release/rpms/
+          if-no-files-found: error
+
+  # Assembles and attests. Runs only this repository's scripts and the
+  # pinned toolchain's cargo fetch/metadata -- nothing the build produced is
+  # executed -- so it can hold the attestation identity.
+  candidate:
+    needs: [version, build, sign-rpms]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write     # OIDC token for the Sigstore signing certificate
+      attestations: write # store the attestations with the repository
+    outputs:
+      id: ${{ steps.upload.outputs.artifact-id }}
+      digest: ${{ steps.digest.outputs.digest }}
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      COMMIT: ${{ github.sha }}
+      REPOSITORY: ${{ github.repository }}
+      RUN_ID: ${{ github.run_id }}
+      PACKAGES: ${{ needs.build.outputs.packages }}
+      BINARIES: ${{ needs.build.outputs.binaries }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Fails unless the build reported an id and digest for every target.
+      - name: List the build's artifacts
+        id: artifacts
+        run: echo "ids=$(python3 -I packaging/release_manifest.py artifact-ids "$PACKAGES" "$BINARIES")" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ steps.artifacts.outputs.ids }}
           path: release/artifacts
+
+      - name: Check the build's artifacts
+        run: python3 -I packaging/release_manifest.py check-downloads release/artifacts "$PACKAGES" "$BINARIES"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.sign-rpms.outputs.id }}
+          path: release/signed
+
+      # Before anything is assembled or attested, so the signed RPM is the
+      # attested one, and the one package-repos.yml later publishes.
+      - name: Put the signed RPMs in place of the unsigned ones
+        env:
+          SIGNED_DIGEST: ${{ needs.sign-rpms.outputs.digest }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends rpm
+          python3 -I packaging/release_manifest.py check-digest release/signed "$SIGNED_DIGEST" signed-rpms
+          [ "$(ls release/signed)" = "$(cd release/artifacts && ls -d packages-el10-* packages-al2023-* packages-sles16-*)" ] \
+            || { echo "::error::signed-rpms does not hold exactly the RPM targets"; exit 1; }
+          for dir in release/signed/*; do
+            name=${dir##*/}
+            packaging/check-signed-rpms.sh "release/artifacts/$name" "$dir"
+            rm -rf "release/artifacts/$name"
+            mv "$dir" "release/artifacts/$name"
+          done
 
       - name: Install the toolchain pinned in rust-toolchain.toml
         run: rustup toolchain install
 
-      - name: Assemble release assets
+      - name: Assemble the release assets and write the manifest
         run: |
+          set -euo pipefail
           cargo fetch --locked
           packaging/release-assets.sh release/artifacts release/assets
+          python3 -I packaging/release_manifest.py write release/assets
+          (cd release/assets && sha256sum release-manifest.json) >> release/attestation-subjects.txt
 
       - name: Attest build provenance
         id: attest
@@ -114,60 +299,14 @@ jobs:
         with:
           subject-checksums: release/attestation-subjects.txt
 
-      - name: Create the draft release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
-        run: |
-          version=${GITHUB_REF_NAME#v}
-          # The Sigstore bundle, for verifying without the GitHub API:
-          #   gh attestation verify <file> --bundle hkdfguard-<version>.sigstore.json --repo <owner>/<repo> \
-          #     --signer-workflow <owner>/<repo>/.github/workflows/release.yml --source-ref refs/tags/v<version>
-          cp "$BUNDLE" "release/assets/hkdfguard-$version.sigstore.json"
-          prerelease=()
-          case "$version" in *-*) prerelease=(--prerelease) ;; esac
-          gh release create "$GITHUB_REF_NAME" release/assets/* \
-            --draft --verify-tag "${prerelease[@]}" \
-            --title "HKDFGuard $version" --generate-notes
-
-  overlay:
-    name: publish the scratch overlay images
-    needs: [trusted-tag, build]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    environment: release
-    permissions:
-      contents: read
-      packages: write          # push to ghcr.io
-      id-token: write          # OIDC token for the Sigstore signing certificate
-      attestations: write      # store the attestations with the repository
-      artifact-metadata: write # storage records for the pushed images
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      # The Ubuntu 24.04 packages the build workflow built and tested,
-      # into dist/packages/ubuntu24.04-<arch>/ as the Dockerfile expects.
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: packages-ubuntu24.04-*
-          path: release/artifacts
-      - name: Arrange the packages for the overlay build
-        run: |
-          mkdir -p dist/packages
-          for dir in release/artifacts/packages-ubuntu24.04-*; do
-            mv "$dir" "dist/packages/${dir#release/artifacts/packages-}"
-          done
-          ls -R dist/packages
-
       # The library each overlay architecture will hold -- the same file the
       # Dockerfile copies out of the same package -- attested on its own, so
       # the bundle shipped beside it in the image verifies the deployed copy.
       - name: Extract the overlay's libraries
         run: |
+          set -euo pipefail
           : > release/library-subjects.txt
-          for dir in dist/packages/ubuntu24.04-*; do
+          for dir in release/artifacts/packages-ubuntu24.04-*; do
             arch=${dir##*-}
             debs=("$dir"/libhkdfguard1_*_"$arch".deb)
             [ "${#debs[@]}" -eq 1 ] && [ -f "${debs[0]}" ] || { echo "expected one libhkdfguard1 package in $dir" >&2; exit 1; }
@@ -182,27 +321,97 @@ jobs:
         with:
           subject-checksums: release/library-subjects.txt
 
-      # Fails the release unless the bundle verifies each extracted library
-      # against this workflow's identity, as a consumer would check it.
-      - name: Verify the bundle against the libraries
+      # Fails the release unless each bundle verifies what it covers against
+      # this workflow's identity at this commit, as a consumer would check it.
+      - name: Verify the bundles
         env:
           GH_TOKEN: ${{ github.token }}
-          BUNDLE: ${{ steps.attest-library.outputs.bundle-path }}
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+          LIBRARY_BUNDLE: ${{ steps.attest-library.outputs.bundle-path }}
         run: |
-          mkdir -p release/sigstore
-          cp "$BUNDLE" release/sigstore/libhkdfguard.so.1.sigstore.json
-          for lib in release/unpacked-*/usr/lib/*-linux-gnu/libhkdfguard.so.1; do
-            gh attestation verify "$lib" \
-              --bundle release/sigstore/libhkdfguard.so.1.sigstore.json \
-              --repo "$GITHUB_REPOSITORY" \
+          set -euo pipefail
+          mkdir -p release/candidate/bundles
+          mv release/assets release/candidate/assets
+          cp "$BUNDLE" "release/candidate/bundles/hkdfguard-$VERSION.sigstore.json"
+          cp "$LIBRARY_BUNDLE" release/candidate/bundles/libhkdfguard.so.1.sigstore.json
+          verify() {
+            gh attestation verify "$1" --bundle "$2" --repo "$GITHUB_REPOSITORY" \
               --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
-              --source-ref "$GITHUB_REF"
+              --source-ref refs/heads/main --source-digest "$COMMIT" >/dev/null
+            echo "$1: verified"
+          }
+          for file in release/candidate/assets/*; do
+            verify "$file" "release/candidate/bundles/hkdfguard-$VERSION.sigstore.json"
+          done
+          for lib in release/unpacked-*/usr/lib/*-linux-gnu/libhkdfguard.so.1; do
+            verify "$lib" release/candidate/bundles/libhkdfguard.so.1.sigstore.json
           done
 
-      - name: Log in to ghcr.io
+      # Just before the upload, so the digest is of exactly what is uploaded.
+      - name: Digest the release candidate
+        id: digest
+        run: echo "digest=$(python3 -I packaging/release_manifest.py digest release/candidate)" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the release candidate
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-candidate
+          path: release/candidate/
+          if-no-files-found: error
+
+  # Image build logic (the Dockerfile, buildkit) runs here, so this job holds
+  # no environment, no id-token and no secrets, and pushes nothing. The
+  # publish job pushes these archives exactly, by digest.
+  overlay-image:
+    needs: [version, build, candidate]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      id: ${{ steps.upload.outputs.artifact-id }}
+      digest: ${{ steps.digest.outputs.digest }}
+      overlay-digest: ${{ steps.build.outputs.overlay-digest }}
+      overlay-dev-digest: ${{ steps.build.outputs.overlay-dev-digest }}
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      PACKAGES: ${{ needs.build.outputs.packages }}
+      BINARIES: ${{ needs.build.outputs.binaries }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: List the Ubuntu 24.04 packages
+        id: artifacts
+        run: echo "ids=$(python3 -I packaging/release_manifest.py artifact-ids "$PACKAGES" "$BINARIES" packages-ubuntu24.04-)" >> "$GITHUB_OUTPUT"
+
+      # The Ubuntu 24.04 packages the build workflow built and tested.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ steps.artifacts.outputs.ids }}
+          path: release/artifacts
+
+      # For the library's Sigstore bundle.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.candidate.outputs.id }}
+          path: release/candidate
+
+      - name: Check the downloads and arrange them for the overlay build
         env:
-          GH_TOKEN: ${{ github.token }}
-        run: echo "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          CANDIDATE_DIGEST: ${{ needs.candidate.outputs.digest }}
+        run: |
+          set -euo pipefail
+          python3 -I packaging/release_manifest.py check-downloads release/artifacts "$PACKAGES" "$BINARIES" packages-ubuntu24.04-
+          python3 -I packaging/release_manifest.py check-digest release/candidate "$CANDIDATE_DIGEST" release-candidate
+          mkdir -p dist/packages release/sigstore
+          for dir in release/artifacts/packages-ubuntu24.04-*; do
+            mv "$dir" "dist/packages/${dir#release/artifacts/packages-}"
+          done
+          cp release/candidate/bundles/libhkdfguard.so.1.sigstore.json release/sigstore/
+          ls -R dist/packages release/sigstore
 
       # Both architectures from one runner: the Dockerfile unpacks the
       # packages on the build platform, so arm64 needs no emulation.
@@ -211,70 +420,232 @@ jobs:
       # a tag of hkdfguard-overlay: it installs a policy the library trusts
       # (the developer security model, ephemeral keys), and one mistyped
       # tag must not be all that separates a production image from it.
-      #
-      # A version is pushed once. If its tag is already there -- a v* tag
-      # deleted and pushed again, on whatever commit -- this fails rather
-      # than replace an image people may have verified and pinned.
-      - name: Build and push both targets
-        id: push
+      - name: Build both targets into OCI archives
+        id: build
         run: |
-          # The tag must name the version the packages were built as, here
-          # as in the publish job: this job doesn't wait for that one, and
-          # an image pushed under a tag its contents don't match can never
-          # be replaced (a released tag is never pushed over).
-          packaging/check-version.sh "$GITHUB_REF_NAME"
-          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/hkdfguard-overlay"
-          version=${GITHUB_REF_NAME#v}
-          # The builder's own image, by digest: it assembles and pushes
-          # what gets signed, so it is pinned like every action here, not
-          # whatever moby/buildkit:buildx-stable-1 is on the day. Bump the
-          # tag and digest together (docker buildx imagetools inspect
+          set -euo pipefail
+          # The builder's own image, by digest: it assembles what gets
+          # pushed and signed, so it is pinned like every action here. Bump
+          # the tag and digest together (docker buildx imagetools inspect
           # moby/buildkit:<tag>).
           docker buildx create --use --driver docker-container --name overlay \
             --driver-opt image=moby/buildkit:v0.34.2@sha256:c5f8862f52499773af85bc07695b2379ef08e8002352b0df2c4864c91d78dabe
-          # A released tag is never pushed over. Only the registry saying
-          # the tag isn't there lets the push go ahead: any other failure
-          # of the lookup (an outage, a rate limit, a login that didn't
-          # take) leaves the question open, and is not read as "absent".
+          mkdir -p release/images
           for target in overlay overlay-dev; do
-            ref="$image${target#overlay}:$version"
-            if found=$(docker buildx imagetools inspect "$ref" 2>&1); then
-              echo "$ref already exists: refusing to push over a released image" >&2
-              exit 1
-            elif ! grep -qiE 'not found|manifest unknown|name unknown' <<<"$found"; then
-              echo "could not tell whether $ref already exists; refusing to push:" >&2
-              echo "$found" >&2
-              exit 1
-            fi
-          done
-          for target in overlay overlay-dev; do
-            tag="$image${target#overlay}:$version"
-            docker buildx build --platform linux/amd64,linux/arm64 --push \
+            docker buildx build --platform linux/amd64,linux/arm64 \
+              --output "type=oci,dest=release/images/$target.tar" \
               -f packaging/overlay/Dockerfile --build-context packages=dist/packages \
               --build-context sigstore=release/sigstore --build-arg REQUIRE_SIGSTORE_BUNDLE=1 \
-              --target "$target" -t "$tag" \
+              --target "$target" \
               --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
-              --label "org.opencontainers.image.version=$version" \
+              --label "org.opencontainers.image.version=$VERSION" \
+              --label "org.opencontainers.image.revision=$GITHUB_SHA" \
               --label "org.opencontainers.image.licenses=MPL-2.0" \
               --metadata-file "release/$target.json" packaging/overlay
-            echo "${target}-digest=$(jq -r '."containerimage.digest"' "release/$target.json")" >> "$GITHUB_OUTPUT"
-            echo "pushed $tag"
+            reported=$(jq -r '."containerimage.digest"' "release/$target.json")
+            digest=$(packaging/image-digest.sh "oci-archive:release/images/$target.tar")
+            [ "$reported" = "$digest" ] \
+              || { echo "::error::buildx reported $reported for $target, but the archive holds $digest"; exit 1; }
+            echo "${target}-digest=$digest" >> "$GITHUB_OUTPUT"
+            echo "$target: $digest"
           done
+
+      - name: Digest the images
+        id: digest
+        run: echo "digest=$(python3 -I packaging/release_manifest.py digest release/images)" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the images
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: overlay-images
+          path: release/images/
+          if-no-files-found: error
+
+  # Everything that can't be undone, behind one approval. Builds nothing.
+  publish:
+    needs: [version, candidate, overlay-image]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    # Restrict the environment to main, with required reviewers, in the
+    # repository settings; the release app's federation policy trusts it.
+    environment: release
+    permissions:
+      contents: read           # checkout; the tag and branch use the release app's token
+      attestations: write      # check the candidate's; store the images'
+      id-token: write          # the release app, the tag's signature, and the images' attestations and cosign signatures
+      packages: write          # push to ghcr.io
+      artifact-metadata: write # storage records for the pushed images
+    outputs:
+      tag-object: ${{ steps.tag.outputs.tag_object }}
+      branch: ${{ steps.tag.outputs.branch }}
+      images: ${{ steps.push.outputs.images }}
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      COMMIT: ${{ github.sha }}
+      REPOSITORY: ${{ github.repository }}
+      RUN_ID: ${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # tags and history, for release-tag.sh
+
+      # By id, then checked: this job can wait days for approval, and what it
+      # publishes must still be exactly what the candidate and overlay-image
+      # jobs made.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.candidate.outputs.id }}
+          path: release/candidate
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.overlay-image.outputs.id }}
+          path: release/images
+
+      - name: Check the release candidate and the images
+        env:
+          CANDIDATE_DIGEST: ${{ needs.candidate.outputs.digest }}
+          IMAGES_DIGEST: ${{ needs.overlay-image.outputs.digest }}
+          OVERLAY_DIGEST: ${{ needs.overlay-image.outputs.overlay-digest }}
+          OVERLAY_DEV_DIGEST: ${{ needs.overlay-image.outputs.overlay-dev-digest }}
+        run: |
+          set -euo pipefail
+          python3 -I packaging/release_manifest.py check-digest release/candidate "$CANDIDATE_DIGEST" release-candidate
+          python3 -I packaging/release_manifest.py check release/candidate/assets
+          python3 -I packaging/release_manifest.py check-digest release/images "$IMAGES_DIGEST" overlay-images
+          [ "$(packaging/image-digest.sh oci-archive:release/images/overlay.tar)" = "$OVERLAY_DIGEST" ] \
+            || { echo "::error::overlay.tar is not the image overlay-image reported"; exit 1; }
+          [ "$(packaging/image-digest.sh oci-archive:release/images/overlay-dev.tar)" = "$OVERLAY_DEV_DIGEST" ] \
+            || { echo "::error::overlay-dev.tar is not the image overlay-image reported"; exit 1; }
+
+      # The attestation was signed by this workflow's own identity, so it
+      # holds even against something that could replace an artifact and the
+      # digests beside it.
+      - name: Check the assets' provenance
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for file in release/candidate/assets/*; do
+            gh attestation verify "$file" --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+              --source-ref refs/heads/main --source-digest "$COMMIT" --deny-self-hosted-runners >/dev/null \
+              || { echo "::error::$file has no valid attestation from this workflow at $COMMIT"; exit 1; }
+            echo "$file: provenance verified"
+          done
+
+      # Pinned by version and SHA-256. To update, take the new version's
+      # gitsign_<version>_linux_amd64 line from its release's checksums.txt.
+      - name: Get gitsign
+        env:
+          GITSIGN_VERSION: 0.18.0
+          GITSIGN_SHA256: 2bc625472a08fea3bb6a57982c7d8b4978d1032251d305ceef3bf2ded0ca4483
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/gitsign"
+          curl --fail --silent --show-error --location --proto '=https' --retry 3 -o "$RUNNER_TEMP/gitsign/gitsign" \
+            "https://github.com/sigstore/gitsign/releases/download/v$GITSIGN_VERSION/gitsign_${GITSIGN_VERSION}_linux_amd64"
+          echo "$GITSIGN_SHA256  $RUNNER_TEMP/gitsign/gitsign" | sha256sum --check --strict
+          chmod +x "$RUNNER_TEMP/gitsign/gitsign"
+          echo "$RUNNER_TEMP/gitsign" >> "$GITHUB_PATH"
+
+      # The only identity the v* tag ruleset lets create a tag. No key is
+      # stored: the app trusts this workflow, on main, in this environment.
+      # The token is for this repository's contents only, and is revoked
+      # when the job ends.
+      - name: Sign in as the release app
+        id: app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          permission-contents: write
+
+      # Before ghcr.io: if GitHub refuses the tag, nothing has been published.
+      - name: Create the signed tag and the release branch
+        id: tag
+        env:
+          TOKEN: ${{ steps.app.outputs.token }}
+          APP: ${{ steps.app.outputs.app-slug }}
+        run: |
+          set -euo pipefail
+          git config user.name "${APP}[bot]"
+          git config user.email "${APP}[bot]@users.noreply.github.com"
+          scripts/release-tag.sh
+
+      - name: Log in to ghcr.io
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: echo "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+
+      - name: Make sure skopeo is installed
+        run: command -v skopeo || { sudo apt-get update && sudo apt-get install -y --no-install-recommends skopeo; }
+
+      # Pushes each archive exactly as built: --preserve-digests fails rather
+      # than push anything whose digest would differ. A version is pushed
+      # once. A re-run carries on past an image already there -- but only
+      # if its digest is the one built here; anything else under that tag
+      # fails the release rather than be replaced. What happened to each
+      # image goes to the run's summary, even when the push stops part way.
+      - name: Push the images to ghcr.io
+        id: push
+        env:
+          OVERLAY_DIGEST: ${{ needs.overlay-image.outputs.overlay-digest }}
+          OVERLAY_DEV_DIGEST: ${{ needs.overlay-image.outputs.overlay-dev-digest }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/hkdfguard-overlay"
+          declare -A ref=([overlay]="$image:$VERSION" [overlay-dev]="$image-dev:$VERSION")
+          declare -A want=([overlay]="$OVERLAY_DIGEST" [overlay-dev]="$OVERLAY_DEV_DIGEST")
+          declare -A result=([overlay]=not-pushed [overlay-dev]=not-pushed)
+          summary() {
+            { echo "### ghcr.io, $VERSION"; echo; echo "| Image | Digest | Result |"; echo "|---|---|---|"
+              for t in overlay overlay-dev; do echo "| ${ref[$t]} | ${want[$t]} | ${result[$t]} |"; done
+            } >> "$GITHUB_STEP_SUMMARY"
+          }
+          trap summary EXIT
+          for t in overlay overlay-dev; do
+            status=0; have=$(packaging/image-digest.sh "${ref[$t]}") || status=$?
+            if [ "$status" -eq 0 ]; then
+              if [ "$have" != "${want[$t]}" ]; then
+                result[$t]=conflict
+                echo "::error::${ref[$t]} already exists as $have, not the ${want[$t]} built here: refusing to push over it"
+                exit 1
+              fi
+              result[$t]=already-published-identical
+              echo "${ref[$t]} is already there, as built here: skipped"
+              continue
+            elif [ "$status" -ne 3 ]; then
+              result[$t]=failed
+              exit 1
+            fi
+            result[$t]=failed
+            skopeo copy --all --preserve-digests --retry-times 3 \
+              "oci-archive:release/images/$t.tar" "docker://${ref[$t]}"
+            have=$(packaging/image-digest.sh "${ref[$t]}")
+            [ "$have" = "${want[$t]}" ] \
+              || { echo "::error::ghcr.io serves ${ref[$t]} as $have, not ${want[$t]}"; exit 1; }
+            result[$t]=pushed
+            echo "pushed ${ref[$t]} as $have"
+          done
+          images=$(printf '{"hkdfguard-overlay":{"reference":"%s","digest":"%s","result":"%s"},"hkdfguard-overlay-dev":{"reference":"%s","digest":"%s","result":"%s"}}' \
+            "${ref[overlay]}" "${want[overlay]}" "${result[overlay]}" \
+            "${ref[overlay-dev]}" "${want[overlay-dev]}" "${result[overlay-dev]}")
+          echo "images=$images" >> "$GITHUB_OUTPUT"
           echo "image=$image" >> "$GITHUB_OUTPUT"
-          echo "dev-image=$image-dev" >> "$GITHUB_OUTPUT"
 
       - name: Attest the overlay image
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-name: ${{ steps.push.outputs.image }}
-          subject-digest: ${{ steps.push.outputs.overlay-digest }}
+          subject-digest: ${{ needs.overlay-image.outputs.overlay-digest }}
           push-to-registry: true
 
       - name: Attest the overlay-dev image
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          subject-name: ${{ steps.push.outputs.dev-image }}
-          subject-digest: ${{ steps.push.outputs.overlay-dev-digest }}
+          subject-name: ${{ steps.push.outputs.image }}-dev
+          subject-digest: ${{ needs.overlay-image.outputs.overlay-dev-digest }}
           push-to-registry: true
 
       # A cosign signature too, alongside the provenance attestations: the
@@ -288,15 +659,158 @@ jobs:
       - name: Sign both images with cosign
         env:
           IMAGE: ${{ steps.push.outputs.image }}
-          DEV_IMAGE: ${{ steps.push.outputs.dev-image }}
-          OVERLAY_DIGEST: ${{ steps.push.outputs.overlay-digest }}
-          OVERLAY_DEV_DIGEST: ${{ steps.push.outputs.overlay-dev-digest }}
+          OVERLAY_DIGEST: ${{ needs.overlay-image.outputs.overlay-digest }}
+          OVERLAY_DEV_DIGEST: ${{ needs.overlay-image.outputs.overlay-dev-digest }}
         run: |
-          identity="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/.github/workflows/release.yml@$GITHUB_REF"
-          for ref in "$IMAGE@$OVERLAY_DIGEST" "$DEV_IMAGE@$OVERLAY_DEV_DIGEST"; do
+          set -euo pipefail
+          identity="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/.github/workflows/release.yml@refs/heads/main"
+          for ref in "$IMAGE@$OVERLAY_DIGEST" "$IMAGE-dev@$OVERLAY_DEV_DIGEST"; do
             cosign sign --yes "$ref"
             cosign verify "$ref" \
               --certificate-oidc-issuer https://token.actions.githubusercontent.com \
               --certificate-identity "$identity" > /dev/null
             echo "signed and verified $ref"
           done
+
+  # The tag exists, so this needs no more than the repository's own token.
+  github-release:
+    needs: [version, candidate, publish]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write # create the GitHub Release
+      actions: read   # who approved this run, for the record
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      COMMIT: ${{ github.sha }}
+      REPOSITORY: ${{ github.repository }}
+      RUN_ID: ${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.candidate.outputs.id }}
+          path: release/candidate
+
+      - name: Check the release candidate and write the release record
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE_DIGEST: ${{ needs.candidate.outputs.digest }}
+          TAG_OBJECT: ${{ needs.publish.outputs.tag-object }}
+          BRANCH: ${{ needs.publish.outputs.branch }}
+          IMAGES: ${{ needs.publish.outputs.images }}
+        run: |
+          set -euo pipefail
+          python3 -I packaging/release_manifest.py check-digest release/candidate "$CANDIDATE_DIGEST" release-candidate
+          python3 -I packaging/release_manifest.py check release/candidate/assets
+          APPROVALS=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/approvals")
+          export APPROVALS
+          python3 -I packaging/release_manifest.py record release/candidate/assets
+          cp "release/candidate/bundles/hkdfguard-$VERSION.sigstore.json" release/candidate/assets/
+          cat release/candidate/assets/release-record.json
+
+      # gh uploads every file to a draft and only then publishes it, as an
+      # immutable release needs. A failed attempt can leave that draft behind,
+      # so a re-run deletes it; a published release is never touched.
+      - name: Create the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="v$VERSION"
+          if draft="$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null)"; then
+            [[ "$draft" == true ]] || { echo "::error::$tag already has a published GitHub Release."; exit 1; }
+            gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --yes
+          fi
+          gh release create "$tag" release/candidate/assets/* --verify-tag \
+            --title "HKDFGuard $VERSION" --generate-notes --repo "$GITHUB_REPOSITORY"
+
+  # A failure here undoes nothing; it says what GitHub or ghcr.io serves
+  # isn't what was built, and needs investigating.
+  verify-published:
+    needs: [version, candidate, overlay-image, publish, github-release]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: read
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      COMMIT: ${{ github.sha }}
+      REPOSITORY: ${{ github.repository }}
+      RUN_ID: ${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.candidate.outputs.id }}
+          path: release/candidate
+
+      - name: Compare with what the GitHub Release serves
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE_DIGEST: ${{ needs.candidate.outputs.digest }}
+          TAG_OBJECT: ${{ needs.publish.outputs.tag-object }}
+        run: |
+          set -euo pipefail
+          python3 -I packaging/release_manifest.py check-digest release/candidate "$CANDIDATE_DIGEST" release-candidate
+          tag="v$VERSION"
+          [ "$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = false ] \
+            || { echo "::error::$tag is still a draft"; exit 1; }
+          [ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq .object.sha)" = "$TAG_OBJECT" ] \
+            || { echo "::error::$tag no longer points at the tag object the publish job created"; exit 1; }
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir release/published
+          cmp release/published/release-manifest.json release/candidate/assets/release-manifest.json
+          cmp "release/published/hkdfguard-$VERSION.sigstore.json" "release/candidate/bundles/hkdfguard-$VERSION.sigstore.json"
+          python3 -I packaging/release_manifest.py check release/published \
+            --allow release-record.json --allow "hkdfguard-$VERSION.sigstore.json"
+
+      - name: Make sure skopeo is installed
+        run: command -v skopeo || { sudo apt-get update && sudo apt-get install -y --no-install-recommends skopeo; }
+
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Compare with what ghcr.io serves
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OVERLAY_DIGEST: ${{ needs.overlay-image.outputs.overlay-digest }}
+          OVERLAY_DEV_DIGEST: ${{ needs.overlay-image.outputs.overlay-dev-digest }}
+        run: |
+          set -euo pipefail
+          echo "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/hkdfguard-overlay"
+          identity="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/.github/workflows/release.yml@refs/heads/main"
+          for pair in "$image:$VERSION=$OVERLAY_DIGEST" "$image-dev:$VERSION=$OVERLAY_DEV_DIGEST"; do
+            ref=${pair%%=*} want=${pair#*=}
+            have=$(packaging/image-digest.sh "$ref")
+            [ "$have" = "$want" ] || { echo "::error::ghcr.io serves $ref as $have, not $want"; exit 1; }
+            cosign verify "${ref%:*}@$want" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+              --certificate-identity "$identity" >/dev/null
+            gh attestation verify "oci://${ref%:*}@$want" --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+              --source-ref refs/heads/main --source-digest "$COMMIT" >/dev/null
+            echo "$ref: $have, signed and attested"
+          done
+
+  # A separate run, with its own environments and approvals: it holds the
+  # signing key for the repository indexes and the Cloudflare token, neither
+  # of which any job here may see.
+  package-repositories:
+    needs: [version, verify-published]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write # start package-repos.yml
+    steps:
+      - name: Start the package repository rebuild
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: gh workflow run package-repos.yml --repo "$GITHUB_REPOSITORY" --ref main -f "version=$VERSION"

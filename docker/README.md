@@ -230,31 +230,34 @@ Builds two images -- `linux/amd64` and `linux/arm64` -- from the same
 QEMU emulation, transparently on a normal Docker Desktop install), and
 runs [`entrypoint-build.sh`](entrypoint-build.sh) inside each, which:
 
-1. Runs `cargo test` (default features), then `cargo test --all-features`
+1. Runs `cargo test` (default features), then with `--features tpm2,pkcs11`
    -- a fast sanity gate (unit/integration tests, plus confirming the
-   all-features build actually links against `libtss2-esys` and the
+   every-provider build actually links against `libtss2-esys` and the
    PKCS#11 loader) rather than the full swtpm/SoftHSM2 hardware matrix
    above; run `docker/run-tests.sh` separately before a real release if you
    want that stronger guarantee.
-2. Runs `cargo build --release --all-features`, so the distributed library
+2. Runs `cargo build --release --features tpm2,pkcs11`, so the distributed library
    supports every KEK provider (TPM2, PKCS#11, external secret, ephemeral),
-   not just the ones enabled by default.
+   not just the ones enabled by default; then builds `hkdfguard-pipeline`, the
+   tool for build machines, on its own and with no provider.
 3. Copies `libhkdfguard.so`,
    `libhkdfguard.a`, the `hkdfguard` CLI
-   binary, and `include/hkdfguard.h` into `/dist` inside the container,
+   binary, the `hkdfguard-pipeline` binary, and `include/hkdfguard.h` into `/dist` inside the container,
    which `build-dist.sh` bind-mounts to `dist/linux-amd64` or
    `dist/linux-arm64` on the host respectively -- so each architecture's
-   four files land in its own subdirectory once the script finishes:
+   five files land in its own subdirectory once the script finishes:
 
    ```
    dist/
      linux-amd64/
        hkdfguard
+       hkdfguard-pipeline
        hkdfguard.h
        libhkdfguard.a
        libhkdfguard.so
      linux-arm64/
        hkdfguard
+       hkdfguard-pipeline
        hkdfguard.h
        libhkdfguard.a
        libhkdfguard.so
